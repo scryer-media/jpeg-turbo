@@ -28,6 +28,8 @@ use crate::mcu::DCT_BLOCK;
 use crate::misc::{calculate_padded_width, setup_component_params};
 use crate::rows::McuRow;
 use crate::smoothing::{ProgressiveSmoothing, SMOOTHING_COEFFICIENTS};
+use crate::threads::{Extent, Feed};
+use crate::transform::{SmoothingSource, Transform};
 
 const PROGRESSIVE_CHECKPOINT_ROW_INTERVAL: usize = 8;
 
@@ -1314,6 +1316,20 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         let handled_restart = self.handle_rst_main_inner(stream)?;
         Ok(was_due && handled_restart)
     }
+
+    /// How coefficients become samples in this decode.
+    pub(crate) const fn transform<'a>(
+        &self,
+        smoothing: Option<SmoothingSource<'a>>,
+    ) -> Transform<'a> {
+        Transform {
+            idct: self.idct_func,
+            idct_4x4: self.idct_4x4_func,
+            idct_1x1: self.idct_1x1_func,
+            smoothing,
+        }
+    }
+
     /// Whether coefficients the scans left out are estimated from the DC
     /// coefficients around each block.
     pub(crate) fn progressive_smoothing_enabled(&self) -> bool {
@@ -1330,7 +1346,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     }
 
     #[allow(clippy::too_many_lines)]
-    #[allow(clippy::needless_range_loop, clippy::cast_sign_loss)]
     fn finish_progressive_decoding(
         &mut self,
         block: &[ProgressiveCoefficients; MAX_COMPONENTS],
@@ -1440,7 +1455,36 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         }
 
         let mut pixels_written = 0;
-        let stripe_start = output.requested_output_stripe().unwrap_or(0);
+        let mut cancel = self.cancel_debounced(self.mcu_x);
+        let smoothing = smoothing_enabled.then(|| SmoothingSource {
+            blocks: block,
+            width,
+            height: usize::from(self.info.height),
+            h_max: self.h_max,
+            v_max: self.v_max,
+            mcu_rows: mcu_height,
+            last_good_row: self.progressive_last_good_row,
+            first_scan: self.progressive_smoothing_first_scan,
+        });
+        let stripe_start = if let McuDecodeOutput::Pixels(sink) = output {
+            self.rows_on_threads(
+                sink,
+                match bands.as_deref_mut() {
+                    Some(bands) => Feed::Bands(bands),
+                    None => Feed::Whole(block),
+                },
+                smoothing,
+                Extent {
+                    mcu_rows: mcu_height,
+                    width,
+                    padded_width,
+                },
+                &mut cancel,
+                &mut pixels_written,
+            )?
+        } else {
+            output.requested_output_stripe().unwrap_or(0)
+        };
         let stripe_end = if output.requested_output_stripe().is_some() {
             core::cmp::min(stripe_start + 1, mcu_height)
         } else {
@@ -1448,146 +1492,53 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         };
 
         // dequantize, idct and color convert.
-        let mut cancel = self.cancel_debounced(self.mcu_x);
+        let transform = self.transform(smoothing);
         for i in stripe_start..stripe_end {
             if cancel.is_cancelled() {
                 return Err(DecodeErrors::Cancelled);
             }
             if let Some(bands) = bands.as_deref_mut() {
-                self.decode_band(bands, i)?;
+                for (component, band) in self.components.iter().zip(&mut bands.row) {
+                    band.first = i * component.vertical_sample * (component.width_stride / 8);
+                }
+                self.decode_band(&mut bands.scans, &mut bands.row, i)?;
             }
-            'component: for (position, component) in &mut self.components.iter_mut().enumerate() {
+            for (position, component) in self.components.iter_mut().enumerate() {
                 if !component.needed {
-                    continue 'component;
+                    continue;
                 }
                 // In bands, `block` holds only the DC coefficients, and only
                 // when smoothing reads them.
-                let coefficients = match bands.as_deref() {
-                    Some(bands) => bands.row(position),
-                    None => &block[position],
+                let (coefficients, first) = match bands.as_deref() {
+                    Some(bands) => (bands.row(position), 0),
+                    None => (
+                        &block[position],
+                        i * component.vertical_sample * (component.width_stride / 8),
+                    ),
                 };
-                let qt_table = &component.quantization_table;
-                let smoothing = smoothing_enabled.then(|| ProgressiveSmoothing {
-                    blocks: &block[position],
-                    unit: block[position].unit(),
-                    stride: component.width_stride / 8,
-                    width: (width * component.horizontal_sample).div_ceil(self.h_max * 8),
-                    height: (usize::from(self.info.height) * component.vertical_sample)
-                        .div_ceil(self.v_max * 8),
-                    vertical_sample: component.vertical_sample,
-                    imcu_rows: mcu_height,
-                    bits: if i > self.progressive_last_good_row {
-                        if self.progressive_smoothing_first_scan {
-                            &[-1; 10]
-                        } else {
-                            &component.progressive_previous_bits
-                        }
-                    } else {
-                        &component.progressive_bits[..10]
-                    },
-                    quantization: qt_table,
-                });
-
-                // step is the number of pixels this iteration wil be handling
-                // Given by the number of mcu's height and the length of the component block
-                // Since the component block contains the whole channel as raw pixels
-                // we this evenly divides the pixels into MCU blocks
-                //
-                // For interleaved images, this gives us the exact pixels comprising a whole MCU
-                // block
-                //
-                let step = component.width_stride * component.vertical_sample * 8;
-                // where we will be reading our pixels from.
-                let start = if bands.is_some() { 0 } else { i * step };
-                let start_block = start / DCT_BLOCK;
-
-                let slice = coefficients
-                    .get(start..start + step)
-                    .ok_or(DecodeErrors::FormatStatic("Component buffer too small"))?;
-
-                let temp_channel = &mut component.raw_coeff;
-
-                // The next logical step is to iterate width wise.
-                // To figure out how many pixels we iterate by we use effective pixels
-                // Given to us by component.x
-                // iterate per effective pixels.
-                let mcu_x = component.width_stride / 8;
-
+                let blocks = Transform::blocks(component, coefficients, first)?;
                 if let McuDecodeOutput::Scaled(scaled, _) = output {
+                    let smoothing = smoothing
+                        .as_ref()
+                        .map(|source| source.of(component, position, i));
                     render_progressive_scaled_component(
                         scaled,
                         position,
                         i,
                         component.vertical_sample,
-                        mcu_x,
-                        slice,
-                        coefficients.last.get(start_block..).unwrap_or_default(),
-                        qt_table,
+                        component.width_stride / 8,
+                        blocks.0,
+                        blocks.1,
+                        &component.quantization_table,
                         smoothing.as_ref(),
                         &mut tmp,
                     )?;
                     continue;
                 }
-
-                // iterate per every vertical sample.
-                for k in 0..component.vertical_sample {
-                    for j in 0..mcu_x {
-                        // after writing a single stride, we need to skip 8 rows.
-                        // This does the row calculation
-                        let width_stride = k * 8 * component.width_stride;
-                        let start = j * 64 + width_stride;
-
-                        // See https://github.com/etemesi254/zune-image/issues/262 sample 3.
-                        let Some(qt_slice) = slice.get(start..start + 64) else {
-                            return Err(DecodeErrors::FormatStatic(
-                                "Invalid slice , would panic, invalid image",
-                            ));
-                        };
-                        // The last coefficient that is not zero, by zigzag index.
-                        // With smoothing, zeros become others.
-                        let last = match &smoothing {
-                            None => coefficients
-                                .last
-                                .get(start_block + k * mcu_x + j)
-                                .copied()
-                                .unwrap_or(63),
-                            Some(_) => 63,
-                        };
-                        let idct = if last == 0 {
-                            tmp[0] = i32::from(qt_slice[0]) * qt_table[0];
-                            self.idct_1x1_func
-                        } else {
-                            // dequantize
-                            for ((x, out), qt_val) in
-                                qt_slice.iter().zip(tmp.iter_mut()).zip(qt_table.iter())
-                            {
-                                *out = i32::from(*x) * qt_val;
-                            }
-                            if let Some(smoothing) = &smoothing {
-                                smoothing.apply(j, i * component.vertical_sample + k, &mut tmp);
-                            }
-                            if last < 10 {
-                                self.idct_4x4_func
-                            } else {
-                                self.idct_func
-                            }
-                        };
-                        // determine where to write.
-                        let sl = &mut temp_channel[component.idct_pos..];
-
-                        component.idct_pos += 8;
-                        // tmp now contains a dequantized block so idct it
-                        idct(&mut tmp, sl, component.width_stride);
-                    }
-                    // after every write of 8, skip 7 since idct write stride wise 8 times.
-                    //
-                    // Remember each MCU is 8x8 block, so each idct will write 8 strides into
-                    // sl
-                    //
-                    // and component.idct_pos is one stride long
-                    component.idct_pos += 7 * component.width_stride;
-                }
-                component.idct_pos = 0;
+                let mut samples = core::mem::take(&mut component.raw_coeff);
+                let result = transform.mcu_row(component, position, i, blocks, &mut samples);
+                component.raw_coeff = samples;
+                result?;
             }
 
             // process that width up until it's impossible

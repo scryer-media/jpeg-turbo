@@ -517,6 +517,8 @@ pub struct JpegDecoder<T> {
     pub(crate) progressive_bands: bool,
     /// The state of a progressive decode in bands.
     pub(crate) bands: Option<Box<Bands>>,
+    /// The most threads a decode uses.
+    pub(crate) threads: usize,
     /// Forces the band path on or off where it can run.
     #[cfg(test)]
     pub(crate) band_mode: Option<bool>,
@@ -2372,6 +2374,7 @@ where
             refusing: false,
             from_start: false,
             bands: None,
+            threads: 1,
             progressive_bands: true,
             #[cfg(test)]
             band_mode: None,
@@ -2976,6 +2979,32 @@ where
     #[must_use]
     pub const fn progressive_bands(&self) -> bool {
         self.progressive_bands
+    }
+
+    /// Let a decode use up to `threads` threads, the caller's included. One is
+    /// the default, and 0 means one. The threads end with the decode.
+    ///
+    /// The output is the same for any number, damaged and cut files included.
+    /// Callbacks run on the caller's thread, in the same order.
+    ///
+    /// `decode_into`, `decode_rows` and `decode_planes` use them. The entropy
+    /// data is decoded on one thread, so a baseline image takes no more than
+    /// three, and only if the reader holds the rest of the file in memory, as
+    /// [`ZCursor`](crate::ZCursor) does. A decode at a reduced size, an
+    /// incremental one, one of an image of fewer than 131,072 pixels, of a
+    /// baseline image with several scans or of one with a DNL segment stays on
+    /// one thread.
+    ///
+    /// The other threads hold a few MCU rows, whatever the height of the image;
+    /// [`rows_plan`](Self::rows_plan) counts them.
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = threads.max(1);
+    }
+
+    /// The number that [`set_threads`](Self::set_threads) set.
+    #[must_use]
+    pub const fn threads(&self) -> usize {
+        self.threads
     }
 
     /// Replace decoder options and restart any active raw or scanline sequence.

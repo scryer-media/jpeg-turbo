@@ -77,6 +77,9 @@ decoded in bands, which takes more time; `Still::with_progressive_bands(false)`
 turns that off. `Still::memory_estimate` gives the most memory each form of
 output may take.
 
+A decode runs on the caller's thread. `Still::with_threads` lets it use more,
+which pays for large baseline files; the pixels are the same.
+
 A resize to a much smaller picture can start from a reduced one.
 `Still::scale_for` picks the size, here one with at least twice the pixels the
 resize needs on each side, or else the full one:

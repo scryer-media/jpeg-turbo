@@ -75,6 +75,7 @@ pub(super) struct Mode {
     /// Whether a progressive picture may be decoded in bands.
     pub(super) bands: bool,
     pub(super) scale: Scale,
+    pub(super) threads: u16,
 }
 
 /// A file that has been walked.
@@ -218,6 +219,7 @@ impl<'a> Source<'a> {
         let mut decoder = JpegDecoder::new_with_options(ZCursor::new(self.file), options);
         decoder.set_refuse_truncated(mode.truncated == Truncated::Refuse);
         decoder.set_progressive_bands(mode.bands);
+        decoder.set_threads(usize::from(mode.threads));
         decoder
     }
 }

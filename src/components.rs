@@ -71,7 +71,6 @@ pub(crate) struct Components {
     /// The last `vertical_sample + 1` rows of samples of the MCU row before
     /// this one, for an image that is upsampled downwards.
     pub carry: Vec<u8>,
-    pub idct_pos: usize,
     pub x: usize,
     pub w2: usize,
     pub y: usize,
@@ -79,6 +78,16 @@ pub(crate) struct Components {
 }
 
 impl Components {
+    /// This component without its buffers.
+    pub(crate) fn without_samples(&self) -> Components {
+        Components {
+            raw_coeff: Vec::new(),
+            held: Vec::new(),
+            carry: Vec::new(),
+            ..*self
+        }
+    }
+
     /// Create a new instance from three bytes from the start of frame
     #[inline]
     pub fn from(a: [u8; 3], pos: u8) -> Result<Components, DecodeErrors> {
@@ -158,7 +167,6 @@ impl Components {
             raw_coeff: vec![],
             held: vec![],
             carry: vec![],
-            idct_pos: 0,
             x: 0,
             y: 0,
             w2: 0,

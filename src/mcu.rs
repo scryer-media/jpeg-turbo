@@ -7,7 +7,7 @@
  */
 use core::cmp::min;
 
-use crate::bytestream::ZByteReaderTrait;
+use crate::bytestream::{ZByteReaderTrait, ZSeekFrom};
 use crate::colorspace::ColorSpace;
 use crate::log::{error, trace, warn};
 
@@ -15,7 +15,9 @@ use crate::JpegDecoder;
 use crate::alloc_util::try_resize_preserving;
 use crate::bitstream::BitStream;
 use crate::components::SampleRatios;
-use crate::decoder::{HeaderAppendStateSnapshot, MAX_COMPONENTS, McuDecodeOutput};
+use crate::decoder::{
+    HeaderAppendStateSnapshot, MAX_COMPONENTS, McuDecodeOutput, ProgressiveCoefficients,
+};
 use crate::errors::DecodeErrors;
 use crate::huffman::HuffmanTable;
 use crate::marker::Marker;
@@ -23,6 +25,7 @@ use crate::mcu_prog::get_marker;
 use crate::misc::{calculate_padded_width, setup_component_params};
 use crate::rows::McuRow;
 use crate::sink::Sink;
+use crate::threads::{Extent, Feed};
 use crate::worker::color_convert;
 
 /// The size of a DC block for a MCU.
@@ -160,6 +163,186 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         let result = self.decode_mcu_ycbcr_baseline_inner(output, &mut progressive_mcus);
         self.baseline_coefficients = progressive_mcus;
         result
+    }
+
+    /// Whether MCU rows of this scan can be decoded to coefficients with
+    /// [`baseline_row_coefficients`](Self::baseline_row_coefficients), which
+    /// goes back to the start of a row that it does not decode.
+    fn baseline_rows_can_go_back(&mut self, mcu_width: usize) -> bool {
+        if self.expects_dnl
+            || self.dnl_image
+            || self.pending_dnl_height.is_some()
+            || self.components.iter().any(|c| {
+                c.width_stride != mcu_width * c.horizontal_sample * 8
+                    || (!self.scan_subsampled && c.horizontal_sample * c.vertical_sample != 1)
+            })
+        {
+            return false;
+        }
+        // All of the data has to be in memory. Where a reader's buffer ends, a
+        // marker of no meaning is met a block earlier, and going back would
+        // move that place.
+        let Ok(Ok(position)) = self.stream.position().map(usize::try_from) else {
+            return false;
+        };
+        let end = self.stream.seek(ZSeekFrom::End(0));
+        let back = self.stream.set_position(position);
+        back.is_ok()
+            && end.ok().and_then(|end| usize::try_from(end).ok())
+                == position.checked_add(self.stream.window().len())
+    }
+
+    /// Decodes the entropy data of MCU row `row` alone, into `to`, whose
+    /// [`first`](ProgressiveCoefficients::first) blocks are set. The
+    /// coefficients are not multiplied by the quantization table yet.
+    ///
+    /// Returns `false` for a row with an error, a marker out of place, data
+    /// that ran out, or coefficients that do not fit. The decoder is then
+    /// where it was before the row.
+    pub(crate) fn baseline_row_coefficients(
+        &mut self,
+        stream: &mut BitStream,
+        to: &mut [ProgressiveCoefficients; MAX_COMPONENTS],
+        row: usize,
+    ) -> Result<bool, DecodeErrors> {
+        let position = usize::try_from(self.stream.position()?)
+            .map_err(|_| DecodeErrors::FormatStatic("Stream position does not fit in usize"))?;
+        let before = stream.clone();
+        let todo = self.todo;
+        let mut predictions = [0; MAX_COMPONENTS];
+        for (to, component) in predictions.iter_mut().zip(&self.components) {
+            *to = component.dc_pred;
+        }
+        if self.try_baseline_row_coefficients(stream, to, row) == Some(()) {
+            return Ok(true);
+        }
+        *stream = before;
+        self.stream.set_position(position)?;
+        self.todo = todo;
+        for (component, from) in self.components.iter_mut().zip(predictions) {
+            component.dc_pred = from;
+        }
+        Ok(false)
+    }
+
+    #[inline(never)]
+    fn try_baseline_row_coefficients(
+        &mut self,
+        stream: &mut BitStream,
+        to: &mut [ProgressiveCoefficients; MAX_COMPONENTS],
+        row: usize,
+    ) -> Option<()> {
+        #[derive(Clone, Copy)]
+        struct Unit<'t> {
+            component: usize,
+            tables: (&'t HuffmanTable, &'t HuffmanTable),
+            /// The place of the block in the first MCU, and how much further
+            /// on it is in each one after that.
+            first: usize,
+            step: usize,
+            needed: bool,
+        }
+        // Tables are shared, and `self` changes at a restart marker.
+        let tables = self.entropy_tables.clone();
+        let mut units = [None; 16 * MAX_COMPONENTS];
+        let mut count = 0;
+        let mut across = 0;
+        for &index in &self.z_order[..usize::from(self.num_scans)] {
+            let component = self.components.get(index)?;
+            let (h, v) = (component.horizontal_sample, component.vertical_sample);
+            let line = component.width_stride / 8;
+            across = line / h;
+            let first = (row * v * line).checked_sub(to[index].first)?;
+            let tables = BitStream::get_dc_ac_tables(
+                &tables,
+                component.dc_huff_table % MAX_COMPONENTS,
+                component.ac_huff_table % MAX_COMPONENTS,
+            )
+            .ok()?;
+            for y in 0..v {
+                for x in 0..h {
+                    *units.get_mut(count)? = Some(Unit {
+                        component: index,
+                        tables,
+                        first: first + y * line + x,
+                        step: h,
+                        needed: component.needed,
+                    });
+                    count += 1;
+                }
+            }
+        }
+        // The coefficients are multiplied where they are transformed.
+        let ones = [1_i32; DCT_BLOCK];
+        // Not zero once a DC coefficient took more than 16 bits.
+        let mut wide = 0;
+        for column in 0..across {
+            stream.begin_mcu();
+            for unit in units[..count].iter().flatten() {
+                let (dc_table, ac_table) = unit.tables;
+                if !unit.needed {
+                    let discarded = stream.discard_mcu_block(&mut self.stream, dc_table, ac_table);
+                    discarded.ok()?;
+                    continue;
+                }
+                let place = unit.first + column * unit.step;
+                let to = &mut to[unit.component];
+                let (blocks, _) = to.values.as_chunks_mut::<DCT_BLOCK>();
+                let (block, last) = (blocks.get_mut(place)?, to.last.get_mut(place)?);
+                *block = [0; DCT_BLOCK];
+                let prediction = &mut self.components[unit.component].dc_pred;
+                let fast = stream.decode_mcu_block_fast::<false, _, _>(
+                    &mut self.stream,
+                    dc_table,
+                    ac_table,
+                    &ones,
+                    block,
+                    prediction,
+                );
+                let len = if fast >= 0 {
+                    fast as u16
+                } else if fast <= -2 {
+                    let source = &mut self.stream;
+                    stream
+                        .decode_mcu_block_resume_ac(source, ac_table, &ones, block, fast)
+                        .ok()?
+                } else {
+                    let source = &mut self.stream;
+                    stream
+                        .decode_mcu_block(source, dc_table, ac_table, &ones, block, prediction)
+                        .ok()?
+                };
+                wide |= *prediction ^ i32::from(*prediction as i16);
+                *last = len.saturating_sub(1).min(63) as u8;
+            }
+            self.todo = self.todo.wrapping_sub(1);
+            if self.todo == 0 {
+                self.handle_rst_main_with_status(stream).ok()?;
+            }
+        }
+        // A marker that ends the scan is met ahead of the last MCUs, and
+        // nothing follows from it before the last MCU row.
+        let expected = matches!(
+            stream.marker(),
+            None | Some(
+                Marker::RST(_)
+                    | Marker::EOI
+                    | Marker::SOS
+                    | Marker::DAC
+                    | Marker::DHT
+                    | Marker::DQT
+                    | Marker::DRI
+                    | Marker::COM
+                    | Marker::APP(_)
+            )
+        );
+        (expected
+            && wide == 0
+            && self.todo != 0
+            && !stream.truncated()
+            && stream.overread_by() == 0
+            && !*stream.seen_eoi())
+        .then_some(())
     }
 
     /// Inner implementation of [`Self::decode_mcu_ycbcr_baseline`].
@@ -409,14 +592,38 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
             trace!("Decoding MCU width: {mcu_width}, height: {scan_mcu_height}");
 
-            let scan_start_row = resume_row;
+            let mut scan_start_row = resume_row;
             let scan_start_col = resume_col;
             resume_row = 0;
             resume_col = 0;
+            let mut cancel = self.cancel_debounced(mcu_width);
+            if all_components_in_first_scan
+                && !resuming
+                && self.threads > 1
+                && scan_mcu_height == mcu_height
+                && self.baseline_rows_can_go_back(mcu_width)
+                && let McuDecodeOutput::Pixels(pixels) = output
+            {
+                let result = self.rows_on_threads(
+                    pixels,
+                    Feed::Baseline(&mut stream),
+                    None,
+                    Extent {
+                        mcu_rows: mcu_height,
+                        width,
+                        padded_width,
+                    },
+                    &mut cancel,
+                    &mut pixels_written,
+                );
+                if pixels_written > 0 {
+                    self.pixels_decoded = pixels_written;
+                }
+                scan_start_row = result?;
+            }
             let mut has_delayed_rows =
                 all_components_in_first_scan && scan_start_row > 0 && scan_start_row < mcu_height;
 
-            let mut cancel = self.cancel_debounced(mcu_width);
             for i in scan_start_row..scan_mcu_height {
                 let start_col = if i == scan_start_row {
                     scan_start_col
@@ -1490,7 +1697,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     let (dc_table, ac_table) = (blk.dc_table, blk.ac_table);
                     let qt_table = &component.quantization_table;
 
-                    let fast_len = stream.decode_mcu_block_fast::<false, _>(
+                    let fast_len = stream.decode_mcu_block_fast::<false, _, _>(
                         &mut self.stream,
                         dc_table,
                         ac_table,
@@ -1997,7 +2204,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     let (dc_table, ac_table) = (blk.dc_table, blk.ac_table);
                     let qt_table = &component.quantization_table;
 
-                    let fast_len = stream.decode_mcu_block_fast::<false, _>(
+                    let fast_len = stream.decode_mcu_block_fast::<false, _, _>(
                         &mut self.stream,
                         dc_table,
                         ac_table,

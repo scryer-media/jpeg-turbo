@@ -65,9 +65,9 @@ pub(crate) struct ScanCursor {
 /// The state of a decode in bands.
 #[derive(Default)]
 pub(crate) struct Bands {
-    scans: Vec<ScanCursor>,
+    pub(crate) scans: Vec<ScanCursor>,
     /// One MCU row of coefficients, for pass two.
-    row: [ProgressiveCoefficients; MAX_COMPONENTS],
+    pub(crate) row: [ProgressiveCoefficients; MAX_COMPONENTS],
     /// The decoder's state at the end of pass one, put back after pass two.
     end: Option<ScanCursor>,
 }
@@ -80,11 +80,14 @@ impl Bands {
 }
 
 /// What a progressive decode holds of the coefficients, in bytes.
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct CoefficientMemory {
     /// Every coefficient of the image.
     pub(crate) planes: usize,
     /// A decode in bands at its most, for the scans the options allow.
     pub(crate) bands: usize,
+    /// How much less than that the second pass holds, the one that makes rows.
+    pub(crate) spare: usize,
 }
 
 impl CoefficientMemory {
@@ -127,6 +130,7 @@ impl CoefficientMemory {
         Some(Self {
             planes,
             bands: one.max(two).saturating_add(scans.saturating_mul(per_scan)),
+            spare: one.saturating_sub(two),
         })
     }
 
@@ -419,18 +423,26 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         self.leave_scan(cursor)
     }
 
-    /// Pass two: decode every scan's part of MCU row `row`.
+    /// Pass two: decode every scan's part of MCU row `row`, into `to`, whose
+    /// [`first`](ProgressiveCoefficients::first) blocks are set.
     pub(crate) fn decode_band(
         &mut self,
-        bands: &mut Bands,
+        scans: &mut [ScanCursor],
+        to: &mut [ProgressiveCoefficients; MAX_COMPONENTS],
         row: usize,
     ) -> Result<(), DecodeErrors> {
-        for (component, band) in self.components.iter().zip(&mut bands.row) {
-            band.values.fill(0);
-            band.last.fill(0);
-            band.first = row * component.vertical_sample * (component.width_stride / 8);
+        for (component, band) in self.components.iter().zip(to.iter_mut()) {
+            let blocks = component.vertical_sample * (component.width_stride / 8);
+            let first = (row * blocks).saturating_sub(band.first);
+            let last = band.last.get_mut(first..first + blocks);
+            let values = first * DCT_BLOCK..(first + blocks) * DCT_BLOCK;
+            let (Some(last), Some(values)) = (last, band.values.get_mut(values)) else {
+                return Err(DecodeErrors::FormatStatic("Component buffer too small"));
+            };
+            last.fill(0);
+            values.fill(0);
         }
-        for cursor in &mut bands.scans {
+        for cursor in scans {
             let component = cursor.z_order[0];
             // A component the output does not use is only decoded where its
             // scan is shared.
@@ -441,7 +453,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             if rows.is_empty() {
                 continue;
             }
-            self.decode_scan_rows(cursor, &mut bands.row, rows)?;
+            self.decode_scan_rows(cursor, to, rows)?;
         }
         Ok(())
     }

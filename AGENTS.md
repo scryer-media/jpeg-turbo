@@ -29,8 +29,10 @@ it, from mozjpeg and from jpegli. `COPYRIGHT.md` names the files.
   `src/options.rs` and `src/log.rs` come from `zune-core`.
 - `src/mcu.rs` decodes baseline images, `src/mcu_prog.rs` progressive ones,
   and `src/mcu_prog_band.rs` progressive ones in bands. `src/sink.rs` takes
-  the rows. `src/scaled.rs` decodes at a reduced size, and `src/plan.rs` says
-  what memory a decode by rows takes.
+  the rows. `src/transform.rs` and `src/rows.rs` make samples and rows of
+  coefficients, and `src/threads.rs` divides that among threads.
+  `src/scaled.rs` decodes at a reduced size, and `src/plan.rs` says what memory
+  a decode by rows takes.
 - `src/idct/`, `src/color_convert/` and `src/upsampler/` hold the portable code
   and the vector kernels. `src/cpu.rs` asks which of them, and of the encoder's,
   the CPU can run.

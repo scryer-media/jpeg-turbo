@@ -3,7 +3,8 @@
 This crate beside libjpeg-turbo, mozjpeg and jpegli. The tools are in
 `tools/oracle` and `tools/bench`.
 
-- Machine: Apple M5 Max, 18 cores, macOS 27.2.1. Everything runs on one thread.
+- Machine: Apple M5 Max, 18 cores, macOS 27.2.1. Everything runs on one
+  thread, but for the table of threads.
 - libjpeg-turbo `a09e1684e478`, mozjpeg `08265790774c`, jpegli `c7d342c25d35`, all
   with their vector code.
 - libjpeg-turbo decodes as it does by default: the slow integer transform and
@@ -65,6 +66,34 @@ stands for libjpeg-turbo, reads and writes piece by piece as `rows` does.
 `whole` fills one buffer, which its memory includes. `rows` hands rows out as
 they are ready. `banded` also decodes a progressive file in bands, which reads it
 several times.
+
+## Decoding on several threads
+
+48 posters and backdrops of films and series, decoded whole to RGB. The times are
+milliseconds for all pictures of a row, each the best of 9 rounds, while the
+machine was busy with other work. The second group is one 4:2:0 photograph, scaled
+to these widths, for which 60 rounds were taken.
+
+| Pictures | libjpeg-turbo | 1 thread | 2 threads | 4 threads |
+| --- | --: | --: | --: | --: |
+| Backdrops, baseline | 201.2 | 152.8 | 98.3 | 95.4 |
+| Posters, baseline | 191.3 | 147.5 | 100.7 | 104.4 |
+| Backdrops, progressive | 237.5 | 166.3 | 152.9 | 148.9 |
+| Posters, progressive | 71.3 | 51.3 | 46.1 | 46.2 |
+| Backdrops, progressive, in bands | 240.1 | 283.6 | 255.6 | 256.0 |
+| Posters, progressive, in bands | 71.1 | 83.2 | 72.1 | 72.1 |
+| 342 wide, baseline | 0.6 | 0.5 | 0.4 | 0.4 |
+| 1000 wide, baseline | 4.8 | 3.6 | 2.8 | 2.9 |
+| 1000 wide, progressive | 11.7 | 8.6 | 8.2 | 8.2 |
+
+The most bytes a decode by rows holds, in KiB:
+
+| Picture | 1 thread | 2 threads | 4 threads |
+| --- | --: | --: | --: |
+| 3840x2160 4:2:0 baseline | 161 | 1908 | 2030 |
+| 2000x3000 4:2:0 baseline | 100 | 1014 | 1078 |
+| 3840x2160 4:2:0 progressive | 24635 | 25656 | 26096 |
+| 3840x2160 4:2:0 progressive, in bands | 1571 | 2105 | 2105 |
 
 ## Encoders
 

@@ -123,6 +123,34 @@ pub(crate) struct PlaneSink<'a> {
 }
 
 impl PlaneSink<'_> {
+    /// Hands over an MCU row of `component`, `stride` samples a row, as far as
+    /// the image goes.
+    pub(crate) fn emit(
+        &mut self,
+        component: usize,
+        stride: usize,
+        samples: &[u8],
+    ) -> Result<(), DecodeErrors> {
+        let width = self.layout[component].width;
+        if stride < width || width == 0 {
+            return Err(DecodeErrors::FormatStatic("Missing component samples"));
+        }
+        let rows = (samples.len() / stride).min(self.rows_left(component));
+        if rows == 0 {
+            return Ok(());
+        }
+        let first_row = self.done[component];
+        self.done[component] += rows;
+        flow((self.f)(PlaneRows {
+            component,
+            width,
+            first_row,
+            rows,
+            stride,
+            samples: &samples[..rows * stride],
+        }))
+    }
+
     fn rows_left(&self, component: usize) -> usize {
         self.layout[component].height - self.done[component].min(self.layout[component].height)
     }
@@ -379,8 +407,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 }
             }
             Sink::Planes(p) => {
-                for component in 0..p.components {
-                    self.plane_rows_into(p, component)?;
+                for (index, component) in self.components.iter().enumerate().take(p.components) {
+                    p.emit(index, component.width_stride, &component.raw_coeff)?;
                 }
             }
         }
@@ -424,35 +452,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             self.output_rows(r, Some(row), pixels_written)?;
         }
         Ok(())
-    }
-
-    /// Hand over the MCU row of `component` that is in its sample buffer.
-    fn plane_rows_into(
-        &self,
-        sink: &mut PlaneSink<'_>,
-        component: usize,
-    ) -> Result<(), DecodeErrors> {
-        const MISSING: DecodeErrors = DecodeErrors::FormatStatic("Missing component samples");
-        let source = self.components.get(component).ok_or(MISSING)?;
-        let width = sink.layout[component].width;
-        let stride = source.width_stride;
-        if stride < width || width == 0 {
-            return Err(MISSING);
-        }
-        let rows = (source.raw_coeff.len() / stride).min(sink.rows_left(component));
-        if rows == 0 {
-            return Ok(());
-        }
-        let first_row = sink.done[component];
-        sink.done[component] += rows;
-        flow((sink.f)(PlaneRows {
-            component,
-            width,
-            first_row,
-            rows,
-            stride,
-            samples: &source.raw_coeff[..rows * stride],
-        }))
     }
 
     /// The scan ended early: output the MCU row that waits, and the rows a

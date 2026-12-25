@@ -9,12 +9,14 @@
 use crate::JpegDecoder;
 use crate::alloc_util::try_resize_preserving;
 use crate::bytestream::ZByteReaderTrait;
+use crate::color_convert::ColorConvertRowPtr;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64"))]
 use crate::color_convert::PairFn;
 use crate::colorspace::ColorSpace;
 use crate::components::{Components, SampleRatios};
-use crate::decoder::MAX_COMPONENTS;
+use crate::decoder::{ColorConvert16Ptr, MAX_COMPONENTS};
 use crate::errors::DecodeErrors;
+use crate::options::DecoderOptions;
 use crate::sink::RowSink;
 use crate::worker::color_convert;
 
@@ -230,13 +232,73 @@ fn grow(scratch: &mut Vec<i16>, len: usize) -> Result<&mut [i16], DecodeErrors> 
     Ok(&mut scratch[..len])
 }
 
+/// The samples of a component that the next MCU row needs of an image that is
+/// interpolated downwards: the last group of rows, and above it the row that
+/// interpolation reads.
+pub(crate) fn seam_len(component: &Components) -> usize {
+    let above = usize::from(is_interpolated_down(core::slice::from_ref(component)));
+    (component.vertical_sample + above) * component.width_stride
+}
+
+/// What the lanes of `components` take, and the sums of two rows, which only
+/// upsampling both ways needs.
+fn lanes_len(components: &[Components]) -> (usize, usize) {
+    let shared = components
+        .iter()
+        .filter(|c| c.sample_ratio == SampleRatios::HV)
+        .map(|c| 2 * c.width_stride)
+        .max()
+        .unwrap_or(0);
+    let lanes = components.iter().map(|component| {
+        let (input, out) = lane_rows(component.sample_ratio);
+        (input + out) * component.width_stride
+    });
+    (lanes.sum(), shared)
+}
+
 fn is_interpolated_down(components: &[Components]) -> bool {
     components
         .iter()
         .any(|c| matches!(c.sample_ratio, SampleRatios::HV | SampleRatios::V))
 }
 
+/// What of the frame and the options making rows takes, without the reader:
+/// threads share it.
+#[derive(Clone, Copy)]
+pub(crate) struct RowMaker {
+    options: DecoderOptions,
+    h_max: usize,
+    v_max: usize,
+    height: usize,
+    /// A DNL segment is still to state the height.
+    expects_dnl: bool,
+    coeff: usize,
+    sample_ratio: SampleRatios,
+    is_interleaved: bool,
+    luma_from_all: bool,
+    input_colorspace: ColorSpace,
+    color_convert_16: ColorConvert16Ptr,
+    color_convert_row: Option<ColorConvertRowPtr>,
+}
+
 impl<T: ZByteReaderTrait> JpegDecoder<T> {
+    pub(crate) fn row_maker(&self) -> RowMaker {
+        RowMaker {
+            options: self.options,
+            h_max: self.h_max,
+            v_max: self.v_max,
+            height: usize::from(self.info.height),
+            expects_dnl: self.expects_dnl,
+            coeff: self.coeff,
+            sample_ratio: self.info.sample_ratio,
+            is_interleaved: self.is_interleaved,
+            luma_from_all: self.luma_from_all(),
+            input_colorspace: self.input_colorspace,
+            color_convert_16: self.color_convert_16,
+            color_convert_row: self.color_convert_row,
+        }
+    }
+
     /// Writes the rows that the MCU row `at`, whose samples are in the
     /// components' buffers, finishes: into `pixels` from byte
     /// `pixels_written` on, a row every `output_stride` bytes, as far as
@@ -264,19 +326,119 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         Ok(())
     }
 
+    /// [`RowMaker::extend_edges`] on the components' buffers.
+    pub(crate) fn extend_edges(&mut self, index: usize, width: usize) -> Result<(), DecodeErrors> {
+        self.row_maker()
+            .extend_edges(&mut self.components, index, width)
+    }
+
+    /// [`RowMaker::finish_rows`] on the components' buffers.
+    pub(crate) fn finish_rows(
+        &mut self,
+        out: &mut RowsOut<'_, '_>,
+        at: McuRow,
+        width: usize,
+        padded_width: usize,
+    ) -> Result<(), DecodeErrors> {
+        self.row_maker().finish_rows(
+            &mut self.components,
+            &mut self.upsampler_scratch,
+            out,
+            at,
+            (width, padded_width),
+        )
+    }
+
+    /// Hands `out` the rows that wait for an MCU row that will not come.
+    #[cold]
+    pub(crate) fn flush_delayed_rows(
+        &mut self,
+        out: &mut RowsOut<'_, '_>,
+        width: usize,
+        padded_width: usize,
+    ) -> Result<(), DecodeErrors> {
+        let maker = self.row_maker();
+        if maker.rows_are_samples() || !is_interpolated_down(&self.components) {
+            return Ok(());
+        }
+        let shape = maker.shape(out, width, padded_width)?;
+        maker.convert_rows(
+            &mut self.components,
+            out,
+            Part::Waiting,
+            shape,
+            &mut self.upsampler_scratch,
+        )
+    }
+}
+
+impl RowMaker {
+    /// Whether the lowest rows of an MCU row wait for the next one.
+    pub(crate) fn rows_wait(&self, components: &[Components]) -> bool {
+        !self.rows_are_samples() && is_interpolated_down(components)
+    }
+
+    /// The rows of output that an MCU row gives.
+    pub(crate) fn rows_per_mcu_row(&self) -> usize {
+        if self.rows_are_samples() {
+            self.sample_rows()
+        } else {
+            8 * self.v_max
+        }
+    }
+
+    /// The samples of two bytes that making rows works in.
+    pub(crate) fn scratch_len(
+        &self,
+        components: &[Components],
+        (width, padded_width): (usize, usize),
+    ) -> usize {
+        if self.rows_are_samples() {
+            return match self.samples_used(components) {
+                (_, true) => 0,
+                (used, false) => used * padded_width,
+            };
+        }
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64"))]
+        if self
+            .pair_kernel(components, (width, padded_width))
+            .is_some()
+        {
+            return 0;
+        }
+        let used = components.len().min(MAX_COMPONENTS);
+        let (lanes, shared) = lanes_len(&components[..used]);
+        lanes + shared
+    }
+
+    pub(crate) const fn v_max(&self) -> usize {
+        self.v_max
+    }
+
+    fn sample_rows(&self) -> usize {
+        match self.sample_ratio {
+            SampleRatios::Generic(_, v) => 8 * v * self.coeff,
+            _ => 8 * self.coeff,
+        }
+    }
+
     /// Repeats the last column and the last row of the image in the samples
     /// past them.
-    pub(crate) fn extend_edges(&mut self, index: usize, width: usize) -> Result<(), DecodeErrors> {
+    pub(crate) fn extend_edges(
+        &self,
+        components: &mut [Components],
+        index: usize,
+        width: usize,
+    ) -> Result<(), DecodeErrors> {
         if self.h_max == 0 || self.v_max == 0 {
             return Err(DecodeErrors::FormatStatic("Invalid component sampling"));
         }
-        for component in &mut self.components {
+        for component in components {
             if component.raw_coeff.is_empty() {
                 continue;
             }
             let visible_width = (width * component.horizontal_sample).div_ceil(self.h_max);
-            let visible_height =
-                (usize::from(self.info.height) * component.vertical_sample).div_ceil(self.v_max);
+            let visible_height = (self.height * component.vertical_sample).div_ceil(self.v_max);
             let stride = component.width_stride;
             if visible_width == 0
                 || visible_width > stride
@@ -318,57 +480,34 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// Hands `out` the rows that the MCU row `at` finishes, and keeps the
     /// samples that the next one needs. The samples have their edges.
     pub(crate) fn finish_rows(
-        &mut self,
+        &self,
+        components: &mut [Components],
+        scratch: &mut Vec<i16>,
         out: &mut RowsOut<'_, '_>,
         at: McuRow,
-        width: usize,
-        padded_width: usize,
+        (width, padded_width): (usize, usize),
     ) -> Result<(), DecodeErrors> {
         let last = at.index + 1 >= at.count;
         let shape = self.shape(out, width, padded_width)?;
-        let mut scratch = core::mem::take(&mut self.upsampler_scratch);
-        let result = if self.rows_are_samples() {
-            self.convert_samples(out, shape, &mut scratch)
+        if self.rows_are_samples() {
+            self.convert_samples(components, out, shape, scratch)?;
         } else {
             let part = Part::Row {
                 first: at.index == 0,
                 last,
             };
-            self.convert_rows(out, part, shape, &mut scratch)
-        };
-        self.upsampler_scratch = scratch;
-        result?;
-        if !last && !self.rows_are_samples() && is_interpolated_down(&self.components) {
-            for component in self.components.iter_mut().filter(|c| c.needed) {
-                let start = component
-                    .raw_coeff
-                    .len()
-                    .checked_sub(component.carry.len())
-                    .ok_or(MISSING)?;
-                component
-                    .carry
-                    .copy_from_slice(&component.raw_coeff[start..]);
+            self.convert_rows(components, out, part, shape, scratch)?;
+        }
+        if !last && self.rows_wait(components) {
+            for component in components.iter_mut().filter(|c| c.needed) {
+                let Components {
+                    raw_coeff, carry, ..
+                } = component;
+                let start = raw_coeff.len().checked_sub(carry.len()).ok_or(MISSING)?;
+                carry.copy_from_slice(&raw_coeff[start..]);
             }
         }
         Ok(())
-    }
-
-    /// Hands `out` the rows that wait for an MCU row that will not come.
-    #[cold]
-    pub(crate) fn flush_delayed_rows(
-        &mut self,
-        out: &mut RowsOut<'_, '_>,
-        width: usize,
-        padded_width: usize,
-    ) -> Result<(), DecodeErrors> {
-        if self.rows_are_samples() || !is_interpolated_down(&self.components) {
-            return Ok(());
-        }
-        let shape = self.shape(out, width, padded_width)?;
-        let mut scratch = core::mem::take(&mut self.upsampler_scratch);
-        let result = self.convert_rows(out, Part::Waiting, shape, &mut scratch);
-        self.upsampler_scratch = scratch;
-        result
     }
 
     fn shape(
@@ -400,37 +539,41 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// subsampled, or only the first one is output.
     fn rows_are_samples(&self) -> bool {
         !self.is_interleaved
-            || (self.options.jpeg_get_out_colorspace() == ColorSpace::Luma && !self.luma_from_all())
+            || (self.options.jpeg_get_out_colorspace() == ColorSpace::Luma && !self.luma_from_all)
+    }
+
+    /// The components that [`convert_samples`](Self::convert_samples) reads,
+    /// and whether their samples are the output.
+    fn samples_used(&self, components: &[Components]) -> (usize, bool) {
+        let output = self.options.jpeg_get_out_colorspace();
+        let used = if output == ColorSpace::Luma && !self.luma_from_all {
+            1
+        } else {
+            components.len().min(MAX_COMPONENTS)
+        };
+        let plain = used == 1
+            && output == ColorSpace::Luma
+            && matches!(self.input_colorspace, ColorSpace::YCbCr | ColorSpace::Luma);
+        (used, plain)
     }
 
     /// The rows of an image without subsampling, or of its first component.
     fn convert_samples(
         &self,
+        components: &[Components],
         out: &mut RowsOut<'_, '_>,
         shape: Shape,
         scratch: &mut Vec<i16>,
     ) -> Result<(), DecodeErrors> {
-        let output = self.options.jpeg_get_out_colorspace();
-        let count = match self.info.sample_ratio {
-            SampleRatios::Generic(_, v) => 8 * v * self.coeff,
-            _ => 8 * self.coeff,
-        };
-        let used = if output == ColorSpace::Luma && !self.luma_from_all() {
-            1
-        } else {
-            self.components.len().min(MAX_COMPONENTS)
-        };
+        let count = self.sample_rows();
+        let (used, plain) = self.samples_used(components);
         let padded_width = shape.padded_width;
         let samples = |component: usize, row: usize| {
-            self.components[component]
+            components[component]
                 .raw_coeff
                 .get(row * padded_width..(row + 1) * padded_width)
                 .ok_or(MISSING)
         };
-        // The samples are the output.
-        let plain = used == 1
-            && output == ColorSpace::Luma
-            && matches!(self.input_colorspace, ColorSpace::YCbCr | ColorSpace::Luma);
         let wide = grow(scratch, if plain { 0 } else { used * padded_width })?;
         for row in 0..count {
             let room = out.write(false, shape.row_bytes, |to, _| {
@@ -480,18 +623,17 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// They come in groups of `v_max`, eight an MCU row, that no row of
     /// samples crosses.
     fn convert_rows(
-        &mut self,
+        &self,
+        components: &mut [Components],
         out: &mut RowsOut<'_, '_>,
         part: Part,
         shape: Shape,
         scratch: &mut Vec<i16>,
     ) -> Result<(), DecodeErrors> {
-        let down = is_interpolated_down(&self.components);
+        let down = is_interpolated_down(components);
         if down {
-            for component in self.components.iter_mut().filter(|c| c.needed) {
-                // The last group, and above it the row that interpolation reads.
-                let above = usize::from(is_interpolated_down(core::slice::from_ref(component)));
-                let len = (component.vertical_sample + above) * component.width_stride;
+            for component in components.iter_mut().filter(|c| c.needed) {
+                let len = seam_len(component);
                 if component.carry.len() != len {
                     try_resize_preserving(
                         &mut component.carry,
@@ -510,8 +652,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         };
 
         #[cfg(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64"))]
-        if let Some(convert) = self.pair_kernel(shape) {
-            let [luma, cb, cr] = core::array::from_fn(|c| Source::new(&self.components[c], part));
+        if let Some(convert) = self.pair_kernel(components, (shape.width, shape.padded_width)) {
+            let [luma, cb, cr] = core::array::from_fn(|c| Source::new(&components[c], part));
             for group in groups {
                 let room = out.write(true, shape.row_bytes, |top, bottom| {
                     let (above, below) = cb.neighbours(group);
@@ -534,20 +676,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         }
 
         let padded_width = shape.padded_width;
-        let used = self.components.len().min(MAX_COMPONENTS);
-        let components = &self.components[..used];
-        // The sums of two rows, which only upsampling both ways needs.
-        let shared_len = components
-            .iter()
-            .filter(|c| c.sample_ratio == SampleRatios::HV)
-            .map(|c| 2 * c.width_stride)
-            .max()
-            .unwrap_or(0);
-        let len = components.iter().fold(shared_len, |len, component| {
-            let (input, out) = lane_rows(component.sample_ratio);
-            len + (input + out) * component.width_stride
-        });
-        let (shared, mut rest) = grow(scratch, len)?.split_at_mut(shared_len);
+        let used = components.len().min(MAX_COMPONENTS);
+        let components = &components[..used];
+        let (lanes_len, shared_len) = lanes_len(components);
+        let (shared, mut rest) = grow(scratch, shared_len + lanes_len)?.split_at_mut(shared_len);
         let mut lanes: [Lane<'_>; MAX_COMPONENTS] = core::array::from_fn(|index| {
             let (input, out) = components.get(index).map_or((0, 0), |component| {
                 let (input, out) = lane_rows(component.sample_ratio);
@@ -595,30 +727,34 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
     /// The kernel that upsamples and converts two rows of this image at once.
     #[cfg(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64"))]
-    fn pair_kernel(&self, shape: Shape) -> Option<PairFn> {
+    fn pair_kernel(
+        &self,
+        components: &[Components],
+        (width, padded_width): (usize, usize),
+    ) -> Option<PairFn> {
         use crate::color_convert::ycbcr_h1v2_pair;
 
         #[cfg(target_arch = "aarch64")]
         let vector = self.options.use_neon();
         #[cfg(not(target_arch = "aarch64"))]
         let vector = self.options.use_sse2();
-        let [luma, cb, cr] = &self.components[..] else {
+        let [luma, cb, cr] = components else {
             return None;
         };
         let ratios = [luma, cb, cr].map(|c| c.sample_ratio);
         if !vector
             || self.input_colorspace != ColorSpace::YCbCr
             || self.v_max != 2
-            || luma.width_stride != shape.padded_width
+            || luma.width_stride != padded_width
         {
             return None;
         }
         let output = self.options.jpeg_get_out_colorspace();
         if ratios == [SampleRatios::None, SampleRatios::V, SampleRatios::V]
-            && shape.width >= 16
+            && width >= 16
             && self.h_max == 1
-            && cb.width_stride == shape.padded_width
-            && cr.width_stride == shape.padded_width
+            && cb.width_stride == padded_width
+            && cr.width_stride == padded_width
         {
             return match output {
                 ColorSpace::RGB => Some(ycbcr_h1v2_pair::<3, false>),
@@ -630,12 +766,12 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         }
         #[cfg(target_arch = "aarch64")]
         if ratios == [SampleRatios::None, SampleRatios::HV, SampleRatios::HV]
-            && shape.width >= 32
-            && shape.width == shape.padded_width
-            && shape.width.is_multiple_of(16)
+            && width >= 32
+            && width == padded_width
+            && width.is_multiple_of(16)
             && self.h_max == 2
-            && cb.width_stride == shape.padded_width / 2
-            && cr.width_stride == shape.padded_width / 2
+            && cb.width_stride == padded_width / 2
+            && cr.width_stride == padded_width / 2
         {
             use crate::color_convert::ycbcr_h2v2_pair;
             return match output {

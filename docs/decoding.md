@@ -130,6 +130,7 @@ stack. It has these parts:
 | a few rows of 2 bytes for each sample, which bring the components to one size | every form but `decode_coded_rows` |
 | the coefficients of the whole picture, 2 bytes for each stored sample and 1 for each block of 64 | a progressive file |
 | the same at 4 bytes for each stored sample | a baseline file whose first scan does not have every component |
+| with `with_threads`, a few rows of blocks more: their coefficients, their samples and the pixels made of them | a picture that is decoded on more than one thread |
 | the metadata, about twice, the longest segment, the Huffman tables, and 20 KiB | always |
 
 `write_rgba8`, `write_rgb8` and `write_gray8` put the pixels in the caller's
@@ -140,6 +141,26 @@ takes less than its coefficients would. The scans are then gone over twice, for
 a map of 8 bytes for each block of 64 samples and then for a row of blocks at a
 time. This goes for every size, needs `Truncated::Refuse`, and is turned off by
 `with_progressive_bands(false)`. The estimate is for the way that is taken.
+
+## Threads
+
+A decode runs on the caller's thread. `Still::with_threads` lets it use more,
+which it starts and ends itself. The pixels, the errors and the order of the
+rows stay the same, and closures are called on the caller's thread.
+
+The caller's thread decodes the entropy data and the others make pixels of it,
+so there is a limit to what threads bring:
+
+- A baseline file uses up to three.
+- A progressive file uses up to four, or two when it is decoded in bands. Most
+  of its time goes into the entropy data, so it gains much less.
+- One thread does it all for a picture of fewer than 131,072 pixels, at a
+  reduced size, and for a baseline file that stores one component after the
+  other.
+
+The rows of blocks that are under way at one time are bounded, whatever the
+height of the picture. `Still::memory_estimate` counts them. It leaves out the
+stacks of the threads.
 
 ## Files that are cut short
 

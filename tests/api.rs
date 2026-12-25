@@ -2,8 +2,9 @@
 //! form of output, and the limits and errors on the way there.
 
 use jpeg_turbo::{
-    Color, ColorSpace, DecodeError, DecodeLimits, DecoderOptions, JpegDecoder, Layout, Limit,
-    MAX_DIMENSION, MAX_PIXELS, Malformed, Still, Truncated, Unsupported, ZCursor, decode, read,
+    Color, ColorSpace, DecodeError, DecodeLimits, DecoderOptions, Effort, EncodeOptions,
+    JpegDecoder, Layout, Limit, MAX_DIMENSION, MAX_PIXELS, Malformed, Still, Truncated,
+    Unsupported, ZCursor, decode, encode_rgb8, read,
 };
 
 macro_rules! images {
@@ -534,6 +535,57 @@ enum Reason {
 impl From<DecodeError> for Reason {
     fn from(error: DecodeError) -> Self {
         Self::Decode(error)
+    }
+}
+
+/// Pictures large enough for a decode to use the threads it may.
+#[test]
+fn threads_do_not_change_the_pixels() {
+    let (width, height) = (1500_u32, 1100_u32);
+    let pixels: Vec<u8> = (0..width * height)
+        .flat_map(|i| {
+            let (x, y) = (i % width, i / width);
+            [x * y / 97, x / 5 + (y * 7 % 31), (x ^ y) / 3].map(|v| v as u8)
+        })
+        .collect();
+    for progressive in [false, true] {
+        let options = EncodeOptions::new(70)
+            .with_effort(Effort::Fastest)
+            .with_progressive(progressive);
+        let file = encode_rgb8(&pixels, width, height, &options).unwrap();
+        let cut = &file[..file.len() / 2];
+        let one = open(&file);
+        let (rgba, rgb, gray) = (
+            one.to_rgba8().unwrap(),
+            one.to_rgb8().unwrap(),
+            one.to_gray8().unwrap(),
+        );
+        let filled = open(cut).with_truncated(Truncated::Fill).to_rgb8().unwrap();
+        for threads in [0, 2, 4, u16::MAX] {
+            let name = format!("progressive {progressive}, {threads} threads");
+            check_outputs(
+                &name,
+                &one.clone().with_threads(threads),
+                &rgba,
+                &rgb,
+                &gray,
+            );
+            let cut = open(cut).with_threads(threads);
+            assert_eq!(cut.to_rgb8(), Err(DecodeError::Truncated), "{name}");
+            let cut = cut.with_truncated(Truncated::Fill);
+            assert!(cut.to_rgb8().unwrap() == filled, "{name}, cut");
+
+            let still = one.clone().with_threads(threads);
+            let mut calls = 0;
+            let result = still.decode_pixel_rows(|rows| {
+                calls += 1;
+                if rows.rows().contains(&500) {
+                    return Err(Reason::Enough);
+                }
+                Ok(())
+            });
+            assert_eq!((result, calls), (Err(Reason::Enough), 501), "{name}");
+        }
     }
 }
 

@@ -67,6 +67,8 @@ Decoding:
   several bytes, up to two coefficients at a time in baseline images.
   `ZByteReaderTrait::take_window` hands the window out; a reader without one
   is read as before.
+- `JpegDecoder::set_threads` lets a decode use more than one thread. zune-jpeg
+  decodes on one, which is the default here.
 - `read` and `Still` are a second way to decode, beside `JpegDecoder`. They
   hold a file to `DecodeLimits` before anything is decoded, and refuse a file
   whose data ends early.
@@ -122,6 +124,8 @@ The first version of the fork.
 - `Still::with_scale` decodes at 1/2, 1/4 or 1/8 of the size, in every form of
   output, and `Still::scale_for` picks the size for a resize. Rows are handed
   out as they are decoded there too.
+- `Still::with_threads` lets a decode use more threads than the caller's. The
+  pixels are the same for any number.
 - `Still::decode_coded_rows` hands out the components as the file stores them, a
   few rows at a time, before upsampling and colour conversion.
 - `Still` decodes no more of a file than `read` held to the limits, and `read`

@@ -40,6 +40,7 @@ pub fn read(bytes: &[u8], limits: impl Into<DecodeLimits>) -> Result<Still<'_>, 
         mode: Mode {
             truncated: Truncated::Refuse,
             bands: true,
+            threads: 1,
             scale: Scale::Full,
         },
     };
@@ -153,10 +154,22 @@ pub struct Still<'a> {
 }
 
 impl<'a> Still<'a> {
-    /// The most threads a decode may use. **It has no effect yet**: a decode uses
-    /// only the thread it is called on, whatever is asked for here.
+    /// The most threads a decode may use, the one it is called on included. It
+    /// is 1 unless set, and 0 means 1. The threads end with the decode.
+    ///
+    /// The pixels and the errors are the same for any number, and closures
+    /// are called on the caller's thread, in the same order. Decoding the
+    /// entropy data stays on one thread: a baseline picture gains from up to
+    /// three and takes 0.6 to 0.8 of the time, a progressive one gains little.
+    ///
+    /// A decode uses fewer than it may where more would not pay: one for a
+    /// picture of fewer than 131,072 pixels, at a reduced
+    /// [size](Self::with_scale), and for a baseline file that stores one
+    /// component after the other. The threads hold a few rows of MCUs, which
+    /// [`Self::memory_estimate`] counts; their stacks it does not.
     #[must_use]
-    pub fn with_threads(self, _threads: u16) -> Self {
+    pub fn with_threads(mut self, threads: u16) -> Self {
+        self.mode.threads = threads;
         self
     }
 

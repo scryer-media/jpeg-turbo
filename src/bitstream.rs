@@ -119,6 +119,29 @@ macro_rules! decode_huff {
     };
 }
 
+/// What a baseline block is decoded to.
+pub(crate) trait Coefficient: Copy {
+    /// `value` as it is kept, `step` being its place in the quantization table.
+    fn of(value: i32, step: i32) -> Self;
+}
+
+/// Multiplied by its quantization step.
+impl Coefficient for i32 {
+    #[inline(always)]
+    fn of(value: i32, step: i32) -> Self {
+        value.wrapping_mul(step)
+    }
+}
+
+/// As it is in the file. An AC coefficient has at most 15 bits and a sign; a
+/// DC coefficient that takes more loses the rest.
+impl Coefficient for i16 {
+    #[inline(always)]
+    fn of(value: i32, _step: i32) -> Self {
+        value as i16
+    }
+}
+
 /// Opaque snapshot of Huffman bitstream state at an MCU boundary.
 ///
 /// Mirrors libjpeg-turbo's `bitread_perm_state` — the minimum state needed to
@@ -323,13 +346,13 @@ impl BitStream {
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss
     )]
-    fn decode_mcu_block_slow<T: ZByteReaderTrait>(
+    fn decode_mcu_block_slow<T: ZByteReaderTrait, C: Coefficient>(
         &mut self,
         reader: &mut ZReader<T>,
         dc_table: &HuffmanTable,
         ac_table: &HuffmanTable,
         qt_table: &[i32; DCT_BLOCK],
-        block: &mut [i32; 64],
+        block: &mut [C; 64],
         dc_prediction: &mut i32,
     ) -> Result<u16, DecodeErrors> {
         if self.skip_mcu {
@@ -339,7 +362,7 @@ impl BitStream {
             return Err(DecodeErrors::FormatStatic("Premature marker in JPEG scan"));
         }
         self.decode_dc(reader, dc_table, dc_prediction)?;
-        block[0] = dc_prediction.wrapping_mul(qt_table[0]);
+        block[0] = C::of(*dc_prediction, qt_table[0]);
         self.decode_mcu_block_slow_ac(reader, ac_table, qt_table, block, 1, false)
     }
 
@@ -350,12 +373,12 @@ impl BitStream {
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss
     )]
-    fn decode_mcu_block_slow_ac<T: ZByteReaderTrait>(
+    fn decode_mcu_block_slow_ac<T: ZByteReaderTrait, C: Coefficient>(
         &mut self,
         reader: &mut ZReader<T>,
         ac_table: &HuffmanTable,
         qt_table: &[i32; DCT_BLOCK],
-        block: &mut [i32; 64],
+        block: &mut [C; 64],
         mut pos: usize,
         mut skip_first_refill: bool,
     ) -> Result<u16, DecodeErrors> {
@@ -375,7 +398,7 @@ impl BitStream {
                 pos += ((fast_ac >> 4) & 15) as usize;
                 let t_pos = UN_ZIGZAG[self.ac_position(pos)?] & 63;
 
-                block[t_pos] = i32::from(fast_ac >> 8).wrapping_mul(qt_table[t_pos]);
+                block[t_pos] = C::of(i32::from(fast_ac >> 8), qt_table[t_pos]);
                 self.drop_bits((fast_ac & 15) as u8);
                 pos += 1;
                 last_nz = pos;
@@ -392,7 +415,7 @@ impl BitStream {
                     symbol = huff_extend(r, symbol);
                     let t_pos = UN_ZIGZAG[self.ac_position(pos)?] & 63;
 
-                    block[t_pos] = symbol.wrapping_mul(qt_table[t_pos]);
+                    block[t_pos] = C::of(symbol, qt_table[t_pos]);
 
                     pos += 1;
                     last_nz = pos;
@@ -1040,13 +1063,13 @@ impl BitStream {
     /// `KEEP` is for a block that is not all zeros: places that the data does
     /// not mention stay as they are.
     #[inline(always)]
-    pub(crate) fn decode_mcu_block_fast<const KEEP: bool, T: ZByteReaderTrait>(
+    pub(crate) fn decode_mcu_block_fast<const KEEP: bool, T: ZByteReaderTrait, C: Coefficient>(
         &mut self,
         reader: &mut ZReader<T>,
         dc_table: &HuffmanTable,
         ac_table: &HuffmanTable,
         qt_table: &[i32; DCT_BLOCK],
-        block: &mut [i32; 64],
+        block: &mut [C; 64],
         dc_prediction: &mut i32,
     ) -> i32 {
         if self.skip_mcu || !self.is_undisturbed() {
@@ -1101,7 +1124,7 @@ impl BitStream {
         }
         *dc_prediction = dc_prediction.wrapping_add(step.value(window.bits()));
         window.drop_bits(step.length());
-        block[0] = dc_prediction.wrapping_mul(qt_table[0]);
+        block[0] = C::of(*dc_prediction, qt_table[0]);
 
         let mut pos = 1;
         // Where the zeros that end the block start.
@@ -1118,8 +1141,8 @@ impl BitStream {
                 let second = UN_ZIGZAG[(pos + second) & 63] & 63;
                 // An end alone comes with a zero for the next place.
                 if !KEEP || steps.places() != 0 {
-                    block[first] = first_value.wrapping_mul(qt_table[first]);
-                    block[second] = second_value.wrapping_mul(qt_table[second]);
+                    block[first] = C::of(first_value, qt_table[first]);
+                    block[second] = C::of(second_value, qt_table[second]);
                 }
                 window.drop_bits(steps.length());
                 pos = after;
@@ -1148,7 +1171,7 @@ impl BitStream {
                     leave!(-100);
                 }
                 let place = UN_ZIGZAG[pos] & 63;
-                block[place] = value.wrapping_mul(qt_table[place]);
+                block[place] = C::of(value, qt_table[place]);
                 pos += 1;
             }
             window.drop_bits(step.length());
@@ -1433,13 +1456,13 @@ impl BitStream {
     /// fall back to `decode_mcu_block`, or `<= -2` to resume AC decoding via
     /// `decode_mcu_block_resume_ac`.
     #[inline(never)]
-    fn decode_mcu_block_from_reader<T>(
+    fn decode_mcu_block_from_reader<T, C: Coefficient>(
         &mut self,
         reader: &mut ZReader<T>,
         dc_table: &HuffmanTable,
         ac_table: &HuffmanTable,
         qt_table: &[i32; DCT_BLOCK],
-        block: &mut [i32; 64],
+        block: &mut [C; 64],
         dc_prediction: &mut i32,
     ) -> i32
     where
@@ -1612,7 +1635,7 @@ impl BitStream {
         }
         let saved_dc_pred = *dc_prediction;
         *dc_prediction = saved_dc_pred.wrapping_add(dc_sym);
-        block[0] = dc_prediction.wrapping_mul(qt_table[0]);
+        block[0] = C::of(*dc_prediction, qt_table[0]);
 
         // Decode AC coefficients.
         // Fast-AC needs at most HUFF_LOOKAHEAD (10) bits, so only refill when bits_left < 16.
@@ -1636,7 +1659,7 @@ impl BitStream {
                     return -100;
                 }
                 let t_pos = UN_ZIGZAG[pos] & 63;
-                block[t_pos] = i32::from(fast_ac >> 8).wrapping_mul(qt_table[t_pos]);
+                block[t_pos] = C::of(i32::from(fast_ac >> 8), qt_table[t_pos]);
                 pos += 1;
                 last_nz = pos;
             } else {
@@ -1684,7 +1707,7 @@ impl BitStream {
                     }
                     let coeff = val + ((!sign_mask) as i32 & ((-1_i32 << s_u8) + 1));
                     let t_pos = UN_ZIGZAG[pos] & 63;
-                    block[t_pos] = coeff.wrapping_mul(qt_table[t_pos]);
+                    block[t_pos] = C::of(coeff, qt_table[t_pos]);
                     pos += 1;
                     last_nz = pos;
                 } else if r != 15 {
@@ -1702,12 +1725,12 @@ impl BitStream {
 
     #[cold]
     #[inline(never)]
-    pub(crate) fn decode_mcu_block_resume_ac<T>(
+    pub(crate) fn decode_mcu_block_resume_ac<T, C: Coefficient>(
         &mut self,
         reader: &mut ZReader<T>,
         ac_table: &HuffmanTable,
         qt_table: &[i32; DCT_BLOCK],
-        block: &mut [i32; 64],
+        block: &mut [C; 64],
         code: i32,
     ) -> Result<u16, DecodeErrors>
     where
@@ -1748,13 +1771,13 @@ impl BitStream {
     )]
     #[cold]
     #[inline(never)]
-    pub(crate) fn decode_mcu_block<T>(
+    pub(crate) fn decode_mcu_block<T, C: Coefficient>(
         &mut self,
         reader: &mut ZReader<T>,
         dc_table: &HuffmanTable,
         ac_table: &HuffmanTable,
         qt_table: &[i32; DCT_BLOCK],
-        block: &mut [i32; 64],
+        block: &mut [C; 64],
         dc_prediction: &mut i32,
     ) -> Result<u16, DecodeErrors>
     where
@@ -1763,7 +1786,7 @@ impl BitStream {
         if self.skip_mcu {
             return Ok(0);
         }
-        let fast = self.decode_mcu_block_fast::<true, _>(
+        let fast = self.decode_mcu_block_fast::<true, _, _>(
             reader,
             dc_table,
             ac_table,

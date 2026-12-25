@@ -8,6 +8,7 @@ use crate::mcu::DCT_BLOCK;
 use crate::mcu_prog_band::CoefficientMemory;
 use crate::options::JpegScale;
 use crate::scaled::{scaled_block_size, scaled_bytes};
+use crate::threads::{Source, thread_bytes};
 
 /// The buffers [`JpegDecoder::decode_rows`] allocates for a file, in bytes.
 ///
@@ -26,6 +27,10 @@ pub struct RowsPlan {
     pub samples: usize,
     /// The output rows being made.
     pub output: usize,
+    /// What the threads of [`JpegDecoder::set_threads`] hold beside that: a few
+    /// MCU rows each. 0 for a decode on one thread, and for one in bands whose
+    /// first pass holds more than its second does with them.
+    pub threads: usize,
 }
 
 impl RowsPlan {
@@ -35,6 +40,7 @@ impl RowsPlan {
         self.coefficients
             .saturating_add(self.samples)
             .saturating_add(self.output)
+            .saturating_add(self.threads)
     }
 }
 
@@ -61,6 +67,19 @@ impl Emit {
     const fn waits(self) -> bool {
         matches!(self, Self::Rows { waiting: true, .. })
     }
+}
+
+/// The buffers that making the rows of an MCU row takes, in bytes.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RowBuffers {
+    /// The samples of the components that the output needs.
+    pub(crate) row: usize,
+    /// Those of all components.
+    pub(crate) every: usize,
+    /// The samples kept for the MCU row after it.
+    pub(crate) kept: usize,
+    /// What upsampling works in.
+    pub(crate) work: usize,
 }
 
 /// What the memory of a decode follows from: a frame and the first scan.
@@ -163,16 +182,23 @@ impl PlanFrame {
     /// another one if it waits for the next, and what upsampling takes.
     /// `None` when a size overflows.
     fn samples(&self, emit: Emit) -> Option<usize> {
+        let buffers = self.row_buffers(emit)?;
+        let held = 1 + usize::from(emit.waits());
+        let rows = buffers.row.checked_mul(held)?;
+        rows.checked_add(buffers.kept)?.checked_add(buffers.work)
+    }
+
+    /// The buffers that making the rows of an MCU row takes.
+    pub(crate) fn row_buffers(&self, emit: Emit) -> Option<RowBuffers> {
         let (h_max, v_max) = self.largest();
         let (across, _) = self.mcus();
         let output = emit.colorspace();
-        let held = 1 + usize::from(emit.waits());
         let luma_alone = output == Some(ColorSpace::Luma) && !self.luma_from_all(ColorSpace::Luma);
         // Each row of samples gives one of output, as it is.
         let same_size = h_max * v_max == 1 || luma_alone;
         // Vertical interpolation, by a factor of two, reads the rows around.
         let down = self.factors().iter().any(|&(_, v)| v * 2 == v_max);
-        let mut samples = 0_usize;
+        let mut buffers = RowBuffers::default();
         // The sums of two rows, for interpolation both ways.
         let mut sums = 0_usize;
         for (index, &(h, v)) in self.factors().iter().enumerate() {
@@ -182,15 +208,18 @@ impl PlanFrame {
                     || self.components == 4
                     || self.luma_from_all(output)
             });
+            let row = stride.checked_mul(8 * v)?;
+            buffers.every = buffers.every.checked_add(row)?;
             if needed {
-                samples = samples.checked_add(stride.checked_mul(8 * v * held)?)?;
+                buffers.row = buffers.row.checked_add(row)?;
             }
             if output.is_none() {
                 continue;
             }
             if same_size {
                 if needed {
-                    samples = samples.checked_add(stride.checked_mul(size_of::<i16>())?)?;
+                    let line = stride.checked_mul(size_of::<i16>())?;
+                    buffers.work = buffers.work.checked_add(line)?;
                 }
                 continue;
             }
@@ -198,7 +227,7 @@ impl PlanFrame {
             if down && needed {
                 // The rows kept for the next MCU row, of a byte a sample.
                 let kept = v + usize::from(below == 2);
-                samples = samples.checked_add(stride.checked_mul(kept)?)?;
+                buffers.kept = buffers.kept.checked_add(stride.checked_mul(kept)?)?;
             }
             // The rows that are read, and those that are made of them.
             let rows = match (right, below) {
@@ -206,12 +235,14 @@ impl PlanFrame {
                 (1, _) => 2,
                 _ => 1 + right,
             };
-            samples = samples.checked_add(stride.checked_mul(rows * size_of::<i16>())?)?;
+            let lanes = stride.checked_mul(rows * size_of::<i16>())?;
+            buffers.work = buffers.work.checked_add(lanes)?;
             if (right, below) == (2, 2) {
                 sums = sums.max(stride.checked_mul(2 * size_of::<i16>())?);
             }
         }
-        samples.checked_add(sums)
+        buffers.work = buffers.work.checked_add(sums)?;
+        Some(buffers)
     }
 
     /// The samples across and down that the transform makes of a block of each
@@ -239,16 +270,17 @@ impl PlanFrame {
         })
     }
 
-    /// What a decode holds. `bands` is what a decode in bands holds of the
-    /// coefficients, when it is done that way.
+    /// What a decode holds. `bands` is there when it is done in bands. `threads` is what the decoder
+    /// may use.
     pub(crate) fn plan(
         &self,
         emit: Emit,
         scale: Option<JpegScale>,
-        bands: Option<usize>,
+        bands: Option<CoefficientMemory>,
+        threads: usize,
     ) -> Option<RowsPlan> {
         let coefficients = match bands {
-            Some(bands) => bands,
+            Some(memory) => memory.bands,
             None => self.coefficients()?,
         };
         let (samples, output) = if let Some(scale) = scale {
@@ -266,8 +298,20 @@ impl PlanFrame {
             };
             (self.samples(emit)?, output.checked_add(rgb)?)
         };
+        let source = match (self.progressive, bands) {
+            (true, None) => Some(Source::Whole),
+            (true, Some(_)) => Some(Source::Bands),
+            (false, _) => self.one_scan.then_some(Source::Baseline),
+        };
+        let threads = match source {
+            Some(source) if scale.is_none() => thread_bytes(self, emit, source, threads)?,
+            _ => 0,
+        };
+        // In bands the threads start with the second pass.
+        let spare = bands.map_or(0, |memory| memory.spare);
         Some(RowsPlan {
             bands: bands.is_some(),
+            threads: threads.saturating_sub(spare),
             coefficients,
             samples,
             output,
@@ -317,7 +361,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         let frame = self.plan_frame()?;
         let (across, down) = frame.mcus();
         let bands = if self.is_progressive && self.wants_bands(across, down) {
-            Some(self.coefficient_memory(across, down)?.bands)
+            Some(self.coefficient_memory(across, down)?)
         } else {
             None
         };
@@ -328,6 +372,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             },
             self.options.jpeg_get_scale(),
             bands,
+            self.threads,
         )
     }
 }

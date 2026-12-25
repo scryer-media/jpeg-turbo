@@ -166,6 +166,10 @@ mod rows_tests;
 mod scaled;
 mod sink;
 mod smoothing;
+mod threads;
+#[cfg(test)]
+mod threads_tests;
+mod transform;
 #[cfg(test)]
 mod truncation_tests;
 mod unsafe_utils;

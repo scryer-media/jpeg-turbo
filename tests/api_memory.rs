@@ -329,6 +329,48 @@ fn progressive_pictures_take_no_more_than_estimated() {
     }
 }
 
+#[test]
+fn threads_take_no_more_than_estimated() {
+    let _alone = alone();
+    for factors in [GRAY, I444, I422, I440, I420, I411] {
+        for scans in [Scans::One, Scans::Each, Scans::Progressive(2)] {
+            for (width, height) in [(1999, 1333), (16_001, 65), (500, 900)] {
+                let file = picture(width, height, factors, scans);
+                let extra = scans.extra(factors.len());
+                for threads in [2, 4] {
+                    let still = read(&file, u64::MAX).unwrap().with_threads(threads);
+                    let name =
+                        format!("{width}x{height}, {factors:x?}, {scans:?}, {threads} threads");
+                    check(&name, &still, extra);
+                    check(&name, &still.with_truncated(Truncated::Fill), extra);
+                }
+            }
+        }
+    }
+}
+
+/// Threads hold a few rows of MCUs, however high the picture is.
+#[test]
+fn threads_take_the_same_for_a_higher_picture() {
+    let _alone = alone();
+    for output in [
+        DecodeOutput::WriteRgb8,
+        DecodeOutput::RgbRows,
+        DecodeOutput::CodedRows,
+    ] {
+        for threads in [2, 4] {
+            let taken = [600, 6000].map(|height| {
+                let file = picture(3000, height, I420, Scans::One);
+                let still = read(&file, u64::MAX).unwrap().with_threads(threads);
+                let (result, taken) = measure(&still, output);
+                result.unwrap();
+                taken
+            });
+            assert!(taken[0].abs_diff(taken[1]) < 4096, "{output:?}, {taken:?}");
+        }
+    }
+}
+
 /// The estimate is one of the picture, and every scan of it may be as long as
 /// the first.
 #[test]

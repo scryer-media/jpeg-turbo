@@ -2,6 +2,7 @@
 //! decoder's own plan says it holds.
 
 use super::{Frame, Mode, Pixels, Source, Truncated};
+use crate::mcu_prog_band::CoefficientMemory;
 use crate::{
     components::Components,
     decoder::ExtendedXmpSegment,
@@ -53,7 +54,9 @@ fn picture_bytes(source: &Source<'_>, form: Form, mode: Mode) -> Option<usize> {
         Form::Planes => (Emit::Planes, true),
     };
     let bands = bands(source, &frame, mode).filter(|_| streamed);
-    let bytes = frame.plan(emit, scale, bands)?.total();
+    let bytes = frame
+        .plan(emit, scale, bands, usize::from(mode.threads))?
+        .total();
     if form != Form::Planes {
         return Some(bytes);
     }
@@ -67,12 +70,12 @@ fn picture_bytes(source: &Source<'_>, form: Form, mode: Mode) -> Option<usize> {
 
 /// What a decode in bands holds of the coefficients, when the decoder goes
 /// about it that way.
-fn bands(source: &Source<'_>, frame: &PlanFrame, mode: Mode) -> Option<usize> {
+fn bands(source: &Source<'_>, frame: &PlanFrame, mode: Mode) -> Option<CoefficientMemory> {
     if !source.frame.progressive || !mode.bands || mode.truncated != Truncated::Refuse {
         return None;
     }
     let memory = frame.coefficient_memory(source.frame.scans as usize)?;
-    memory.bands_pay().then_some(memory.bands)
+    memory.bands_pay().then_some(memory)
 }
 
 /// The Huffman tables.
