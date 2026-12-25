@@ -159,7 +159,10 @@ fn speed_of_kernels() {
         });
     }
 
-    for count in [1, 3, 5, 8, 10, 12, 16, 24, 40] {
+    #[cfg(target_arch = "x86_64")]
+    tried::transforms(luma, quantizer, width / 8);
+
+    for count in [1, 2, 3, 5, 8, 16, 40] {
         let blocks = blocks_with(count);
         for (what, divisions) in [
             ("all divisions", 0..tally::DIVISIONS.len()),
@@ -172,36 +175,61 @@ fn speed_of_kernels() {
             });
         }
         #[cfg(target_arch = "x86_64")]
-        both_ways(&blocks);
+        tried::tallies(&blocks);
     }
 }
 
-/// The tally with AVX-512, once with the coefficients one by one and once with
-/// all symbols of a block at a time, to tell from how many on that is faster.
+/// Other ways to do what [`Level::Avx512`](super::super::kernels::Level) does, to
+/// tell which is the fastest. The first of each is what the encoder uses.
 #[cfg(target_arch = "x86_64")]
-fn both_ways(blocks: &[Block]) {
-    use super::super::{
-        kernels::Avx512,
-        masks::{Refined, Symbols},
+mod tried {
+    use super::{
+        super::super::{
+            kernels::{Avx2, Avx512, x86},
+            masks::{Refined, Symbols},
+        },
+        *,
     };
 
+    /// The masks with 512 bits if `WIDE` and with 256 otherwise, the correction
+    /// bits all at once if `GATHER`, and the symbols from `MANY` on.
     #[derive(Clone, Copy)]
-    struct From<const MANY: u32>(Avx512);
+    struct Tried<const MANY: u32, const GATHER: bool, const WIDE: bool>(Avx512, Avx2);
 
-    impl<const MANY: u32> Vectors for From<MANY> {
+    impl<const MANY: u32, const GATHER: bool, const WIDE: bool> Vectors for Tried<MANY, GATHER, WIDE> {
         const MANY: u32 = MANY;
 
         #[inline(always)]
         fn nonzero(self, block: &Block) -> u64 {
-            self.0.nonzero(block)
+            if WIDE {
+                self.0.nonzero(block)
+            } else {
+                self.1.nonzero(block)
+            }
         }
         #[inline(always)]
         fn present(self, block: &Block, low: u32) -> u64 {
-            self.0.present(block, low)
+            if WIDE {
+                self.0.present(block, low)
+            } else {
+                self.1.present(block, low)
+            }
         }
         #[inline(always)]
         fn refined(self, block: &Block, low: u32) -> Refined {
-            self.0.refined(block, low)
+            if WIDE {
+                self.0.refined(block, low)
+            } else {
+                self.1.refined(block, low)
+            }
+        }
+        #[inline(always)]
+        fn gathered(self, bits: u64, of: u64) -> u64 {
+            if GATHER {
+                self.0.gathered(bits, of)
+            } else {
+                self.1.gathered(bits, of)
+            }
         }
         #[inline(always)]
         fn symbols(
@@ -216,26 +244,145 @@ fn both_ways(blocks: &[Block]) {
         }
     }
 
-    let Some(widest) = Avx512::get() else {
-        return;
-    };
-    let mut tally = Tally::new(0, 0, tally::USUAL);
-    let mut least = [f64::MAX; 2];
-    for round in 0..600 {
-        let start = Instant::now();
-        // SAFETY: the CPU has the features, or there were no `widest`.
-        unsafe {
-            if round % 2 == 0 {
-                tally::widest(&mut tally, From::<65>(widest), black_box(blocks));
-            } else {
-                tally::widest(&mut tally, From::<1>(widest), black_box(blocks));
+    /// Prints the least time of each, which take turns.
+    fn turns<const N: usize>(units: usize, rounds: usize, mut ways: [(&str, &mut dyn FnMut()); N]) {
+        let mut least = [f64::MAX; N];
+        for _ in 0..rounds {
+            for ((_, way), least) in ways.iter_mut().zip(&mut least) {
+                let start = Instant::now();
+                way();
+                *least = least.min(start.elapsed().as_secs_f64() * 1e9 / units as f64);
             }
         }
-        let time = start.elapsed().as_secs_f64() * 1e9 / blocks.len() as f64;
-        least[round % 2] = least[round % 2].min(time);
+        for ((what, _), least) in ways.iter().zip(least) {
+            println!("    {what:40} {least:9.3}");
+        }
     }
-    let [one_by_one, at_once] = least;
-    println!("    one by one {one_by_one:.3}, at once {at_once:.3} ns/block");
+
+    fn both() -> Option<(Avx512, Avx2)> {
+        Avx512::get().zip(Avx2::get())
+    }
+
+    /// From how many coefficients on all symbols of a block are found at once.
+    pub(super) fn tallies(blocks: &[Block]) {
+        fn run<const MANY: u32>((widest, wide): (Avx512, Avx2), blocks: &[Block]) {
+            let mut tally = Tally::new(0, 0, tally::USUAL);
+            let vectors = Tried::<MANY, true, true>(widest, wide);
+            // SAFETY: the CPU has the features, or there were no `widest`.
+            unsafe { tally::widest(&mut tally, vectors, black_box(blocks)) };
+            black_box(&tally);
+        }
+        let Some(has) = both() else {
+            return;
+        };
+        turns(
+            blocks.len(),
+            300,
+            [
+                ("at once from 3 on", &mut || run::<3>(has, blocks)),
+                ("at once from 1 on", &mut || run::<1>(has, blocks)),
+                ("at once from 2 on", &mut || run::<2>(has, blocks)),
+                ("at once from 5 on", &mut || run::<5>(has, blocks)),
+                ("one by one", &mut || run::<65>(has, blocks)),
+            ],
+        );
+    }
+
+    /// The masks and the correction bits of a scan.
+    pub(super) fn scans<const KIND: u8, S: Sink>(
+        scan: &Scan,
+        components: &[Component],
+        blocks: usize,
+        sink: impl Fn() -> S,
+    ) {
+        #[target_feature(
+            enable = "avx2,bmi1,bmi2,lzcnt,popcnt,avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2"
+        )]
+        fn widest<const KIND: u8, S: Sink>(
+            vectors: impl Vectors,
+            scan: &Scan,
+            components: &[Component],
+            sink: &mut S,
+        ) {
+            code_with::<KIND, S>(vectors, scan, components, &mut Coder::new(*scan, 0), sink);
+        }
+        let Some((a, b)) = both() else {
+            return;
+        };
+        let mut sinks = [sink(), sink(), sink()];
+        let [first, second, third] = &mut sinks;
+        turns(
+            blocks,
+            15,
+            [
+                ("masks of 512 bits, pext", &mut || {
+                    *first = sink();
+                    let vectors = Tried::<3, true, true>(a, b);
+                    // SAFETY: the CPU has the features, or there were no `a`.
+                    unsafe { widest::<KIND, S>(vectors, scan, components, first) };
+                }),
+                ("masks of 256 bits, pext", &mut || {
+                    *second = sink();
+                    let vectors = Tried::<3, true, false>(a, b);
+                    // SAFETY: as above.
+                    unsafe { widest::<KIND, S>(vectors, scan, components, second) };
+                }),
+                ("masks of 512 bits, no pext", &mut || {
+                    *third = sink();
+                    let vectors = Tried::<3, false, true>(a, b);
+                    // SAFETY: as above.
+                    unsafe { widest::<KIND, S>(vectors, scan, components, third) };
+                }),
+            ],
+        );
+    }
+
+    /// The transform of a row of blocks and the quantizer.
+    pub(super) fn transforms(luma: &mut Component, quantizer: &Quantizer, blocks: usize) {
+        #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl")]
+        fn two(samples: &[u8], line: usize) -> [Option<Block>; 2] {
+            x86::forward_two(samples, line, true)
+        }
+        #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+        fn registers(this: &mut Component, quantizer: &Quantizer) {
+            // SAFETY: `transforms` has asked for the features.
+            let two = |samples: &[u8], line| unsafe { two(samples, line) };
+            this.transform_with(quantizer, true, true, Some(two));
+        }
+        #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt,avx512f,avx512bw,avx512vl")]
+        fn all(this: &mut Component, quantizer: &Quantizer) {
+            let two = |samples: &[u8], line| x86::forward_two(samples, line, true);
+            this.transform_with(quantizer, true, true, Some(two));
+        }
+        if both().is_none() {
+            return;
+        }
+        let luma = std::cell::RefCell::new(luma);
+        let run = |way: &dyn Fn(&mut Component)| {
+            let luma = &mut **luma.borrow_mut();
+            (luma.filled, luma.blocks_high) = (8, 0);
+            luma.blocks.clear();
+            way(luma);
+            black_box(&luma.blocks);
+        };
+        turns(
+            blocks,
+            3000,
+            [
+                ("AVX2", &mut || {
+                    run(&|luma| luma.transform(quantizer, true, true));
+                }),
+                ("transform with 32 registers of 256 bits", &mut || {
+                    // SAFETY: the CPU has the features, as `both` gave some.
+                    run(&|luma| unsafe { registers(luma, quantizer) });
+                }),
+                ("that, and the quantizer with 512 bits", &mut || {
+                    // SAFETY: as above.
+                    run(&|luma| unsafe { all(luma, quantizer) });
+                }),
+            ],
+        );
+    }
 }
 
 #[test]
@@ -248,6 +395,19 @@ fn speed_of_scans() {
         let options = EncodeOptions::new(80).with_trellis(false);
         let held = transformed(&options, &pixels, width);
         let components = &held.components[..];
+        let luma = &components[0].blocks;
+        for (what, divisions) in [
+            ("all divisions", 0..tally::DIVISIONS.len()),
+            ("one division", tally::USUAL),
+        ] {
+            let mut tally = Tally::new(0, 0, divisions);
+            let what = format!("tally, {what}, {kind}");
+            time(&what, "block", luma.len(), 30, || {
+                tally.blocks(black_box(luma));
+            });
+        }
+        #[cfg(target_arch = "x86_64")]
+        tried::tallies(luma);
         let first = Scan {
             first: 0,
             components: 1,
@@ -294,6 +454,15 @@ fn speed_of_scans() {
                     write_with(&scan, components, 0, &codes, &mut out);
                 },
             );
+            #[cfg(target_arch = "x86_64")]
+            if scan.kind() == entropy::REFINED_AC {
+                const KIND: u8 = entropy::REFINED_AC;
+                println!("  count");
+                tried::scans::<KIND, _>(&scan, components, blocks, Counter::new);
+                println!("  write");
+                let writer = || Writer::new(&codes, scan.low, Vec::new());
+                tried::scans::<KIND, _>(&scan, components, blocks, writer);
+            }
         }
     }
 }

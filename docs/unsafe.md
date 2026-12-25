@@ -16,9 +16,9 @@ every architecture included. "Blocks" are `unsafe {` and "functions" are
 | Choice of a kernel (`idct.rs`, `upsampler.rs`) | 21 | 1 |
 | Adaptive quantization (`encode/adaptive.rs`) | 3 | 0 |
 | Entropy decoding (`bitstream.rs`, `mcu.rs`, `mcu_prog.rs`) | 8 | 0 |
-| Encoder kernels (`encode/kernels/{neon,x86,avx2,avx512}.rs`, `encode/masks.rs`) | 43 | 0 |
-| Choice of an encoder kernel (`encode/{fdct,picture,quant,samples,tally,trellis}.rs`, `encode/picture/speed.rs`) | 15 | 0 |
-| **All** | **166** | **78** |
+| Encoder kernels (`encode/kernels/{neon,x86,avx2,avx512}.rs`, `encode/masks.rs`) | 41 | 0 |
+| Choice of an encoder kernel (`encode/{fdct,picture,quant,samples,tally,trellis}.rs`, `encode/picture/speed.rs`) | 21 | 0 |
+| **All** | **170** | **78** |
 
 ## What kinds, and what checks each
 
@@ -63,9 +63,7 @@ needs a CPU that has AVX2. They hold no intrinsics and no pointers.
 
 **An empty line of assembly.** `encode/kernels/neon.rs` passes two registers of
 constants through an `asm!` with no instructions, so that the compiler keeps
-them in those two instead of making one for each constant. `avx512.rs` does it
-with the rows of a block, so that the compiler does not join their shuffles to
-slower ones.
+them in those two instead of making one for each constant.
 
 - It says that it touches no memory, stack or flags, and there is nothing in it
   that could.
@@ -91,7 +89,8 @@ reads the 128 bytes of a block as 16 unaligned numbers.
 - The size of the block is part of its type.
 
 **Arrays taken as registers.** Two `transmute` calls in a test of
-`unsafe_utils_neon.rs`, and one for a constant in `encode/kernels/avx512.rs`. The compiler checks that the sizes are equal.
+`unsafe_utils_neon.rs`, and one for a constant in `encode/kernels/avx512.rs`. The
+compiler checks that the sizes are equal.
 
 ## The lanes
 

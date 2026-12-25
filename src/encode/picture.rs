@@ -160,10 +160,8 @@ impl Component {
         if super::kernels::has_avx2() {
             #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
             fn wide(this: &mut Component, quantizer: &Quantizer, plain: bool, deringing: bool) {
-                let widest = super::kernels::Avx512::get();
-                let two = |samples: &[u8], line| match widest {
-                    Some(widest) => widest.forward_two(samples, line, deringing),
-                    None => super::kernels::x86::forward_two(samples, line, deringing),
+                let two = |samples: &[u8], line| {
+                    super::kernels::x86::forward_two(samples, line, deringing)
                 };
                 this.transform_with(quantizer, plain, deringing, Some(two));
             }

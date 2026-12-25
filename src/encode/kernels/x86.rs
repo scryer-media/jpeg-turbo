@@ -220,12 +220,15 @@ pub(in super::super) fn forward(samples: &[i16; 64]) -> [i16; 64] {
     out
 }
 
-/// The coefficients of a block and of the one on its right, row by row, each in
-/// a half of its own, and a bit for each column that has a white sample when
-/// `or_white` is set.
+/// See [`forward_bytes`](super::super::fdct::forward_bytes), but for a block and
+/// the one on its right.
 #[inline]
 #[target_feature(enable = "avx2")]
-pub(super) fn rows_of_two(samples: &[u8], line: usize, or_white: bool) -> ([__m256i; 8], i32) {
+pub(in super::super) fn forward_two(
+    samples: &[u8],
+    line: usize,
+    or_white: bool,
+) -> [Option<[i16; 64]>; 2] {
     assert!(line <= 1 << 17 && samples.len() >= 7 * line + 16);
     let mut rows = [_mm_setzero_si128(); 8];
     for (number, row) in rows.iter_mut().enumerate() {
@@ -245,19 +248,8 @@ pub(super) fn rows_of_two(samples: &[u8], line: usize, or_white: bool) -> ([__m2
     let centre = _mm256_set1_epi16(128);
     // Eight samples of each block in a half of its own.
     let rows = rows.map(|row| _mm256_sub_epi16(_mm256_cvtepu8_epi16(row), centre));
-    (two::both_passes(rows), white)
-}
+    let rows = two::both_passes(rows);
 
-/// See [`forward_bytes`](super::super::fdct::forward_bytes), but for a block and
-/// the one on its right.
-#[inline]
-#[target_feature(enable = "avx2")]
-pub(in super::super) fn forward_two(
-    samples: &[u8],
-    line: usize,
-    or_white: bool,
-) -> [Option<[i16; 64]>; 2] {
-    let (rows, white) = rows_of_two(samples, line, or_white);
     let mut blocks = [[0; 64]; 2];
     let [left, right] = &mut blocks;
     let blocks_of = left.as_chunks_mut::<8>().0.iter_mut();

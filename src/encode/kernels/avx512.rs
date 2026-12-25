@@ -1,10 +1,9 @@
 //! For x86-64 CPUs with the parts of AVX-512 that came with Ice Lake and Zen 4.
 //!
-//! Vectors have 512 bits where that takes half the instructions or fewer: for
-//! the masks and the symbols of a block, and to put its coefficients in zigzag
-//! order. The transform stays with the 256 of AVX2, as some CPUs run slower while
-//! they multiply wider vectors, and so does the conversion of colours, which has
-//! nothing to gain.
+//! The masks and the symbols of a block have vectors of 512 bits. The transform,
+//! its zigzag order and the conversion of colours stay with AVX2: while there are
+//! instructions of 512 bits around, some CPUs have one unit fewer that multiplies,
+//! which costs those more than wider vectors save.
 
 use core::arch::x86_64::*;
 
@@ -12,9 +11,8 @@ use super::{
     super::{
         Block,
         masks::{Refined, Symbols, Vectors},
-        tables::ZIGZAG,
     },
-    Level, x86,
+    Level,
 };
 
 /// Stands for a CPU that has what [`Level::Avx512`] names, as [`Avx512::get`]
@@ -27,22 +25,10 @@ impl Avx512 {
     pub(in super::super) fn get() -> Option<Self> {
         (Level::get() >= Level::Avx512).then_some(Self(()))
     }
-
-    /// See [`x86::forward_two`].
-    #[inline]
-    pub(in super::super) fn forward_two(
-        self,
-        samples: &[u8],
-        line: usize,
-        or_white: bool,
-    ) -> [Option<Block>; 2] {
-        // SAFETY: the CPU has the features, or there were no `self`.
-        unsafe { forward_two(samples, line, or_white) }
-    }
 }
 
 impl Vectors for Avx512 {
-    const MANY: u32 = 10;
+    const MANY: u32 = 3;
 
     #[inline(always)]
     fn nonzero(self, block: &Block) -> u64 {
@@ -63,6 +49,12 @@ impl Vectors for Avx512 {
     }
 
     #[inline(always)]
+    fn gathered(self, bits: u64, of: u64) -> u64 {
+        // SAFETY: the CPU has the features, or there were no `self`.
+        unsafe { gathered(bits, of) }
+    }
+
+    #[inline(always)]
     fn symbols(
         self,
         block: &Block,
@@ -74,22 +66,6 @@ impl Vectors for Avx512 {
         // SAFETY: the CPU has the features, or there were no `self`.
         unsafe { symbols(block, all, low, parts, out) }
     }
-}
-
-/// The same value. The compiler does not know any more where it comes from, and so
-/// does not make one shuffle that takes three steps of two that take one each.
-#[inline]
-#[target_feature(enable = "avx512f,avx512vl")]
-fn unknown(mut value: __m256i) -> __m256i {
-    // SAFETY: there are no instructions. The register stays as it is.
-    unsafe {
-        core::arch::asm!(
-            "/* {0} */",
-            inout(ymm_reg) value,
-            options(pure, nomem, nostack, preserves_flags),
-        );
-    }
-    value
 }
 
 /// The bytes of an array that has as many as a vector.
@@ -149,6 +125,15 @@ fn refined(block: &Block, low: u32) -> Refined {
         odd: any(1 << low),
         positive: mask(values, |values| _mm512_cmpgt_epi16_mask(values, zero)),
     }
+}
+
+/// See [`Vectors::gathered`]. Only here, as some CPUs that have AVX2 and nothing
+/// more take very long for `pext`.
+#[inline]
+#[target_feature(enable = "bmi2,popcnt")]
+fn gathered(bits: u64, of: u64) -> u64 {
+    // This has the first bit lowest. When there is none all are zero.
+    _pext_u64(bits, of).reverse_bits() >> (64 - of.count_ones()).min(63)
 }
 
 /// The numbers from `first` on, `step` apart.
@@ -248,62 +233,4 @@ fn symbols(block: &Block, all: u64, low: u32, parts: &[u8; 64], out: &mut Symbol
         unsafe { _mm512_storeu_si512(out.zeros.as_mut_ptr().cast(), zeros) };
     }
     long
-}
-
-/// Where the bytes of 32 coefficients are, from number `first` of the zigzag order
-/// on: in the upper or in the lower four rows of a block, row by row; and those
-/// that are in the lower ones.
-const fn places(first: usize) -> ([u8; 64], u64) {
-    let (mut places, mut lower) = ([0; 64], 0);
-    let mut at = 0;
-    while at < 32 {
-        let place = ZIGZAG[first + at];
-        places[2 * at] = place % 32 * 2;
-        places[2 * at + 1] = place % 32 * 2 + 1;
-        if place >= 32 {
-            lower |= 3 << (2 * at);
-        }
-        at += 1;
-    }
-    (places, lower)
-}
-
-/// See [`x86::rows_of_two`]. Compiled for AVX2 alone: with AVX-512 the compiler
-/// makes several instructions of each that packs or multiplies.
-#[inline(never)]
-#[target_feature(enable = "avx2")]
-fn rows_of_two(samples: &[u8], line: usize, or_white: bool) -> ([__m256i; 8], i32) {
-    x86::rows_of_two(samples, line, or_white)
-}
-
-#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl,avx512vbmi")]
-fn forward_two(samples: &[u8], line: usize, or_white: bool) -> [Option<Block>; 2] {
-    let (rows, white) = rows_of_two(samples, line, or_white);
-    // They come from memory. Read two at a time they would have to wait until
-    // both are there.
-    let rows = rows.map(|row| unknown(row));
-    let two = |a, b| _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a), b);
-    let [a, b, c, d, e, f, g, h] = rows;
-    let (ab, cd, ef, gh) = (two(a, b), two(c, d), two(e, f), two(g, h));
-    // Four rows of the left block, and of the right one.
-    let left = |a, b| _mm512_shuffle_i64x2::<0b10_00_10_00>(a, b);
-    let right = |a, b| _mm512_shuffle_i64x2::<0b11_01_11_01>(a, b);
-
-    let block = |upper, lower| {
-        let mut block = [0; 64];
-        let halves = block.as_chunks_mut::<32>().0.iter_mut();
-        for (half, (from, is_lower)) in halves.zip(const { &[places(0), places(32)] }) {
-            let from = bytes(from);
-            let values = _mm512_permutexvar_epi8(from, upper);
-            let values = _mm512_mask_permutexvar_epi8(values, *is_lower, from, lower);
-            // SAFETY: the pointer is that of 32 values of 16 bits borrowed for
-            // writing, which is what is written. It needs no alignment.
-            unsafe { _mm512_storeu_si512(half.as_mut_ptr().cast(), values) };
-        }
-        block
-    };
-    [
-        (white & 0xFF == 0).then(|| block(left(ab, cd), left(ef, gh))),
-        (white >> 8 == 0).then(|| block(right(ab, cd), right(ef, gh))),
-    ]
 }
