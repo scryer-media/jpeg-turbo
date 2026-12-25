@@ -9,45 +9,57 @@
 //! A JPEG decoder with no dependencies and no C in the build.
 //!
 //! It reads baseline and progressive Huffman-coded JPEG files with 8 bits per
-//! sample and hands out the pixels as RGB, RGBA, BGR, BGRA, grey, or the
-//! file's own colour space: a whole picture at once, or a few rows at a time
-//! through [`JpegDecoder::decode_rows`].
+//! sample. [`read`] opens one:
 //!
-//! Vector code is picked when the program runs, for the CPU it runs on: AVX2,
-//! SSE4.1 and SSE2 on x86, NEON on AArch64.
-//! [`DecoderOptions::set_use_unsafe`] turns it off.
+//! ```no_run
+//! use jpeg_turbo::{DecodeLimits, read};
+//!
+//! let file = std::fs::read("image.jpg")?;
+//! let still = read(&file, DecodeLimits::default())?;
+//! println!("{}x{}", still.width(), still.height());
+//! let rgba = still.to_rgba8()?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! # Decoding
+//!
+//! [`read`] goes over the segments of the file and decodes nothing. The
+//! [`Still`] it returns has the size, the [`Color`] and [`Layout`] the picture
+//! is stored in, the ICC profile, Exif and XMP. Its methods then decode:
+//!
+//! - [`Still::to_rgba8`], [`Still::to_rgb8`] and [`Still::to_gray8`] into a new
+//!   buffer, and [`Still::write_rgba8`], [`Still::write_rgb8`] and
+//!   [`Still::write_gray8`] into the caller's.
+//! - [`Still::decode_pixel_rows`] and [`Still::decode_rgb_rows`] hand out the
+//!   same pixels as RGBA8 and RGB8 a few rows at a time. The picture is not
+//!   held whole, and neither are the coefficients of a large progressive one.
+//! - [`decode`] is [`read`] and [`Still::to_rgba8`] in one.
+//!
+//! Every form of output is there for every file that is read. JPEG has no
+//! alpha, so it is always 255.
+//!
+//! # Untrusted files
+//!
+//! [`DecodeLimits`] bound the pixels, the width, the height, the scans and the
+//! metadata of a file, and [`read`] refuses one that is over them before
+//! memory is taken for it. [`DecodeLimits::with_max_memory`] bounds the memory
+//! of a decode, by the estimate that [`Still::memory_estimate`] gives.
+//!
+//! A file that ends before its picture does is refused, unless
+//! [`Still::with_truncated`] asks for what is there.
+//!
+//! # Vector code
+//!
+//! It is picked when the program runs, for the CPU it runs on: AVX2, SSE4.1
+//! and SSE2 on x86, NEON on AArch64. [`uses_assembly`] tells whether there is
+//! any.
+//!
+//! # The types of zune-jpeg
 //!
 //! The crate is a fork of `zune-jpeg`. A program that used that crate finds
-//! the types it knows, those of `zune-core` included, at the root of this one.
-//!
-//! # Examples
-//!
-//! ## Decode a file held in memory
-//!
-//! ```no_run
-//! use jpeg_turbo::{JpegDecoder, ZCursor};
-//!
-//! let file = std::fs::read("image.jpg").unwrap();
-//! let mut decoder = JpegDecoder::new(ZCursor::new(file));
-//! let pixels = decoder.decode().unwrap();
-//! ```
-//!
-//! ## Decode from a file
-//!
-//! Anything that is [`std::io::BufRead`] and [`std::io::Seek`] can be read
-//! from.
-//!
-//! ```no_run
-//! use std::{fs::File, io::BufReader};
-//!
-//! use jpeg_turbo::JpegDecoder;
-//!
-//! let file = BufReader::new(File::open("image.jpg").unwrap());
-//! let mut decoder = JpegDecoder::new(file);
-//! let pixels = decoder.decode().unwrap();
-//! ```
-//!
-//! ## Choose the output
+//! the types it knows, those of `zune-core` included, at the root of this one:
+//! [`JpegDecoder`], [`DecoderOptions`], [`DecodeErrors`] and what goes with
+//! them.
 //!
 //! ```no_run
 //! use jpeg_turbo::{ColorSpace, DecoderOptions, JpegDecoder, ZCursor};
@@ -58,25 +70,15 @@
 //! let pixels = decoder.decode().unwrap();
 //! ```
 //!
-//! ## Read the size alone
-//!
-//! ```no_run
-//! use jpeg_turbo::{JpegDecoder, ZCursor};
-//!
-//! let file = std::fs::read("image.jpg").unwrap();
-//! let mut decoder = JpegDecoder::new(ZCursor::new(file));
-//! decoder.decode_headers().unwrap();
-//! let info = decoder.info().unwrap();
-//! println!("{} x {}", info.width, info.height);
-//! ```
-//!
-//! # Damaged and unusual files
-//!
-//! By default the decoder makes the best of a file that breaks the standard,
+//! By default this decoder makes the best of a file that breaks the standard,
 //! and a picture whose data ends early has its missing part filled.
 //! [`DecoderOptions::set_strict_mode`] refuses the first kind and
 //! [`JpegDecoder::set_refuse_truncated`] the second.
 
+pub use api::{
+    Color, DecodeError, DecodeLimits, DecodeOutput, DecodedPixels, Layout, Limit, MAX_DIMENSION,
+    MAX_PIXELS, Malformed, PixelRows, Still, Truncated, Unsupported, decode, read, uses_assembly,
+};
 pub use bytestream::{ZByteIoError, ZByteReaderTrait, ZCursor, ZSeekFrom};
 pub use colorspace::ColorSpace;
 pub use components::SampleRatios;
@@ -85,6 +87,7 @@ pub use errors::{DecodeErrors, UnsupportedSchemes};
 pub use marker::Marker;
 pub use options::DecoderOptions;
 
+mod api;
 mod bitstream;
 mod bytestream;
 mod color_convert;

@@ -33,6 +33,10 @@ Decoding:
 - Sizes and DC values that overflowed are computed without overflow.
 - `DecoderOptions::set_use_unsafe(false)` also turns off the entropy
   decoder's direct reads of the input.
+- `read` and `Still` are a second way to decode, beside `JpegDecoder`. They
+  hold a file to `DecodeLimits` before anything is decoded, and refuse a file
+  whose data ends early and sampling factors that `JpegDecoder` would decode
+  to wrong pixels.
 
 Removed:
 
@@ -49,3 +53,15 @@ Removed:
 
 The first version of the fork. An image decodes to the pixels `zune-jpeg`
 0.5.15 gives.
+
+- `read` opens a file and gives a `Still`, with its size, colours, sampling,
+  ICC profile, Exif and XMP. `Still` decodes to RGBA8, RGB8 or grey, into a new
+  buffer (`to_rgba8`, `to_rgb8`, `to_gray8`), into the caller's
+  (`write_rgba8`, `write_rgb8`, `write_gray8`), or a few rows at a time
+  (`decode_pixel_rows`, `decode_rgb_rows`). `decode` does both in one call.
+- `DecodeLimits` bounds the pixels, width, height, scans and metadata of a
+  file, and the memory of a decode. `Still::memory_estimate` gives the most
+  memory a form of output may take.
+- `DecodeError` tells a file that is cut short, malformed, unsupported or over
+  a limit apart.
+- `uses_assembly` tells whether decoding uses vector kernels.
