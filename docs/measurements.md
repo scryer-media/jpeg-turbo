@@ -143,10 +143,31 @@ read the file, which leaves the most doubt about the smallest pictures.
 | libjpeg-turbo, standard tables, 4:2:0 | 0.22 | 0.77 | 1.70 |
 | libjpeg-turbo, standard tables, 4:4:4 | 0.34 | 1.24 | 2.72 |
 
-An encode of a 1280x720 picture with the defaults holds 3.3 bytes for each pixel
-in 4:2:0 and 6.4 in 4:4:4, of which 3 and 6 are the coefficients. With the
-standard tables it holds 0.5. `EncodeOptions::memory_estimate` allows for a
-picture of noise, and is twice the first two and 13 times or more the last.
+## Encoding memory
+
+The most heap memory while encoding RGB at quality 80 on one thread, in bytes for
+each pixel, without the caller's pixels: the range over three posters or
+backdrops. `held` is `encode_rgb8`, `written` is `encode_rgb8_into`, and `rows`
+is `RowWriter`.
+
+| 4:2:0 | 500x750 | 2000x3000 | 3840x2160 |
+| --- | --: | --: | --: |
+| `Best`, held | 0.53 to 0.94 | 0.35 to 0.57 | 0.26 to 0.69 |
+| `Best`, written | 0.53 to 0.93 | 0.29 to 0.52 | 0.22 to 0.62 |
+| `Best`, rows | 1.8 | 1.6 | 1.6 |
+| `Balanced`, held | 0.42 to 0.76 | 0.29 to 0.45 | 0.22 to 0.53 |
+| `Balanced`, written | 0.42 to 0.66 | 0.24 to 0.35 | 0.22 to 0.41 |
+| `Balanced`, rows | 1.8 | 1.6 | 1.6 |
+| `Fast`, held | 0.41 to 0.86 | 0.33 to 0.51 | 0.24 to 0.58 |
+| `Fast`, written, rows | 0.34 to 0.63 | 0.26 to 0.38 | 0.21 to 0.43 |
+| `Fastest`, held | 0.32 to 0.51 | 0.20 to 0.34 | 0.14 to 0.39 |
+| `Fastest`, written, rows | 0.24 | 0.04 | 0.05 |
+
+`EncodeOptions::memory_estimate` is for the picture that takes the most. Black and
+white noise, and blocks in which no coefficient is zero, come near it at
+qualities 50 to 95: apart from 256 KiB, `memory_estimate_into` is at most 1.3
+times what the worst of these take, and `memory_estimate`, which adds the longest
+file to the most coefficients, at most 1.7 times.
 
 ## Effort
 
