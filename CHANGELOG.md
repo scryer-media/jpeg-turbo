@@ -146,6 +146,8 @@ The first version of the fork.
 - `EncodeOptions::with_threads` divides the choice of the levels and the coding
   of the scans among as many threads as it is given. The file is the same for
   any number, and for any processor.
-- `EncodeOptions::memory_estimate` gives the most bytes an encode holds.
+- `EncodeOptions::memory_estimate` gives the most bytes an encode from RGB, RGBA,
+  grey or planes holds, and `EncodeOptions::with_max_memory` refuses one that may
+  take more before memory is taken for it.
 - The encoder uses NEON, SSE2 and, where the processor has them, AVX2 and the
   parts of AVX-512 that Ice Lake and Zen 4 brought.

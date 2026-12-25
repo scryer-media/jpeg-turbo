@@ -8,7 +8,7 @@ use std::{
 };
 
 use jpeg_oracle::reference::{self, Library};
-use jpeg_turbo::{Effort, EncodeOptions, Scans, Subsampling, encode_rgb8};
+use jpeg_turbo::{Effort, EncodeInput, EncodeOptions, Scans, Subsampling, encode_rgb8};
 
 use crate::memory;
 
@@ -87,7 +87,9 @@ impl Encoder for Here {
         let picture = source.picture;
         let (width, height) = (picture.width as u32, picture.height as u32);
         file.ok()?;
-        Some((most, self.options(quality).memory_estimate(width, height)))
+        let options = self.options(quality);
+        let estimate = options.memory_estimate(width, height, EncodeInput::Rgb8);
+        Some((most, estimate.ok()?))
     }
 }
 

@@ -59,7 +59,8 @@
 //! input, and [`RowEncoder`] takes the rows as they come. [`EncodeOptions`] sets
 //! the quality, how much work goes into a small file ([`Effort`]), the
 //! [`Subsampling`] and the metadata. [`EncodeOptions::memory_estimate`] gives
-//! the most memory an encode may take.
+//! the most memory an encode may take, and [`EncodeOptions::with_max_memory`]
+//! refuses one that may take more.
 //!
 //! # Untrusted files
 //!
@@ -114,8 +115,9 @@ pub use decoder::{
     RawImcuRowStatus, ScanlineDecodeSession, ScanlineReadStatus, ScanlineStatus,
 };
 pub use encode::{
-    Effort, EncodeError, EncodeOptions, InputPlane, InputPlanes, MetadataKind, QuantTables,
-    RowEncoder, Scans, Subsampling, encode_gray8, encode_rgb8, encode_rgba8, encode_ycbcr8_planes,
+    Effort, EncodeError, EncodeInput, EncodeOptions, InputPlane, InputPlanes, MetadataKind,
+    QuantTables, RowEncoder, Scans, Subsampling, encode_gray8, encode_rgb8, encode_rgba8,
+    encode_ycbcr8_planes,
 };
 pub use errors::{DecodeErrors, UnsupportedSchemes};
 pub use marker::Marker;

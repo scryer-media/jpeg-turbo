@@ -115,6 +115,31 @@ pub enum Scans {
     Simple,
 }
 
+/// What a picture comes in as, for [`EncodeOptions::memory_estimate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum EncodeInput {
+    /// Red, green and blue: [`encode_rgb8`] and [`RowEncoder::rgb8`].
+    Rgb8,
+    /// Red, green, blue and alpha: [`encode_rgba8`] and [`RowEncoder::rgba8`].
+    Rgba8,
+    /// Grey: [`encode_gray8`] and [`RowEncoder::gray8`].
+    Gray8,
+    /// Planes with this subsampling: [`encode_ycbcr8_planes`].
+    Planes(Subsampling),
+}
+
+impl EncodeInput {
+    /// The subsampling of the file, or `None` for one in grey.
+    fn subsampling(self, options: &EncodeOptions<'_>) -> Option<Subsampling> {
+        match self {
+            Self::Rgb8 | Self::Rgba8 => Some(options.chosen_subsampling()),
+            Self::Gray8 => None,
+            Self::Planes(subsampling) => Some(subsampling),
+        }
+    }
+}
+
 /// How much work goes into making the file small.
 ///
 /// It stands for the four options that each level names, and changes no other.
@@ -179,6 +204,7 @@ pub struct EncodeOptions<'a> {
     exif: Option<&'a [u8]>,
     xmp: Option<&'a [u8]>,
     threads: u16,
+    max_memory: u64,
 }
 
 impl<'a> EncodeOptions<'a> {
@@ -202,6 +228,7 @@ impl<'a> EncodeOptions<'a> {
             exif: None,
             xmp: None,
             threads: 1,
+            max_memory: u64::MAX,
         }
         .with_effort(Effort::DEFAULT)
     }
@@ -349,8 +376,18 @@ impl<'a> EncodeOptions<'a> {
         self
     }
 
-    /// The most bytes that encoding a picture in colour of this size holds at
-    /// any time, the file among them, without the pixels that come in.
+    /// Sets the most bytes an encode may allocate, held against
+    /// [`memory_estimate`](Self::memory_estimate) before memory is taken for the
+    /// picture. An encode that may take more is refused with
+    /// [`EncodeError::TooMuchMemory`]. `u64::MAX` is no limit, and the default.
+    pub const fn with_max_memory(mut self, max_memory: u64) -> Self {
+        self.max_memory = max_memory;
+        self
+    }
+
+    /// The most bytes that encoding a picture of this size from `input` may have
+    /// allocated at one time, the file among them. It leaves out the caller's
+    /// own buffers and the stack.
     ///
     /// The coefficients of the picture take two bytes for each sample: per
     /// pixel 6 bytes in 4:4:4, 4 in 4:2:2 and 3 in 4:2:0. A baseline file with
@@ -365,11 +402,33 @@ impl<'a> EncodeOptions<'a> {
     /// So a picture takes at most this, and a smooth one takes less: at quality
     /// 100 little more than a third of it. With a baseline file of the standard
     /// tables a picture takes little more than its file does. A grey picture
-    /// takes less than one in colour.
-    #[must_use]
-    pub fn memory_estimate(&self, width: u32, height: u32) -> u64 {
-        let [width, height] = [width, height].map(|size| size.min(0xFFFF) as usize);
-        memory::estimate(self, width, height, self.chosen_subsampling()).unwrap_or(u64::MAX)
+    /// has 2 bytes of coefficients per pixel.
+    ///
+    /// # Errors
+    ///
+    /// Those an encode with these options and this size gives before it looks at
+    /// the picture: [`EncodeError::Dimensions`], [`EncodeError::Quality`] and
+    /// [`EncodeError::MetadataLength`], and [`EncodeError::OutOfMemory`] for more
+    /// bytes than an address of this processor can tell apart.
+    /// [`with_max_memory`](Self::with_max_memory) is not looked at.
+    pub fn memory_estimate(
+        &self,
+        width: u32,
+        height: u32,
+        input: EncodeInput,
+    ) -> Result<u64, EncodeError> {
+        let (width, height) = self.check(width, height)?;
+        self.estimate(width, height, input.subsampling(self))
+    }
+
+    fn estimate(
+        &self,
+        width: u16,
+        height: u16,
+        subsampling: Option<Subsampling>,
+    ) -> Result<u64, EncodeError> {
+        memory::estimate(self, width.into(), height.into(), subsampling)
+            .ok_or(EncodeError::OutOfMemory)
     }
 
     fn chosen_subsampling(&self) -> Subsampling {
@@ -400,6 +459,28 @@ impl<'a> EncodeOptions<'a> {
         }
         markers::check(self)?;
         Ok((w, h))
+    }
+
+    /// Checks everything but the pixels, holds the encode to the limit, and
+    /// takes the memory for it.
+    fn picture(
+        &self,
+        width: u32,
+        height: u32,
+        input: EncodeInput,
+    ) -> Result<Picture<'a>, EncodeError> {
+        let (width, height) = self.check(width, height)?;
+        let subsampling = input.subsampling(self);
+        if self.max_memory != u64::MAX {
+            let estimate = self.estimate(width, height, subsampling)?;
+            if estimate > self.max_memory {
+                return Err(EncodeError::TooMuchMemory {
+                    estimate,
+                    limit: self.max_memory,
+                });
+            }
+        }
+        Picture::new(self, width, height, subsampling)
     }
 }
 
@@ -539,7 +620,7 @@ pub fn encode_ycbcr8_planes(
             });
         }
     }
-    let mut picture = Picture::new(options, w, h, Some(planes.subsampling))?;
+    let mut picture = options.picture(width, height, EncodeInput::Planes(planes.subsampling))?;
     picture.push_planes(|plane, row| {
         let InputPlane { samples, stride } = planes.planes[plane];
         &samples[row * stride..]

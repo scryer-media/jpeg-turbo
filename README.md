@@ -149,7 +149,9 @@ fn save_rows<'a>(
 
 It does not keep the pixels, but the coefficients: 3 bytes per pixel in 4:2:0, 4
 in 4:2:2 and 6 in 4:4:4. With `Effort::Fastest` it holds a few rows and the file,
-whatever the height.
+whatever the height. `EncodeOptions::memory_estimate` gives the most an encode may
+take, and `EncodeOptions::with_max_memory` refuses one that may take more, before
+memory is taken for it.
 
 JPEG has no alpha. `encode_rgba8` ignores it.
 

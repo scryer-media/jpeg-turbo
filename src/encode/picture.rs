@@ -652,8 +652,7 @@ pub(super) fn quantizers(
     options: &EncodeOptions<'_>,
     subsampling: Option<Subsampling>,
 ) -> Vec<Quantizer> {
-    // The estimate of the memory is asked for before the quality is checked.
-    let quality = options.quality.clamp(1, 100);
+    let quality = options.quality;
     let count = if subsampling.is_some() { 3 } else { 1 };
     let [luma, chroma] = match options.quant_tables {
         QuantTables::AnnexK => [&ANNEX_K_LUMA, &ANNEX_K_CHROMA],

@@ -80,6 +80,17 @@ pub enum EncodeError {
         /// The bytes given.
         actual: usize,
     },
+    /// The encode may take more memory than
+    /// [`EncodeOptions::with_max_memory`](crate::EncodeOptions::with_max_memory)
+    /// allows.
+    TooMuchMemory {
+        /// The bytes it may take, as
+        /// [`EncodeOptions::memory_estimate`](crate::EncodeOptions::memory_estimate)
+        /// gives them.
+        estimate: u64,
+        /// The most bytes it was allowed.
+        limit: u64,
+    },
     /// There is no memory for the picture.
     OutOfMemory,
 }
@@ -131,6 +142,10 @@ impl fmt::Display for EncodeError {
                     "the {name} is {actual} bytes; a file holds at most {limit}"
                 )
             }
+            Self::TooMuchMemory { estimate, limit } => write!(
+                f,
+                "encoding the JPEG picture may take {estimate} bytes, over the limit of {limit}"
+            ),
             Self::OutOfMemory => f.write_str("there is not enough memory for the picture"),
         }
     }

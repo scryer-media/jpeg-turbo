@@ -3,7 +3,7 @@
 use std::fmt;
 
 use super::{
-    EncodeError, EncodeOptions,
+    EncodeError, EncodeInput, EncodeOptions,
     picture::{Picture, Pixels},
 };
 
@@ -11,7 +11,8 @@ use super::{
 ///
 /// The file is the one that [`encode_rgb8`](crate::encode_rgb8) and the other
 /// functions give for the same pixels and options. The rows are not kept; what
-/// is, [`EncodeOptions::memory_estimate`] says.
+/// is, [`EncodeOptions::memory_estimate`] says, and
+/// [`EncodeOptions::with_max_memory`] limits it.
 ///
 /// ```
 /// use jpeg_turbo::{EncodeOptions, RowEncoder};
@@ -63,15 +64,16 @@ impl<'a> RowEncoder<'a> {
         options: &EncodeOptions<'a>,
         pixels: Pixels,
     ) -> Result<Self, EncodeError> {
-        let (w, h) = options.check(width, height)?;
-        let subsampling = (pixels != Pixels::Gray).then(|| options.chosen_subsampling());
-        let row = usize::from(w)
-            .checked_mul(pixels.bytes())
-            .ok_or(EncodeError::OutOfMemory)?;
+        let input = match pixels {
+            Pixels::Rgb => EncodeInput::Rgb8,
+            Pixels::Rgba => EncodeInput::Rgba8,
+            Pixels::Gray => EncodeInput::Gray8,
+        };
         Ok(Self {
-            picture: Picture::new(options, w, h, subsampling)?,
+            picture: options.picture(width, height, input)?,
             pixels,
-            row,
+            // The width has been checked, and is less than 65536.
+            row: width as usize * pixels.bytes(),
             height,
         })
     }

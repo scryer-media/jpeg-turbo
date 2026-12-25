@@ -9,7 +9,10 @@ use std::{
     },
 };
 
-use jpeg_turbo::{Effort, EncodeOptions, Scans, Subsampling, encode_rgb8};
+use jpeg_turbo::{
+    Effort, EncodeError, EncodeInput, EncodeOptions, InputPlane, InputPlanes, MetadataKind,
+    RowEncoder, Scans, Subsampling, encode_gray8, encode_rgb8, encode_rgba8, encode_ycbcr8_planes,
+};
 
 /// The system's allocator, and how much of it is in use.
 struct Counted;
@@ -60,12 +63,18 @@ static ALLOCATOR: Counted = Counted;
 /// What an estimate may be over three times what was measured.
 const SLACK: u64 = 1 << 19;
 
-/// The size of the file, and the most bytes that were allocated.
-fn measure(pixels: &[u8], w: u32, h: u32, options: &EncodeOptions<'_>) -> (u64, u64) {
+/// What `run` gives, and the most bytes that were allocated.
+fn most<T>(run: impl FnOnce() -> T) -> (T, u64) {
     let before = USED.load(SeqCst);
     MOST.store(before, SeqCst);
-    let file = encode_rgb8(pixels, w, h, options).unwrap();
-    (file.len() as u64, (MOST.load(SeqCst) - before) as u64)
+    let result = run();
+    (result, (MOST.load(SeqCst) - before) as u64)
+}
+
+/// The size of the file, and the most bytes that were allocated.
+fn measure(pixels: &[u8], w: u32, h: u32, options: &EncodeOptions<'_>) -> (u64, u64) {
+    let (file, taken) = most(|| encode_rgb8(pixels, w, h, options).unwrap());
+    (file.len() as u64, taken)
 }
 
 /// A smooth picture, one of noise, and one of noise that is black or white.
@@ -134,7 +143,7 @@ fn an_encode_takes_at_most_the_estimate() {
     for (number, pixels) in pictures(w, h).iter().enumerate() {
         each_mode(|options, is_kept| {
             let (_, taken) = measure(pixels, w, h, options);
-            let estimate = options.memory_estimate(w, h);
+            let estimate = options.memory_estimate(w, h, EncodeInput::Rgb8).unwrap();
             assert!(
                 taken <= estimate,
                 "picture {number}, {options:?}: took {taken}, estimated {estimate}"
@@ -159,7 +168,7 @@ fn a_small_picture_takes_at_most_the_estimate() {
             each_mode(|options, is_kept| {
                 let options = options.with_icc_profile(&metadata).with_exif(&metadata);
                 let (_, taken) = measure(&pixels, w, h, &options);
-                let estimate = options.memory_estimate(w, h);
+                let estimate = options.memory_estimate(w, h, EncodeInput::Rgb8).unwrap();
                 assert!(
                     taken <= estimate,
                     "{w}x{h}: took {taken}, estimated {estimate}"
@@ -184,4 +193,127 @@ fn rows_are_not_kept_for_a_file_that_is_written_at_once() {
         // The file may be there twice while it grows, and half as much again.
         assert!(taken <= 3 * file + 200_000, "took {taken} for {file}");
     }
+}
+
+/// The ways a picture can come in, planes in each subsampling.
+const INPUTS: [EncodeInput; 6] = [
+    EncodeInput::Rgb8,
+    EncodeInput::Rgba8,
+    EncodeInput::Gray8,
+    EncodeInput::Planes(Subsampling::I420),
+    EncodeInput::Planes(Subsampling::I422),
+    EncodeInput::Planes(Subsampling::I444),
+];
+
+/// Encodes the first of `samples` as `input`.
+fn encode(
+    samples: &[u8],
+    (w, h): (u32, u32),
+    input: EncodeInput,
+    options: &EncodeOptions<'_>,
+) -> Result<Vec<u8>, EncodeError> {
+    let size = (w * h) as usize;
+    match input {
+        EncodeInput::Rgb8 => encode_rgb8(&samples[..size * 3], w, h, options),
+        EncodeInput::Rgba8 => encode_rgba8(&samples[..size * 4], w, h, options),
+        EncodeInput::Gray8 => encode_gray8(&samples[..size], w, h, options),
+        EncodeInput::Planes(subsampling) => {
+            let plane = InputPlane::new(samples, w as usize);
+            encode_ycbcr8_planes(&InputPlanes::new(subsampling, [plane; 3]), w, h, options)
+        }
+        other => panic!("{other:?} is not measured"),
+    }
+}
+
+/// Noise for each of [`INPUTS`].
+fn noise(w: u32, h: u32) -> Vec<u8> {
+    let [_, noise, _] = pictures(w, h.div_ceil(3) * 4);
+    noise
+}
+
+#[test]
+fn every_input_takes_at_most_its_estimate() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    for (w, h) in [(300, 200), (17, 9)] {
+        let samples = noise(w, h);
+        for input in INPUTS {
+            each_mode(|options, is_kept| {
+                let estimate = options.memory_estimate(w, h, input).unwrap();
+                let (file, taken) = most(|| encode(&samples, (w, h), input, options));
+                file.unwrap();
+                assert!(
+                    taken <= estimate,
+                    "{input:?}, {options:?}: took {taken}, estimated {estimate}"
+                );
+                assert!(
+                    !is_kept || estimate <= 3 * taken + SLACK,
+                    "{input:?}, {options:?}: took {taken}, estimated {estimate}"
+                );
+            });
+        }
+    }
+}
+
+/// What an encode may allocate before it is refused: the tables it is estimated
+/// with.
+const REFUSED: u64 = 4096;
+
+#[test]
+fn an_encode_over_the_limit_is_refused_before_it_takes_memory() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let (w, h) = (300, 200);
+    let samples = noise(w, h);
+    for input in INPUTS {
+        for effort in [Effort::Best, Effort::Fastest] {
+            let options = EncodeOptions::new(80).with_effort(effort);
+            let whole = encode(&samples, (w, h), input, &options);
+            let estimate = options.memory_estimate(w, h, input).unwrap();
+            let enough = options.with_max_memory(estimate);
+            assert!(encode(&samples, (w, h), input, &enough) == whole);
+
+            let limit = estimate - 1;
+            let too_little = options.with_max_memory(limit);
+            let refused = EncodeError::TooMuchMemory { estimate, limit };
+            // The limit is not part of the estimate.
+            assert_eq!(too_little.memory_estimate(w, h, input), Ok(estimate));
+            let (file, taken) = most(|| encode(&samples, (w, h), input, &too_little));
+            assert_eq!(file, Err(refused));
+            assert!(taken <= REFUSED, "{input:?}: took {taken}");
+
+            let rows = match input {
+                EncodeInput::Rgb8 => RowEncoder::rgb8,
+                EncodeInput::Rgba8 => RowEncoder::rgba8,
+                EncodeInput::Gray8 => RowEncoder::gray8,
+                _ => continue,
+            };
+            let (encoder, taken) = most(|| rows(w, h, &too_little).err());
+            assert_eq!(encoder, Some(refused));
+            assert!(taken <= REFUSED, "rows of {input:?}: took {taken}");
+        }
+    }
+}
+
+#[test]
+fn there_is_no_estimate_for_what_cannot_be_encoded() {
+    let input = EncodeInput::Rgb8;
+    let options = EncodeOptions::new(80);
+    for (width, height) in [(0, 1), (1, 0), (65_536, 1), (1, u32::MAX)] {
+        assert_eq!(
+            options.memory_estimate(width, height, input),
+            Err(EncodeError::Dimensions { width, height })
+        );
+    }
+    assert!(options.memory_estimate(65_535, 65_535, input).is_ok());
+    assert_eq!(
+        EncodeOptions::new(0).memory_estimate(1, 1, input),
+        Err(EncodeError::Quality(0))
+    );
+    let long = vec![7; 70_000];
+    assert!(matches!(
+        options.with_exif(&long).memory_estimate(1, 1, input),
+        Err(EncodeError::MetadataLength {
+            metadata: MetadataKind::Exif,
+            ..
+        })
+    ));
 }

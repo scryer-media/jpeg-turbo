@@ -7,8 +7,13 @@ use super::{
     trellis,
 };
 
-/// The most bytes an encode holds at any time, for a picture in colour whose
-/// samples are all noise.
+/// The most scans that are coded at the same time.
+const MOST_SCANS: u64 = 9;
+/// The bytes of the tables that a thread holds while it codes a scan.
+const SCAN_TABLES: u64 = 14 * 1024;
+
+/// The most bytes an encode holds at any time, for a picture whose samples are
+/// all noise. Without `subsampling` it is grey.
 ///
 /// The coefficients are most of it and are known. What is coded depends on the
 /// picture, and noise takes the most bits there are.
@@ -16,10 +21,10 @@ pub(super) fn estimate(
     options: &EncodeOptions<'_>,
     width: usize,
     height: usize,
-    subsampling: Subsampling,
+    subsampling: Option<Subsampling>,
 ) -> Option<u64> {
-    let kept = picture::memory(options, width, height, Some(subsampling))? as u64;
-    let (h, v) = subsampling.factors();
+    let kept = picture::memory(options, width, height, subsampling)? as u64;
+    let (h, v) = subsampling.map_or((1, 1), Subsampling::factors);
     let units_wide = width.div_ceil(8 * h) as u64;
     let units = units_wide * height.div_ceil(8 * v) as u64;
     let luma = (h * v) as u64;
@@ -34,7 +39,7 @@ pub(super) fn estimate(
         };
         quantizer.table.iter().map(bits).sum::<u64>()
     };
-    let quantizers = quantizers(options, Some(subsampling));
+    let quantizers = quantizers(options, subsampling);
     let bits = quantizers.iter().map(of_table);
     // Of each component there is a block in a unit, but of luma there are more.
     let bits: u64 = bits
@@ -59,6 +64,12 @@ pub(super) fn estimate(
     } else {
         // What comes before the first scan moves once.
         most += file + file / 64 + metadata;
+    }
+    if options.progressive && options.threads > 1 {
+        // The scans that are coded at once have tables of their own, and those of
+        // the symbols stay until all are done.
+        let scans = u64::from(options.threads).min(MOST_SCANS);
+        most += scans * SCAN_TABLES + 3 * 12 * 1024;
     }
     if options.trellis {
         let threads = if options.is_direct() {

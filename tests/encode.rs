@@ -1,9 +1,9 @@
 //! What the encoder writes, read back by the decoder of this crate.
 
 use jpeg_turbo::{
-    Channel, ColorSpace, DecoderOptions, Effort, EncodeError, EncodeOptions, InputPlane,
-    InputPlanes, JpegDecoder, MetadataKind, QuantTables, RowEncoder, Scans, Subsampling, ZCursor,
-    encode_gray8, encode_rgb8, encode_rgba8, encode_ycbcr8_planes,
+    Channel, ColorSpace, DecoderOptions, Effort, EncodeError, EncodeInput, EncodeOptions,
+    InputPlane, InputPlanes, JpegDecoder, MetadataKind, QuantTables, RowEncoder, Scans,
+    Subsampling, ZCursor, encode_gray8, encode_rgb8, encode_rgba8, encode_ycbcr8_planes,
 };
 
 const SUBSAMPLINGS: [Subsampling; 3] = [Subsampling::I444, Subsampling::I422, Subsampling::I420];
@@ -500,8 +500,8 @@ fn adaptive_quantization_does_nothing_with_the_trellis() {
     let adaptive = options.with_adaptive_quantization(true);
     assert!(encode(&image, &options) == encode(&image, &adaptive));
     assert_eq!(
-        options.memory_estimate(100, 60),
-        adaptive.memory_estimate(100, 60)
+        options.memory_estimate(100, 60, EncodeInput::Rgb8),
+        adaptive.memory_estimate(100, 60, EncodeInput::Rgb8)
     );
 }
 
