@@ -21,7 +21,15 @@ cargo xtask ci <check>...
   fuzz    builds the fuzz target, for which cargo-fuzz has to be installed
   miri    runs tests of the portable code in Miri, which has to be installed
           for the compiler of the fuzz target
-  asan    runs the tests with AddressSanitizer, with the same compiler";
+  asan    runs the tests with AddressSanitizer, with the same compiler
+  oracle  compares the decoder with libjpeg-turbo on the test images; needs a
+          build of it, which JPEG_TURBO_REFERENCE names
+  bench   measures the decoder against the same build, on the JPEG files in the
+          folder JPEG_TURBO_BENCH_IMAGES names";
+
+/// The largest difference from libjpeg-turbo that `oracle` lets pass. `None`
+/// only reports; `Some(0)` asks for the same samples.
+const ORACLE_ALLOW: Option<u8> = None;
 
 /// One command, with the variable it runs under when it needs one.
 struct Step {
@@ -151,6 +159,8 @@ pub fn ci(args: impl Iterator<Item = String>) -> ExitCode {
             "fuzz" => fuzz(),
             "miri" => miri(),
             "asan" => asan(),
+            "oracle" => oracle(),
+            "bench" => bench(),
             other => {
                 eprintln!("ci: unknown check '{other}'\n\n{USAGE}");
                 return ExitCode::from(2);
@@ -258,6 +268,72 @@ fn asan() -> bool {
         .env("RUSTUP_TOOLCHAIN", nightly())
         .env("RUSTFLAGS", "-Zsanitizer=address");
     run(&mut command, &args)
+}
+
+/// Compares every way of decoding with libjpeg-turbo.
+fn oracle() -> bool {
+    if !has_reference("oracle") {
+        return false;
+    }
+    let allow = ORACLE_ALLOW.map(|allow| allow.to_string());
+    let mut passed = true;
+    for mode in ["whole", "rows", "banded"] {
+        let mut args = tool("tools/oracle/Cargo.toml");
+        args.extend(["compare", "--mode", mode]);
+        if let Some(allow) = &allow {
+            args.extend(["--allow", allow]);
+        }
+        args.extend(["tests/images", "tests/truncation"]);
+        passed &= run(Command::new("cargo").args(&args), &args);
+    }
+    passed
+}
+
+/// Measures the decoder against libjpeg-turbo.
+fn bench() -> bool {
+    let mut ready = has_reference("bench");
+    let images = env::var("JPEG_TURBO_BENCH_IMAGES").unwrap_or_default();
+    if !Path::new(&images).is_dir() {
+        eprintln!("ci: bench needs a folder of JPEG files, named by JPEG_TURBO_BENCH_IMAGES");
+        ready = false;
+    }
+    if !ready {
+        return false;
+    }
+    let mut args = tool("tools/bench/Cargo.toml");
+    args.extend(["decode", &images]);
+    run(Command::new("cargo").args(&args), &args)
+}
+
+/// How a tool, which is a workspace of its own, is run.
+fn tool(manifest: &str) -> Vec<&str> {
+    let args = ["run", "--release", "--locked", "--quiet", "--manifest-path"];
+    [&args[..], &[manifest, "--"]].concat()
+}
+
+/// Whether there is a build of libjpeg-turbo, and if not, says what is missing.
+fn has_reference(check: &str) -> bool {
+    const VARIABLE: &str = "JPEG_TURBO_REFERENCE";
+    let Some(folder) = env::var_os(VARIABLE) else {
+        eprintln!(
+            "ci: {check} needs a build folder of libjpeg-turbo, named by {VARIABLE}; \
+             tools/oracle/README.md says how to make one"
+        );
+        return false;
+    };
+    let library = Path::new(&folder).join(if cfg!(target_vendor = "apple") {
+        "libturbojpeg.dylib"
+    } else {
+        "libturbojpeg.so"
+    });
+    if !library.is_file() {
+        eprintln!(
+            "ci: {check}: {VARIABLE} is set, but {} is not there",
+            library.display()
+        );
+        return false;
+    }
+    true
 }
 
 fn run(command: &mut Command, args: &[&str]) -> bool {
