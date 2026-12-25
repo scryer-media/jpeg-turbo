@@ -30,7 +30,7 @@ macro_rules! transform {
     (
         $name:ident, $feature:literal, $vector:ident,
         $set1:ident, $add16:ident, $sub16:ident, $shl16:ident,
-        $add32:ident, $sar32:ident, $madd:ident, $pack:ident,
+        $add32:ident, $sar32:ident, $madd:ident, $pack:path,
         $low16:ident, $high16:ident, $low32:ident, $high32:ident, $low64:ident, $high64:ident
     ) => {
         mod $name {
@@ -153,10 +153,45 @@ transform!(
 transform!(
     two, "avx2", __m256i,
     _mm256_set1_epi32, _mm256_add_epi16, _mm256_sub_epi16, _mm256_slli_epi16,
-    _mm256_add_epi32, _mm256_srai_epi32, _mm256_madd_epi16, _mm256_packs_epi32,
+    _mm256_add_epi32, _mm256_srai_epi32, _mm256_madd_epi16, super::packed_to_16,
     _mm256_unpacklo_epi16, _mm256_unpackhi_epi16, _mm256_unpacklo_epi32, _mm256_unpackhi_epi32,
     _mm256_unpacklo_epi64, _mm256_unpackhi_epi64
 );
+
+/// The instructions that pack two vectors, half by half. What `core::arch` has for
+/// them is a clamp and a shuffle to the compiler, which it joins with the shuffles
+/// that come next to something slower.
+macro_rules! pack {
+    ($($(#[$doc:meta])* $name:ident, $instruction:literal;)*) => {$(
+        $(#[$doc])*
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        pub(super) fn $name(a: __m256i, b: __m256i) -> __m256i {
+            let packed;
+            // SAFETY: the CPU has AVX2. The instruction reads two registers and
+            // writes one, and does nothing else.
+            unsafe {
+                core::arch::asm!(
+                    concat!($instruction, " {packed}, {a}, {b}"),
+                    packed = lateout(ymm_reg) packed,
+                    a = in(ymm_reg) a,
+                    b = in(ymm_reg) b,
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+            }
+            packed
+        }
+    )*};
+}
+
+pack! {
+    /// 32 bits with a sign to 16.
+    packed_to_16, "vpackssdw";
+    /// 32 bits with a sign to 16 without one.
+    packed_to_u16, "vpackusdw";
+    /// 16 bits with a sign to 8 without one.
+    packed_to_u8, "vpackuswb";
+}
 
 /// See [`forward`](super::super::fdct::forward), but with the coefficients row
 /// by row. The samples, less 128, must be from -158 to 158.
@@ -183,15 +218,12 @@ pub(in super::super) fn forward(samples: &[i16; 64]) -> [i16; 64] {
     out
 }
 
-/// See [`forward_bytes`](super::super::fdct::forward_bytes), but for a block and
-/// the one on its right.
+/// The coefficients of a block and of the one on its right, row by row, each in
+/// a half of its own, and a bit for each column that has a white sample when
+/// `or_white` is set.
 #[inline]
 #[target_feature(enable = "avx2")]
-pub(in super::super) fn forward_two(
-    samples: &[u8],
-    line: usize,
-    or_white: bool,
-) -> [Option<[i16; 64]>; 2] {
+pub(super) fn rows_of_two(samples: &[u8], line: usize, or_white: bool) -> ([__m256i; 8], i32) {
     assert!(line <= 1 << 17 && samples.len() >= 7 * line + 16);
     let mut rows = [_mm_setzero_si128(); 8];
     for (number, row) in rows.iter_mut().enumerate() {
@@ -211,8 +243,19 @@ pub(in super::super) fn forward_two(
     let centre = _mm256_set1_epi16(128);
     // Eight samples of each block in a half of its own.
     let rows = rows.map(|row| _mm256_sub_epi16(_mm256_cvtepu8_epi16(row), centre));
-    let rows = two::both_passes(rows);
+    (two::both_passes(rows), white)
+}
 
+/// See [`forward_bytes`](super::super::fdct::forward_bytes), but for a block and
+/// the one on its right.
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(in super::super) fn forward_two(
+    samples: &[u8],
+    line: usize,
+    or_white: bool,
+) -> [Option<[i16; 64]>; 2] {
+    let (rows, white) = rows_of_two(samples, line, or_white);
     let mut blocks = [[0; 64]; 2];
     let [left, right] = &mut blocks;
     let blocks_of = left.as_chunks_mut::<8>().0.iter_mut();
@@ -348,9 +391,9 @@ pub(in super::super) fn ycbcr_row<const N: usize>(
             let [a, b, c, d] = parts.map(|part| part[number]);
             // Packing works on each half of a vector, so what comes out is in
             // groups of four that are out of order.
-            let low = _mm256_packus_epi32(a, b);
-            let high = _mm256_packus_epi32(c, d);
-            let all = _mm256_packus_epi16(low, high);
+            let low = packed_to_u16(a, b);
+            let high = packed_to_u16(c, d);
+            let all = packed_to_u8(low, high);
             let all = _mm256_permutevar8x32_epi32(all, order);
             // SAFETY: the pointer is that of 32 bytes borrowed for writing,
             // which is what is written. It needs no alignment.
