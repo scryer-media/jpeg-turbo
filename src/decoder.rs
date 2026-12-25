@@ -38,6 +38,7 @@ use crate::marker::Marker;
 use crate::mcu::DCT_BLOCK;
 use crate::mcu_prog_band::Bands;
 use crate::misc::SOFMarkers;
+use crate::nonzero::{last_of, nonzero_mask};
 use crate::sink::{Fill, PlaneRows, PlaneSink, RowSink, Sink, WholeSink};
 use crate::upsampler::{
     choose_horizontal_samp_function, choose_hv_samp_function, choose_v_samp_function,
@@ -142,7 +143,7 @@ pub type ColorConvert16Ptr = fn(&[i16; 16], &[i16; 16], &[i16; 16], &mut [u8], &
 ///
 /// Multiply each 64 element block of `&mut [i16]` with `&Aligned32<[i32;64]>`
 /// Carry out IDCT (type 3 dct) on ach block of 64 i16's
-pub type IDCTPtr = fn(&mut [i32; 64], &mut [i16], usize);
+pub type IDCTPtr = fn(&mut [i32; 64], &mut [u8], usize);
 
 /// Scan-phase state kept so `decode_into` can retry or replay after SOS.
 ///
@@ -306,6 +307,17 @@ pub(crate) struct EntropyTables {
     pub(crate) dc_huffman: [Option<Arc<HuffmanTable>>; MAX_COMPONENTS],
     /// AC Huffman Tables with a maximum of 4 tables for each component
     pub(crate) ac_huffman: [Option<Arc<HuffmanTable>>; MAX_COMPONENTS],
+}
+
+impl EntropyTables {
+    /// Frees what only baseline scans use.
+    fn drop_steps(&mut self) {
+        for table in self.dc_huffman.iter_mut().chain(&mut self.ac_huffman) {
+            if let Some(table) = table {
+                Arc::make_mut(table).steps = None;
+            }
+        }
+    }
 }
 
 /// A JPEG Decoder Instance.
@@ -515,12 +527,14 @@ pub struct JpegDecoder<T> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ProgressiveCoefficients {
     /// 64 coefficients per block in natural order, or with `map_only` each
-    /// block's DC coefficient alone.
+    /// block's DC coefficient alone, if that.
     pub(crate) values: Vec<i16>,
-    /// One mask per block; bit `k` is set when the AC coefficient at zigzag index `k` is
-    /// non-zero. It saves Huffman refinement scans from reading the coefficients to find out.
-    ///
-    /// Bit 0 (DC) is never set.
+    /// For each block the highest zigzag index of an AC coefficient that is
+    /// not zero, or one above it; 0 if there is none. It saves reading the
+    /// coefficients of most blocks to find out. None with `map_only`.
+    pub(crate) last: Vec<u8>,
+    /// With `map_only`, one mask per block; bit `k` is set when the AC
+    /// coefficient at zigzag index `k` is not zero.
     pub(crate) nonzero: Vec<u64>,
     /// Hold only what the parse of a later scan depends on.
     pub(crate) map_only: bool,
@@ -530,10 +544,19 @@ pub(crate) struct ProgressiveCoefficients {
     pub(crate) scratch: [i16; DCT_BLOCK],
 }
 
+/// Blocks in which an AC scan is decoded.
+pub(crate) enum AcBlocks<'a> {
+    /// Their coefficients, and [`ProgressiveCoefficients::last`].
+    Kept(&'a mut [[i16; DCT_BLOCK]], &'a mut [u8]),
+    /// Only [`ProgressiveCoefficients::nonzero`].
+    Map(&'a mut [u64]),
+}
+
 impl Default for ProgressiveCoefficients {
     fn default() -> Self {
         Self {
             values: Vec::new(),
+            last: Vec::new(),
             nonzero: Vec::new(),
             map_only: false,
             first: 0,
@@ -543,26 +566,60 @@ impl Default for ProgressiveCoefficients {
 }
 
 impl ProgressiveCoefficients {
-    /// The coefficients and nonzero mask of block `index` of the image.
+    /// Has `decode` decode an AC scan's part of block `index` of the image,
+    /// from its coefficients and the mask of those that are not zero. The mask
+    /// is only right for a scan that refines them.
     #[inline(always)]
-    pub(crate) fn block(&mut self, index: usize) -> Option<(&mut [i16; DCT_BLOCK], &mut u64)> {
+    pub(crate) fn decode_block<const REFINE: bool, R>(
+        &mut self,
+        index: usize,
+        decode: impl FnOnce(&mut [i16; DCT_BLOCK], &mut u64) -> R,
+    ) -> Option<R> {
         let index = index.checked_sub(self.first)?;
-        let nonzero = self.nonzero.get_mut(index)?;
         if self.map_only {
             // The parse branches on the mask alone; the values are dropped.
+            let nonzero = self.nonzero.get_mut(index)?;
             self.scratch = [0; DCT_BLOCK];
-            return Some((&mut self.scratch, nonzero));
+            return Some(decode(&mut self.scratch, nonzero));
         }
-        let start = index * DCT_BLOCK;
-        let values = self.values.get_mut(start..start + DCT_BLOCK)?;
-        Some((values.try_into().ok()?, nonzero))
+        let last = self.last.get_mut(index)?;
+        let (blocks, _) = self.values.as_chunks_mut();
+        let block = blocks.get_mut(index)?;
+        let mut nonzero = if REFINE {
+            nonzero_mask(block, *last)
+        } else {
+            0
+        };
+        let result = decode(block, &mut nonzero);
+        *last = (*last).max(last_of(nonzero));
+        Some(result)
+    }
+
+    /// The `count` blocks of the image from `first` on.
+    #[inline(always)]
+    pub(crate) fn blocks(&mut self, first: usize, count: usize) -> Option<AcBlocks<'_>> {
+        let first = first.checked_sub(self.first)?;
+        let end = first.checked_add(count)?;
+        if self.map_only {
+            return Some(AcBlocks::Map(self.nonzero.get_mut(first..end)?));
+        }
+        let (blocks, _) = self.values.as_chunks_mut();
+        Some(AcBlocks::Kept(
+            blocks.get_mut(first..end)?,
+            self.last.get_mut(first..end)?,
+        ))
     }
 
     /// The DC coefficient of block `index` of the image.
     #[inline(always)]
     pub(crate) fn dc(&mut self, index: usize) -> Option<&mut i16> {
+        let index = index.checked_sub(self.first)?;
+        if self.map_only && index < self.nonzero.len() {
+            // Not needed until all scans are known.
+            return Some(&mut self.scratch[0]);
+        }
         let unit = self.unit();
-        self.values.get_mut(index.checked_sub(self.first)? * unit)
+        self.values.get_mut(index * unit)
     }
 
     /// Elements of `values` per block.
@@ -591,7 +648,11 @@ pub(crate) enum McuDecodeOutput<'planes, 'buf> {
     Pixels(Sink<'planes>),
     RawPlanes(RawPlanesSink<'planes, 'buf>),
     Scanlines(ConvertedScanlineSink<'planes>),
-    Scaled(&'planes mut crate::scaled::ScaledOutput),
+    /// At a reduced size, all of it or as it is decoded.
+    Scaled(
+        &'planes mut crate::scaled::ScaledOutput,
+        Option<crate::scaled::ScaledSink<'buf>>,
+    ),
 }
 
 impl McuDecodeOutput<'_, '_> {
@@ -604,7 +665,7 @@ impl McuDecodeOutput<'_, '_> {
         match self {
             Self::RawPlanes(_) => true,
             Self::Pixels(sink) => sink.is_planes(),
-            Self::Scaled(output) => output.wants_planes(),
+            Self::Scaled(output, _) => output.wants_planes(),
             Self::Scanlines(_) => false,
         }
     }
@@ -614,7 +675,7 @@ impl McuDecodeOutput<'_, '_> {
         match self {
             Self::Pixels(sink) => Some(sink.len()),
             Self::Scanlines(sink) => Some(sink.pixels.len()),
-            Self::RawPlanes(_) | Self::Scaled(_) => None,
+            Self::RawPlanes(_) | Self::Scaled(..) => None,
         }
     }
 
@@ -623,7 +684,7 @@ impl McuDecodeOutput<'_, '_> {
             Self::RawPlanes(sink) => sink.requested_stripe,
             Self::Scanlines(sink) => Some(sink.requested_stripe),
             Self::Pixels(_) => None,
-            Self::Scaled(_) => None,
+            Self::Scaled(..) => None,
         }
     }
 
@@ -631,7 +692,7 @@ impl McuDecodeOutput<'_, '_> {
         match self {
             Self::RawPlanes(sink) => sink.requested_stripe,
             Self::Pixels(_) | Self::Scanlines(_) => None,
-            Self::Scaled(_) => None,
+            Self::Scaled(..) => None,
         }
     }
 
@@ -1217,7 +1278,7 @@ where
         let (rows_written, source_complete) = match output {
             McuDecodeOutput::Scanlines(sink) => (sink.rows_written, sink.source_complete),
             McuDecodeOutput::Pixels(_) | McuDecodeOutput::RawPlanes(_) => unreachable!(),
-            McuDecodeOutput::Scaled(_) => unreachable!(),
+            McuDecodeOutput::Scaled(..) => unreachable!(),
         };
         if let Err(error) = decode_result {
             if error.is_recoverable_eof() {
@@ -1458,7 +1519,7 @@ where
         let sink = match output {
             McuDecodeOutput::RawPlanes(sink) => sink,
             McuDecodeOutput::Pixels(_) | McuDecodeOutput::Scanlines(_) => unreachable!(),
-            McuDecodeOutput::Scaled(_) => unreachable!(),
+            McuDecodeOutput::Scaled(..) => unreachable!(),
         };
         if sink.source_complete {
             self.decoder.raw_pull_state.buffered_source_complete = true;
@@ -3249,6 +3310,9 @@ where
                 // get components
                 parse_start_of_frame(marker, self)?;
                 self.is_progressive = is_progressive;
+                if is_progressive {
+                    self.entropy_tables.drop_steps();
+                }
             }
             // Start of Frame Segments not supported
             Marker::SOF(v) => {
@@ -3799,16 +3863,17 @@ where
                         // The buffer was sized for the tallest image allowed.
                         sink.shrink(self.output_buffer_size().unwrap_or(usize::MAX));
                     }
-                    if let Sink::Rows(rows) = sink {
-                        // Every scan decoded: the last rows are final.
-                        rows.release()?;
-                    }
+                    // Every scan decoded: the last rows are final.
+                    self.release_rows(sink, &mut 0)?;
                     if self.refusing && !sink.complete() {
                         return Err(DecodeErrors::Truncated);
                     }
                     // Whatever the data did not reach is filled, so `Ok`
                     // means that the whole image was output.
                     sink.finish()?;
+                }
+                if let McuDecodeOutput::Scaled(scaled, sink) = output {
+                    scaled.finish(self, sink.as_mut())?;
                 }
                 if self.is_progressive {
                     self.progressive_displayed_scans = self.progressive_completed_scans;
@@ -3972,14 +4037,13 @@ where
     /// the rows handed over before it were fully decoded. Each MCU row's
     /// rows are then held until the next MCU row decodes without running out
     /// of data, and the last MCU row's until the decode succeeds, so the
-    /// output of one more MCU row (`width * components` bytes per row) is
-    /// held at a time.
+    /// samples of one more MCU row are held at a time, one byte each.
     ///
     /// At a reduced size ([`DecoderOptions::jpeg_set_scale`]) the rows are
-    /// those of [`output_dimensions`](Self::output_dimensions), and the
-    /// samples of all components are held at that size before the first row
-    /// is handed over. A decode of a file that states its height after its
-    /// first scan holds the whole output.
+    /// those of [`output_dimensions`](Self::output_dimensions), and the samples
+    /// held are reduced ones. A file that states its height after its first
+    /// scan is held whole before its first row is handed over, and cannot be
+    /// reduced.
     ///
     /// Every call starts at the first row, so it is an error in incremental
     /// mode.
@@ -4036,7 +4100,8 @@ where
             len,
             fill: Fill::new(colorspace),
             f: each_row,
-            held: self.refusing.then(Vec::new),
+            hold: self.refusing,
+            waiting: None,
         }));
         self.decode_mcu_output_with_success_cleanup(&mut output)
     }
@@ -4047,8 +4112,13 @@ where
     /// For each MCU row the callback gets every component once, in frame
     /// order; each call holds that component's next `8 * v` rows (fewer at the
     /// bottom), so on `Ok` every row of every component was handed over. The
-    /// output colour space and scale of the options have no effect. `Break`
-    /// stops the decode with [`DecodeErrors::Cancelled`].
+    /// output colour space of the options has no effect. `Break` stops
+    /// the decode with [`DecodeErrors::Cancelled`].
+    ///
+    /// At a reduced size ([`DecoderOptions::jpeg_set_scale`]) the transform
+    /// reduces each component by as much as brings it closest to the output
+    /// size, so that a subsampled one may have the size of the others. Each
+    /// call holds fewer rows accordingly.
     ///
     /// With [`set_refuse_truncated`](Self::set_refuse_truncated) on, only rows
     /// the data fully produced are handed over, and a stream that ends early
@@ -4063,6 +4133,9 @@ where
         &mut self,
         each: &mut dyn FnMut(PlaneRows<'_>) -> ControlFlow<()>,
     ) -> Result<(), DecodeErrors> {
+        if let Some(scale) = self.options.jpeg_get_scale() {
+            return self.decode_scaled_planes(scale, each);
+        }
         self.guarded(|decoder| {
             decoder.prepare_streamed()?;
             if decoder.dnl_image {
@@ -4271,9 +4344,6 @@ where
     ///
     /// Called from the baseline / progressive paths in place of
     /// `post_process()` when decoding raw planes.
-    ///
-    /// The IDCT outputs are already clamped to `[0, 255]` so the `i16 -> u8`
-    /// truncation here is exact.
     pub(crate) fn copy_raw_planes_for_mcu_stripe(
         &self,
         mcu_stripe_index: usize,
@@ -4351,12 +4421,7 @@ where
                     return Err(DecodeErrors::TooSmallOutput(dst_end, len));
                 }
                 let dst = &mut sink.planes[idx][dst_offset..dst_end];
-                for (sample, dst) in src.iter().zip(dst.iter_mut()) {
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    {
-                        *dst = *sample as u8;
-                    }
-                }
+                dst.copy_from_slice(src);
             }
         }
         sink.stripe_ready = true;
@@ -4459,7 +4524,6 @@ where
                     generic_sampler()
                 }
             };
-            comp.setup_upsample_scanline()?;
             comp.up_sampler = samp_factor;
         }
         Ok(())
@@ -5170,7 +5234,7 @@ mod planar_layout_helpers {
             decoder
                 .progressive_mcus_buffer
                 .iter()
-                .all(|buffer| buffer.values.capacity() == 0 && buffer.nonzero.capacity() == 0)
+                .all(|buffer| buffer.values.capacity() == 0 && buffer.last.capacity() == 0)
         );
         assert!(
             decoder

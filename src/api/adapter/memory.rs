@@ -2,11 +2,7 @@
 //! decoder's own plan says it holds.
 
 use super::{Frame, Mode, Pixels, Source, Truncated};
-use crate::{
-    components::Components,
-    decoder::ExtendedXmpSegment,
-    plan::{PlanFrame, Samples},
-};
+use crate::{components::Components, decoder::ExtendedXmpSegment, plan::PlanFrame};
 
 /// The decoder's tables, the state it keeps to start a scan again, and its
 /// lists, none of which grows with the picture.
@@ -40,46 +36,23 @@ pub(in crate::api) fn decoder_bytes(source: &Source<'_>, form: Form, mode: Mode)
 fn picture_bytes(source: &Source<'_>, form: Form, mode: Mode) -> Option<usize> {
     let frame = source.plan()?;
     let scale = mode.scale.of_decoder();
-    // All but the last component of a few rows are copied, and the decoder
-    // has the largest one of them.
-    let planes = || {
-        let rows = || frame.plane_rows(scale);
-        rows().sum::<usize>() + rows().max().unwrap_or(0)
+    let refuse = mode.truncated == Truncated::Refuse;
+    let (output, waiting, streamed) = match form {
+        Form::Whole(pixels) => (Some(pixels.colorspace()), false, false),
+        Form::Rows(pixels) => (Some(pixels.colorspace()), refuse, true),
+        Form::Planes => (None, false, true),
     };
-    if let Some(scale) = scale {
-        let (output, planes) = match form {
-            Form::Whole(pixels) | Form::Rows(pixels) => (Some(pixels.colorspace()), 0),
-            Form::Planes => (None, planes()),
-        };
-        return frame
-            .coefficients()?
-            .checked_add(frame.samples(output)?.work)?
-            .checked_add(frame.scaled(scale)?)?
-            .checked_add(planes);
+    let bands = bands(source, &frame, mode).filter(|_| streamed);
+    let bytes = frame.plan(output, scale, waiting, bands)?.total();
+    if form != Form::Planes {
+        return Some(bytes);
     }
-    match form {
-        Form::Whole(pixels) => {
-            let Samples { work, convert, .. } = frame.samples(Some(pixels.colorspace()))?;
-            frame
-                .coefficients()?
-                .checked_add(work)?
-                .checked_add(convert)
-        }
-        Form::Rows(pixels) => {
-            let refuse = mode.truncated == Truncated::Refuse;
-            let bands = bands(source, &frame, mode);
-            Some(frame.rows(pixels.colorspace(), refuse, bands)?.total())
-        }
-        Form::Planes => {
-            let coefficients = match bands(source, &frame, mode) {
-                Some(bands) => bands,
-                None => frame.coefficients()?,
-            };
-            coefficients
-                .checked_add(frame.samples(None)?.work)?
-                .checked_add(planes())
-        }
-    }
+    // All but the last component of a few rows are copied. The decoder makes
+    // the rows of one of them for data that is missing.
+    let last = frame.factors().len() - 1;
+    let copied = frame.plane_rows(scale).take(last).sum::<usize>();
+    let filled = frame.plane_rows(scale).max().filter(|_| !refuse);
+    bytes.checked_add(copied)?.checked_add(filled.unwrap_or(0))
 }
 
 /// What a decode in bands holds of the coefficients, when the decoder goes

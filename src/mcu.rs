@@ -9,20 +9,21 @@ use core::cmp::min;
 
 use crate::bytestream::ZByteReaderTrait;
 use crate::colorspace::ColorSpace;
-use crate::colorspace::ColorSpace::Luma;
 use crate::log::{error, trace, warn};
 
 use crate::JpegDecoder;
-use crate::alloc_util::{try_resize_preserving, try_vec_filled};
+use crate::alloc_util::try_resize_preserving;
 use crate::bitstream::BitStream;
 use crate::components::SampleRatios;
 use crate::decoder::{HeaderAppendStateSnapshot, MAX_COMPONENTS, McuDecodeOutput};
 use crate::errors::DecodeErrors;
+use crate::huffman::HuffmanTable;
 use crate::marker::Marker;
 use crate::mcu_prog::get_marker;
 use crate::misc::{calculate_padded_width, setup_component_params};
+use crate::rows::McuRow;
 use crate::sink::Sink;
-use crate::worker::{color_convert, upsample};
+use crate::worker::color_convert;
 
 /// The size of a DC block for a MCU.
 pub const DCT_BLOCK: usize = 64;
@@ -135,7 +136,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 )));
             };
             let _ = BitStream::get_dc_ac_tables(
-                &mut self.entropy_tables,
+                &self.entropy_tables,
                 component.dc_huff_table,
                 component.ac_huff_table,
             )?;
@@ -156,14 +157,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         // `decode_into` retries, which is what lets scan checkpoints stay
         // allocation-free.
         let mut progressive_mcus = core::mem::take(&mut self.baseline_coefficients);
-        let mut upsampler_scratch = core::mem::take(&mut self.upsampler_scratch);
-        let result = self.decode_mcu_ycbcr_baseline_inner(
-            output,
-            &mut progressive_mcus,
-            &mut upsampler_scratch,
-        );
+        let result = self.decode_mcu_ycbcr_baseline_inner(output, &mut progressive_mcus);
         self.baseline_coefficients = progressive_mcus;
-        self.upsampler_scratch = upsampler_scratch;
         result
     }
 
@@ -186,7 +181,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         &mut self,
         output: &mut McuDecodeOutput<'_, '_>,
         progressive_mcus: &mut [Vec<i32>; MAX_COMPONENTS],
-        upsampler_scratch_space: &mut Vec<i16>,
     ) -> Result<(), DecodeErrors> {
         setup_component_params(self)?;
 
@@ -260,6 +254,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             self.baseline_seen_components.fill(false);
         }
 
+        // Reduced samples have a buffer of their own.
+        let rows = match output {
+            McuDecodeOutput::Scaled(..) => 0,
+            _ => 8,
+        };
         for (pos, comp) in self.components.iter_mut().enumerate() {
             // Allocate only needed components.
             //
@@ -282,7 +281,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 let len = comp
                     .width_stride
                     .checked_mul(comp.vertical_sample)
-                    .and_then(|len| len.checked_mul(8))
+                    .and_then(|len| len.checked_mul(rows))
                     .ok_or(DecodeErrors::FormatStatic(
                         "MCU raw coefficient buffer size overflow",
                     ))?;
@@ -321,6 +320,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             for mcu in progressive_mcus.iter_mut() {
                 *mcu = Vec::new();
             }
+            if let McuDecodeOutput::Scaled(scaled, _) = output {
+                scaled.make_room()?;
+            }
         } else {
             for (component, mcu) in self.components.iter().zip(progressive_mcus.iter_mut()) {
                 prepare_baseline_coefficients(
@@ -356,28 +358,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             if let McuDecodeOutput::Pixels(pixels) = output {
                 pixels.resume_at(pixels_written);
             }
-        }
-
-        let is_hv = usize::from(self.is_interleaved && !raw_mode);
-        let upsampler_scratch_size = is_hv
-            .checked_mul(
-                self.components
-                    .iter()
-                    .map(|x| x.width_stride)
-                    .max()
-                    .unwrap_or(0),
-            )
-            .and_then(|len| len.checked_mul(8))
-            .ok_or(DecodeErrors::FormatStatic(
-                "Upsampler scratch buffer size overflow",
-            ))?;
-        if upsampler_scratch_space.len() != upsampler_scratch_size {
-            try_resize_preserving(
-                upsampler_scratch_space,
-                upsampler_scratch_size,
-                0,
-                "Could not allocate upsampler scratch buffer",
-            )?;
         }
 
         // Every scan walks the whole image, so bound the number of scans as the
@@ -458,7 +438,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                 width,
                                 padded_width,
                                 &mut pixels_written,
-                                upsampler_scratch_space,
                             )?;
                             pixels.fill_rest(pixels_written)?;
                         }
@@ -551,7 +530,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         progressive: &mut *progressive_mcus,
                         is_last_row: i + 1 >= scan_mcu_height,
                         scaled: match output {
-                            McuDecodeOutput::Scaled(scaled) => Some(&mut **scaled),
+                            McuDecodeOutput::Scaled(scaled, _) => Some(&mut **scaled),
                             _ => None,
                         },
                     };
@@ -617,12 +596,13 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                     if !stream.consumed_past_end() {
                                         self.post_process_into(
                                             pixels,
-                                            i,
-                                            mcu_height,
+                                            McuRow {
+                                                index: i,
+                                                count: mcu_height,
+                                            },
                                             width,
                                             padded_width,
                                             &mut pixels_written,
-                                            upsampler_scratch_space,
                                         )?;
                                         has_delayed_rows = i + 1 < mcu_height;
                                     }
@@ -632,7 +612,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                         width,
                                         padded_width,
                                         &mut pixels_written,
-                                        upsampler_scratch_space,
                                     )?;
                                     self.pixels_decoded = pixels_written;
                                     pixels.fill_rest(pixels_written)?;
@@ -641,7 +620,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                     self.copy_raw_planes_for_mcu_stripe(i, raw_planes)?;
                                 }
                                 McuDecodeOutput::Scanlines(_) => return Err(e),
-                                McuDecodeOutput::Scaled(_) => {}
+                                McuDecodeOutput::Scaled(..) => {}
                             }
                         } else {
                             break 'sos;
@@ -697,7 +676,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                 width,
                                 padded_width,
                                 &mut pixels_written,
-                                upsampler_scratch_space,
                             )?;
                             pixels.fill_rest(pixels_written)?;
                         }
@@ -758,16 +736,19 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     }
 
                     match output {
-                        McuDecodeOutput::Scaled(_) => {}
+                        McuDecodeOutput::Scaled(scaled, sink) => {
+                            scaled.mcu_row_decoded(self, sink.as_mut())?;
+                        }
                         McuDecodeOutput::Pixels(pixels) => {
                             self.post_process_into(
                                 pixels,
-                                i,
-                                effective_mcu_height,
+                                McuRow {
+                                    index: i,
+                                    count: effective_mcu_height,
+                                },
                                 width,
                                 padded_width,
                                 &mut pixels_written,
-                                upsampler_scratch_space,
                             )?;
                             has_delayed_rows = i + 1 < effective_mcu_height;
                             // A row finished from zero padding past the end of the
@@ -792,12 +773,13 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                             self.post_process(
                                 scanlines.pixels,
                                 scanlines.stride,
-                                i,
-                                mcu_height,
+                                McuRow {
+                                    index: i,
+                                    count: mcu_height,
+                                },
                                 width,
                                 padded_width,
                                 &mut stripe_written,
-                                upsampler_scratch_space,
                             )?;
                             scanlines.rows_written = stripe_written / scanlines.stride;
                         }
@@ -853,7 +835,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                 width,
                                 padded_width,
                                 &mut pixels_written,
-                                upsampler_scratch_space,
                             )?;
                         }
                         if let McuDecodeOutput::RawPlanes(raw_planes) = output {
@@ -913,7 +894,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                         width,
                                         padded_width,
                                         &mut pixels_written,
-                                        upsampler_scratch_space,
                                     )?;
                                 }
                                 if let McuDecodeOutput::RawPlanes(raw_planes) = output {
@@ -933,7 +913,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                         width,
                                         padded_width,
                                         &mut pixels_written,
-                                        upsampler_scratch_space,
                                     )?;
                                 }
                                 break;
@@ -952,7 +931,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                 width,
                                 padded_width,
                                 &mut pixels_written,
-                                upsampler_scratch_space,
                             )?;
                             pixels.fill_rest(pixels_written)?;
                         }
@@ -1203,29 +1181,14 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             return Err(DecodeErrors::ExhaustedData);
         }
 
+        if let McuDecodeOutput::Scaled(scaled, _) = output {
+            scaled.make_room()?;
+        }
+
         // Size of our output image(width*height)
         let raw_mode = output.wants_planes();
-        let is_hv = usize::from(self.is_interleaved && !raw_mode);
-        let upsampler_scratch_size = is_hv
-            .checked_mul(
-                self.components
-                    .iter()
-                    .map(|x| x.width_stride)
-                    .max()
-                    .unwrap_or(0),
-            )
-            .and_then(|len| len.checked_mul(8))
-            .ok_or(DecodeErrors::FormatStatic(
-                "Upsampler scratch buffer size overflow",
-            ))?;
         let width = usize::from(self.info.width);
         let padded_width = calculate_padded_width(width, self.info.sample_ratio);
-
-        let mut upsampler_scratch_space = try_vec_filled(
-            upsampler_scratch_size,
-            0,
-            "Could not allocate upsampler scratch buffer",
-        )?;
 
         let luma_from_all = self.luma_from_all();
         for (pos, comp) in self.components.iter_mut().enumerate() {
@@ -1273,7 +1236,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                             .get(offset..offset + 64)
                             .ok_or(DecodeErrors::FormatStatic("Component buffer too small"))?;
                         coefficients.copy_from_slice(source);
-                        if let McuDecodeOutput::Scaled(scaled) = output {
+                        if let McuDecodeOutput::Scaled(scaled, _) = output {
                             scaled.write_block(
                                 position,
                                 col,
@@ -1295,15 +1258,18 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
             // process that whole stripe of MCUs
             match output {
-                McuDecodeOutput::Scaled(_) => {}
+                McuDecodeOutput::Scaled(scaled, sink) => {
+                    scaled.mcu_row_decoded(self, sink.as_mut())?;
+                }
                 McuDecodeOutput::Pixels(pixels) => self.post_process_into(
                     pixels,
-                    i,
-                    mcu_height,
+                    McuRow {
+                        index: i,
+                        count: mcu_height,
+                    },
                     width,
                     padded_width,
                     &mut pixels_written,
-                    &mut upsampler_scratch_space,
                 )?,
                 McuDecodeOutput::RawPlanes(raw_planes) => {
                     self.copy_raw_planes_for_mcu_stripe(i, raw_planes)?;
@@ -1313,12 +1279,13 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     self.post_process(
                         scanlines.pixels,
                         scanlines.stride,
-                        i,
-                        mcu_height,
+                        McuRow {
+                            index: i,
+                            count: mcu_height,
+                        },
                         width,
                         padded_width,
                         &mut stripe_written,
-                        &mut upsampler_scratch_space,
                     )?;
                     scanlines.rows_written = stripe_written / scanlines.stride;
                 }
@@ -1454,52 +1421,44 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             && z_scans.iter().all(|&k| self.components[k].needed)
         {
             #[derive(Clone, Copy)]
-            struct FastBlockDesc {
+            struct FastBlockDesc<'a> {
                 comp_idx: usize,
                 row_base: usize,
                 col_base: usize,
                 col_step: usize,
                 stride: usize,
-                dc_idx: usize,
-                ac_idx: usize,
+                dc_table: &'a HuffmanTable,
+                ac_table: &'a HuffmanTable,
             }
 
-            let mut fast_blocks = [FastBlockDesc {
-                comp_idx: 0,
-                row_base: 0,
-                col_base: 0,
-                col_step: 8,
-                stride: 8,
-                dc_idx: 0,
-                ac_idx: 0,
-            }; 10];
+            let mut fast_blocks = [None; 10];
             let mut n_blocks = 0usize;
             for &k in z_scans {
                 let comp = &self.components[k];
                 let stride = comp.width_stride;
                 let dc_idx = comp.dc_huff_table % MAX_COMPONENTS;
                 let ac_idx = comp.ac_huff_table % MAX_COMPONENTS;
-                let _ = BitStream::get_dc_ac_tables(&mut self.entropy_tables, dc_idx, ac_idx)?;
+                let (dc_table, ac_table) =
+                    BitStream::get_dc_ac_tables(&self.entropy_tables, dc_idx, ac_idx)?;
                 let v_cnt = if SAMPLED { comp.vertical_sample } else { 1 };
                 let h_cnt = if SAMPLED { comp.horizontal_sample } else { 1 };
                 let col_step = h_cnt * 8;
                 for v_samp in 0..v_cnt {
                     let row_base = if SAMPLED { stride * (v_samp * 8) } else { 0 };
                     for h_samp in 0..h_cnt {
-                        fast_blocks[n_blocks] = FastBlockDesc {
+                        fast_blocks[n_blocks] = Some(FastBlockDesc {
                             comp_idx: k,
                             row_base,
                             col_base: if SAMPLED { h_samp * 8 } else { 0 },
                             col_step,
                             stride,
-                            dc_idx,
-                            ac_idx,
-                        };
+                            dc_table,
+                            ac_table,
+                        });
                         n_blocks += 1;
                     }
                 }
             }
-            let fast_blocks = &fast_blocks[..n_blocks];
 
             for j in start_col..scan_du_width {
                 stream.begin_mcu();
@@ -1518,7 +1477,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     }
                     break;
                 }
-                for blk in fast_blocks {
+                for blk in fast_blocks.iter().flatten() {
                     if prev_len <= 1 {
                         tmp[0] = 0;
                     } else if prev_len <= 10 {
@@ -1528,14 +1487,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     }
 
                     let component = &mut self.components[blk.comp_idx];
-                    let (dc_table, ac_table) = BitStream::get_dc_ac_tables(
-                        &mut self.entropy_tables,
-                        blk.dc_idx,
-                        blk.ac_idx,
-                    )?;
+                    let (dc_table, ac_table) = (blk.dc_table, blk.ac_table);
                     let qt_table = &component.quantization_table;
 
-                    let fast_len = stream.decode_mcu_block_fast(
+                    let fast_len = stream.decode_mcu_block_fast::<false, _>(
                         &mut self.stream,
                         dc_table,
                         ac_table,
@@ -1694,7 +1649,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 let component = &mut self.components[k];
 
                 let (dc_table, ac_table) = BitStream::get_dc_ac_tables(
-                    &mut self.entropy_tables,
+                    &self.entropy_tables,
                     component.dc_huff_table % MAX_COMPONENTS,
                     component.ac_huff_table % MAX_COMPONENTS,
                 )?;
@@ -1990,54 +1945,46 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
         Some((|| {
             #[derive(Clone, Copy)]
-            struct ScaledFastBlockDesc {
+            struct ScaledFastBlockDesc<'a> {
                 comp_idx: usize,
-                dc_idx: usize,
-                ac_idx: usize,
+                dc_table: &'a HuffmanTable,
+                ac_table: &'a HuffmanTable,
                 h_cnt: usize,
                 h_samp: usize,
                 v_cnt: usize,
                 v_samp: usize,
             }
 
-            let mut fast_blocks = [ScaledFastBlockDesc {
-                comp_idx: 0,
-                dc_idx: 0,
-                ac_idx: 0,
-                h_cnt: 1,
-                h_samp: 0,
-                v_cnt: 1,
-                v_samp: 0,
-            }; 10];
+            let mut fast_blocks = [None; 10];
             let mut n_blocks = 0usize;
             for &k in z_scans {
                 let comp = &self.components[k];
                 let dc_idx = comp.dc_huff_table % MAX_COMPONENTS;
                 let ac_idx = comp.ac_huff_table % MAX_COMPONENTS;
-                let _ = BitStream::get_dc_ac_tables(&mut self.entropy_tables, dc_idx, ac_idx)?;
+                let (dc_table, ac_table) =
+                    BitStream::get_dc_ac_tables(&self.entropy_tables, dc_idx, ac_idx)?;
                 let v_cnt = if sampled { comp.vertical_sample } else { 1 };
                 let h_cnt = if sampled { comp.horizontal_sample } else { 1 };
                 for v_samp in 0..v_cnt {
                     for h_samp in 0..h_cnt {
-                        fast_blocks[n_blocks] = ScaledFastBlockDesc {
+                        fast_blocks[n_blocks] = Some(ScaledFastBlockDesc {
                             comp_idx: k,
-                            dc_idx,
-                            ac_idx,
+                            dc_table,
+                            ac_table,
                             h_cnt,
                             h_samp,
                             v_cnt,
                             v_samp,
-                        };
+                        });
                         n_blocks += 1;
                     }
                 }
             }
-            let fast_blocks = &fast_blocks[..n_blocks];
             let mut prev_len: u16 = 64;
 
             for j in start_col..scan_du_width {
                 stream.begin_mcu();
-                for blk in fast_blocks {
+                for blk in fast_blocks.iter().flatten() {
                     if prev_len <= 1 {
                         tmp[0] = 0;
                     } else if prev_len <= 10 {
@@ -2047,14 +1994,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     }
 
                     let component = &mut self.components[blk.comp_idx];
-                    let (dc_table, ac_table) = BitStream::get_dc_ac_tables(
-                        &mut self.entropy_tables,
-                        blk.dc_idx,
-                        blk.ac_idx,
-                    )?;
+                    let (dc_table, ac_table) = (blk.dc_table, blk.ac_table);
                     let qt_table = &component.quantization_table;
 
-                    let fast_len = stream.decode_mcu_block_fast(
+                    let fast_len = stream.decode_mcu_block_fast::<false, _>(
                         &mut self.stream,
                         dc_table,
                         ac_table,
@@ -2561,6 +2504,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 "Unsupported neutral output colorspace",
             ));
         }
+        self.release_rows(sink, pixels_written)?;
         let samples = [128i16; 16];
         let mut converted = [0u8; 64];
         color_convert(
@@ -2587,679 +2531,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             Ok(())
         })?;
         self.pixels_decoded = *pixels_written;
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-    pub(crate) fn post_process(
-        &mut self,
-        pixels: &mut [u8],
-        output_stride: usize,
-        i: usize,
-        mcu_height: usize,
-        width: usize,
-        padded_width: usize,
-        pixels_written: &mut usize,
-        upsampler_scratch_space: &mut [i16],
-    ) -> Result<(), DecodeErrors> {
-        let out_colorspace_components = self.options.jpeg_get_out_colorspace().num_components();
-        let row_bytes = width
-            .checked_mul(out_colorspace_components)
-            .ok_or(DecodeErrors::FormatStatic("output row size overflow"))?;
-        if output_stride < row_bytes {
-            return Err(DecodeErrors::FormatStatic(
-                "output stride is smaller than the converted row width",
-            ));
-        }
-
-        let mut px = *pixels_written;
-        if self.h_max == 0 || self.v_max == 0 {
-            return Err(DecodeErrors::FormatStatic("Invalid component sampling"));
-        }
-        for component in &mut self.components {
-            if component.raw_coeff.is_empty() {
-                continue;
-            }
-            let visible_width = (width * component.horizontal_sample).div_ceil(self.h_max);
-            let visible_height =
-                (usize::from(self.info.height) * component.vertical_sample).div_ceil(self.v_max);
-            let stride = component.width_stride;
-            if visible_width == 0
-                || visible_width > stride
-                || component.raw_coeff.len() % stride != 0
-            {
-                return Err(DecodeErrors::FormatStatic(
-                    "Invalid component reconstruction dimensions",
-                ));
-            }
-            let rows = component.raw_coeff.len() / stride;
-            // DNL leaves the height unknown, but horizontal edges are already known.
-            let valid_rows = if self.expects_dnl {
-                rows
-            } else {
-                visible_height.saturating_sub(i * rows).min(rows)
-            };
-            if valid_rows == 0 {
-                continue;
-            }
-            if visible_width < stride {
-                for row in component
-                    .raw_coeff
-                    .chunks_exact_mut(stride)
-                    .take(valid_rows)
-                {
-                    let edge = row[visible_width - 1];
-                    row[visible_width..].fill(edge);
-                }
-            }
-            for row in valid_rows..rows {
-                component
-                    .raw_coeff
-                    .copy_within((valid_rows - 1) * stride..valid_rows * stride, row * stride);
-            }
-        }
-        // indicates whether image is vertically up-sampled
-        let is_vertically_sampled = self
-            .components
-            .iter()
-            .any(|c| c.sample_ratio == SampleRatios::HV || c.sample_ratio == SampleRatios::V);
-
-        let mut comp_len = self.components.len();
-
-        // If we are moving from YCbCr -> Luma, we do not allocate storage for other components, so we
-        // will panic when we are trying to read samples, so for that case,
-        // hardcode it so that we  don't panic when doing
-        //   *samp = &samples[j][pos * padded_width..(pos + 1) * padded_width]
-        let luma_from_all = self.luma_from_all();
-        if out_colorspace_components < comp_len
-            && self.options.jpeg_get_out_colorspace() == Luma
-            && !luma_from_all
-        {
-            comp_len = out_colorspace_components;
-        }
-        let mut color_conv_function =
-            |num_iters: usize, samples: [&[i16]; 4]| -> Result<(), DecodeErrors> {
-                for (pos, output) in pixels[px..]
-                    .chunks_exact_mut(output_stride)
-                    .take(num_iters)
-                    .enumerate()
-                {
-                    let mut raw_samples: [&[i16]; 4] = [&[], &[], &[], &[]];
-
-                    // iterate over each line, since color-convert needs only
-                    // one line
-                    for (j, samp) in raw_samples.iter_mut().enumerate().take(comp_len) {
-                        let temp = &samples[j].get(pos * padded_width..(pos + 1) * padded_width);
-                        if temp.is_none() {
-                            return Err(DecodeErrors::FormatStatic("Missing samples"));
-                        }
-                        *samp = temp.unwrap();
-                    }
-                    color_convert(
-                        &raw_samples,
-                        self.color_convert_16,
-                        self.color_convert_row,
-                        self.input_colorspace,
-                        self.options.jpeg_get_out_colorspace(),
-                        &mut output[..row_bytes],
-                        width,
-                        padded_width,
-                    )?;
-                    px += output_stride;
-                }
-                Ok(())
-            };
-
-        let comps = &mut self.components[..];
-
-        #[cfg(any(
-            target_arch = "aarch64",
-            any(target_arch = "x86", target_arch = "x86_64")
-        ))]
-        let out_cs = self.options.jpeg_get_out_colorspace();
-        #[cfg(any(
-            target_arch = "aarch64",
-            any(target_arch = "x86", target_arch = "x86_64")
-        ))]
-        let use_fused_h1v2 = {
-            #[cfg(target_arch = "aarch64")]
-            {
-                self.options.use_neon()
-            }
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            {
-                self.options.use_avx2()
-            }
-        };
-        #[cfg(any(
-            target_arch = "aarch64",
-            any(target_arch = "x86", target_arch = "x86_64")
-        ))]
-        if self.is_interleaved
-            && use_fused_h1v2
-            && self.input_colorspace == ColorSpace::YCbCr
-            && matches!(
-                out_cs,
-                ColorSpace::RGBA | ColorSpace::BGRA | ColorSpace::RGB | ColorSpace::BGR
-            )
-            && comps.len() == 3
-            && width >= 16
-            && self.coeff == 1
-            && self.v_max == 2
-            && self.h_max == 1
-            && comps[0].sample_ratio == SampleRatios::None
-            && comps[1].sample_ratio == SampleRatios::V
-            && comps[2].sample_ratio == SampleRatios::V
-            && comps[0].width_stride == padded_width
-            && comps[1].width_stride == padded_width
-            && comps[2].width_stride == padded_width
-            && comps[0].raw_coeff.len() == 16 * padded_width
-            && comps[1].raw_coeff.len() == 8 * padded_width
-            && comps[2].raw_coeff.len() == 8 * padded_width
-        {
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            use crate::color_convert::avx::ycbcr_h1v2_pair_avx2 as ycbcr_h1v2_pair;
-            #[cfg(target_arch = "aarch64")]
-            use crate::color_convert::neon64::ycbcr_h1v2_pair_neon as ycbcr_h1v2_pair;
-
-            macro_rules! emit_pair {
-                ($yt:expr, $yb:expr, $cbi:expr, $cbn:expr, $cbf:expr, $cri:expr, $crn:expr, $crf:expr) => {{
-                    let rem_bytes = pixels.len().saturating_sub(px);
-                    if rem_bytes >= output_stride {
-                        let has_second = rem_bytes >= output_stride * 2;
-                        let (row0, rest) = pixels[px..].split_at_mut(output_stride);
-                        let row1 = if has_second {
-                            Some(&mut rest[..row_bytes])
-                        } else {
-                            None
-                        };
-                        // SAFETY: Target SIMD support is verified above and slice bounds are checked inside.
-                        unsafe {
-                            match out_cs {
-                                ColorSpace::BGRA => ycbcr_h1v2_pair::<4, true>(
-                                    $yt, $yb, $cbi, $cbn, $cbf, $cri, $crn, $crf,
-                                    &mut row0[..row_bytes], row1, width
-                                ),
-                                ColorSpace::RGBA => ycbcr_h1v2_pair::<4, false>(
-                                    $yt, $yb, $cbi, $cbn, $cbf, $cri, $crn, $crf,
-                                    &mut row0[..row_bytes], row1, width
-                                ),
-                                ColorSpace::BGR => ycbcr_h1v2_pair::<3, true>(
-                                    $yt, $yb, $cbi, $cbn, $cbf, $cri, $crn, $crf,
-                                    &mut row0[..row_bytes], row1, width
-                                ),
-                                ColorSpace::RGB => ycbcr_h1v2_pair::<3, false>(
-                                    $yt, $yb, $cbi, $cbn, $cbf, $cri, $crn, $crf,
-                                    &mut row0[..row_bytes], row1, width
-                                ),
-                                _ => unreachable!()
-                            }
-                        }
-                        px += if has_second { output_stride * 2 } else { output_stride };
-                    }
-                }};
-            }
-
-            if i > 0 {
-                let y_carry = &comps[0].first_row_upsample_dest;
-                emit_pair!(
-                    &y_carry[..padded_width],
-                    &y_carry[padded_width..2 * padded_width],
-                    &comps[1].row,
-                    &comps[1].row_up,
-                    &comps[1].raw_coeff[..padded_width],
-                    &comps[2].row,
-                    &comps[2].row_up,
-                    &comps[2].raw_coeff[..padded_width]
-                );
-            }
-
-            let is_last_mcu = i == mcu_height.saturating_sub(1);
-            let pair_count = if is_last_mcu { 8 } else { 7 };
-            for pos in 0..pair_count {
-                let yt =
-                    &comps[0].raw_coeff[(2 * pos) * padded_width..(2 * pos + 1) * padded_width];
-                let yb =
-                    &comps[0].raw_coeff[(2 * pos + 1) * padded_width..(2 * pos + 2) * padded_width];
-                let cbi = &comps[1].raw_coeff[pos * padded_width..(pos + 1) * padded_width];
-                let cbn = if pos == 0 {
-                    if i == 0 { cbi } else { &comps[1].row[..] }
-                } else {
-                    &comps[1].raw_coeff[(pos - 1) * padded_width..pos * padded_width]
-                };
-                let cbf = if pos == 7 {
-                    cbi
-                } else {
-                    &comps[1].raw_coeff[(pos + 1) * padded_width..(pos + 2) * padded_width]
-                };
-                let cri = &comps[2].raw_coeff[pos * padded_width..(pos + 1) * padded_width];
-                let crn = if pos == 0 {
-                    if i == 0 { cri } else { &comps[2].row[..] }
-                } else {
-                    &comps[2].raw_coeff[(pos - 1) * padded_width..pos * padded_width]
-                };
-                let crf = if pos == 7 {
-                    cri
-                } else {
-                    &comps[2].raw_coeff[(pos + 1) * padded_width..(pos + 2) * padded_width]
-                };
-                emit_pair!(yt, yb, cbi, cbn, cbf, cri, crn, crf);
-            }
-
-            if !is_last_mcu {
-                comps[0].first_row_upsample_dest[..2 * padded_width]
-                    .copy_from_slice(&comps[0].raw_coeff[14 * padded_width..16 * padded_width]);
-                comps[1]
-                    .row_up
-                    .copy_from_slice(&comps[1].raw_coeff[6 * padded_width..7 * padded_width]);
-                comps[1]
-                    .row
-                    .copy_from_slice(&comps[1].raw_coeff[7 * padded_width..8 * padded_width]);
-                comps[2]
-                    .row_up
-                    .copy_from_slice(&comps[2].raw_coeff[6 * padded_width..7 * padded_width]);
-                comps[2]
-                    .row
-                    .copy_from_slice(&comps[2].raw_coeff[7 * padded_width..8 * padded_width]);
-            }
-
-            *pixels_written = px;
-            return Ok(());
-        }
-
-        #[cfg(target_arch = "aarch64")]
-        if self.is_interleaved
-            && self.options.use_neon()
-            && self.input_colorspace == ColorSpace::YCbCr
-            && matches!(
-                out_cs,
-                ColorSpace::RGBA | ColorSpace::BGRA | ColorSpace::RGB | ColorSpace::BGR
-            )
-            && comps.len() == 3
-            && width >= 32
-            && width == padded_width
-            && width.is_multiple_of(16)
-            && self.coeff == 1
-            && self.v_max == 2
-            && self.h_max == 2
-            && comps[0].sample_ratio == SampleRatios::None
-            && comps[1].sample_ratio == SampleRatios::HV
-            && comps[2].sample_ratio == SampleRatios::HV
-            && comps[0].width_stride == padded_width
-            && comps[1].width_stride == padded_width / 2
-            && comps[2].width_stride == padded_width / 2
-            && comps[0].raw_coeff.len() == 16 * padded_width
-            && comps[1].raw_coeff.len() == 8 * (padded_width / 2)
-            && comps[2].raw_coeff.len() == 8 * (padded_width / 2)
-        {
-            use crate::color_convert::neon64::ycbcr_h2v2_pair_neon;
-
-            let cw = padded_width / 2;
-
-            macro_rules! emit_hv_pair {
-                ($yt:expr, $yb:expr, $cbi:expr, $cbn:expr, $cbf:expr, $cri:expr, $crn:expr, $crf:expr) => {{
-                    let rem_bytes = pixels.len().saturating_sub(px);
-                    if rem_bytes >= output_stride {
-                        let has_second = rem_bytes >= output_stride * 2;
-                        let (row0, rest) = pixels[px..].split_at_mut(output_stride);
-                        let row1 = if has_second {
-                            Some(&mut rest[..row_bytes])
-                        } else {
-                            None
-                        };
-                        // SAFETY: AArch64 NEON is enabled and slice bounds are checked inside.
-                        unsafe {
-                            match out_cs {
-                                ColorSpace::BGRA => ycbcr_h2v2_pair_neon::<4, true>(
-                                    $yt,
-                                    $yb,
-                                    $cbi,
-                                    $cbn,
-                                    $cbf,
-                                    $cri,
-                                    $crn,
-                                    $crf,
-                                    &mut row0[..row_bytes],
-                                    row1,
-                                    width,
-                                ),
-                                ColorSpace::RGBA => ycbcr_h2v2_pair_neon::<4, false>(
-                                    $yt,
-                                    $yb,
-                                    $cbi,
-                                    $cbn,
-                                    $cbf,
-                                    $cri,
-                                    $crn,
-                                    $crf,
-                                    &mut row0[..row_bytes],
-                                    row1,
-                                    width,
-                                ),
-                                ColorSpace::BGR => ycbcr_h2v2_pair_neon::<3, true>(
-                                    $yt,
-                                    $yb,
-                                    $cbi,
-                                    $cbn,
-                                    $cbf,
-                                    $cri,
-                                    $crn,
-                                    $crf,
-                                    &mut row0[..row_bytes],
-                                    row1,
-                                    width,
-                                ),
-                                ColorSpace::RGB => ycbcr_h2v2_pair_neon::<3, false>(
-                                    $yt,
-                                    $yb,
-                                    $cbi,
-                                    $cbn,
-                                    $cbf,
-                                    $cri,
-                                    $crn,
-                                    $crf,
-                                    &mut row0[..row_bytes],
-                                    row1,
-                                    width,
-                                ),
-                                _ => unreachable!(),
-                            }
-                        }
-                        px += if has_second {
-                            output_stride * 2
-                        } else {
-                            output_stride
-                        };
-                    }
-                }};
-            }
-
-            if i > 0 {
-                let y_carry = &comps[0].first_row_upsample_dest;
-                emit_hv_pair!(
-                    &y_carry[..padded_width],
-                    &y_carry[padded_width..2 * padded_width],
-                    &comps[1].row,
-                    &comps[1].row_up,
-                    &comps[1].raw_coeff[..cw],
-                    &comps[2].row,
-                    &comps[2].row_up,
-                    &comps[2].raw_coeff[..cw]
-                );
-            }
-
-            let is_last_mcu = i == mcu_height.saturating_sub(1);
-            let pair_count = if is_last_mcu { 8 } else { 7 };
-            for pos in 0..pair_count {
-                let yt =
-                    &comps[0].raw_coeff[(2 * pos) * padded_width..(2 * pos + 1) * padded_width];
-                let yb =
-                    &comps[0].raw_coeff[(2 * pos + 1) * padded_width..(2 * pos + 2) * padded_width];
-                let cbi = &comps[1].raw_coeff[pos * cw..(pos + 1) * cw];
-                let cbn = if pos == 0 {
-                    if i == 0 { cbi } else { &comps[1].row[..] }
-                } else {
-                    &comps[1].raw_coeff[(pos - 1) * cw..pos * cw]
-                };
-                let cbf = if pos == 7 {
-                    cbi
-                } else {
-                    &comps[1].raw_coeff[(pos + 1) * cw..(pos + 2) * cw]
-                };
-                let cri = &comps[2].raw_coeff[pos * cw..(pos + 1) * cw];
-                let crn = if pos == 0 {
-                    if i == 0 { cri } else { &comps[2].row[..] }
-                } else {
-                    &comps[2].raw_coeff[(pos - 1) * cw..pos * cw]
-                };
-                let crf = if pos == 7 {
-                    cri
-                } else {
-                    &comps[2].raw_coeff[(pos + 1) * cw..(pos + 2) * cw]
-                };
-                emit_hv_pair!(yt, yb, cbi, cbn, cbf, cri, crn, crf);
-            }
-
-            if !is_last_mcu {
-                comps[0].first_row_upsample_dest[..2 * padded_width]
-                    .copy_from_slice(&comps[0].raw_coeff[14 * padded_width..16 * padded_width]);
-                comps[1]
-                    .row_up
-                    .copy_from_slice(&comps[1].raw_coeff[6 * cw..7 * cw]);
-                comps[1]
-                    .row
-                    .copy_from_slice(&comps[1].raw_coeff[7 * cw..8 * cw]);
-                comps[2]
-                    .row_up
-                    .copy_from_slice(&comps[2].raw_coeff[6 * cw..7 * cw]);
-                comps[2]
-                    .row
-                    .copy_from_slice(&comps[2].raw_coeff[7 * cw..8 * cw]);
-            }
-
-            *pixels_written = px;
-            return Ok(());
-        }
-
-        if self.is_interleaved
-            && (self.options.jpeg_get_out_colorspace() != ColorSpace::Luma || luma_from_all)
-        {
-            for comp in comps.iter_mut() {
-                upsample(
-                    comp,
-                    mcu_height,
-                    i,
-                    upsampler_scratch_space,
-                    is_vertically_sampled,
-                )?;
-            }
-
-            if is_vertically_sampled {
-                if i > 0 {
-                    // write the last line, it wasn't  up-sampled as we didn't have row_down
-                    // yet
-                    let mut samples: [&[i16]; 4] = [&[], &[], &[], &[]];
-
-                    for (samp, component) in samples.iter_mut().zip(comps.iter()) {
-                        *samp = &component.first_row_upsample_dest;
-                    }
-
-                    // ensure length matches for all samples
-                    let _first_len = samples[0].len();
-
-                    // This was a good check, but can be caused to panic, esp on invalid/corrupt images.
-                    // See one in issue https://github.com/etemesi254/zune-image/issues/262, so for now
-                    // we just ignore and generate invalid images at the end.
-
-                    //
-                    //
-                    // for samp in samples.iter().take(comp_len) {
-                    //     assert_eq!(first_len, samp.len());
-                    // }
-                    let num_iters = self.coeff * self.v_max;
-
-                    color_conv_function(num_iters, samples)?;
-                }
-
-                // After up-sampling the last row, save  any row that can be used for
-                // a later up-sampling,
-                //
-                // E.g the Y sample is not sampled but we haven't finished upsampling the last row of
-                // the previous mcu, since we don't have the down row, so save it
-                for component in comps.iter_mut() {
-                    // Components the output colorspace does not use are not decoded, so
-                    // they have no rows to carry over.
-                    if !matches!(
-                        component.sample_ratio,
-                        SampleRatios::H | SampleRatios::Generic(_, _)
-                    ) && component.needed
-                    {
-                        // H and Generic sampling preserve their already-upsampled rows in worker.
-
-                        // copy last row to be used for the  next color conversion
-                        let size = component.vertical_sample
-                            * component.width_stride
-                            * component.sample_ratio.sample();
-
-                        let last_bytes =
-                            component.raw_coeff.rchunks_exact_mut(size).next().unwrap();
-
-                        component
-                            .first_row_upsample_dest
-                            .copy_from_slice(last_bytes);
-                    }
-                }
-            }
-
-            let mut samples: [&[i16]; 4] = [&[], &[], &[], &[]];
-
-            for (samp, component) in samples.iter_mut().zip(comps.iter()) {
-                *samp = if component.sample_ratio == SampleRatios::None {
-                    &component.raw_coeff
-                } else {
-                    &component.upsample_dest
-                };
-            }
-
-            // we either do 7 or 8 MCU's depending on the state, this only applies to
-            // vertically sampled images
-            //
-            // for rows up until the last MCU, we do not upsample the last stride of the MCU
-            // which means that the number of iterations should take that into account is one less the
-            // up-sampled size
-            //
-            // For the last MCU, we upsample the last stride, meaning that if we hit the last MCU, we
-            // should sample full raw coeffs
-            let is_last_considered = is_vertically_sampled && (i != mcu_height.saturating_sub(1));
-
-            let num_iters = (8 - usize::from(is_last_considered)) * self.coeff * self.v_max;
-
-            color_conv_function(num_iters, samples)?;
-        } else {
-            let mut channels_ref: [&[i16]; MAX_COMPONENTS] = [&[]; MAX_COMPONENTS];
-
-            self.components
-                .iter()
-                .enumerate()
-                .for_each(|(pos, x)| channels_ref[pos] = &x.raw_coeff);
-
-            if let SampleRatios::Generic(_, v) = self.info.sample_ratio {
-                color_conv_function(8 * v * self.coeff, channels_ref)?;
-            } else {
-                color_conv_function(8 * self.coeff, channels_ref)?;
-            }
-        }
-
-        *pixels_written = px;
-        Ok(())
-    }
-
-    /// Flush the vertically-sampled rows held back from the previous MCU row
-    /// when baseline decoding stops early, clamping the lower chroma neighbor
-    /// to the last available chroma row.
-    #[cold]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn flush_delayed_rows(
-        &mut self,
-        pixels: &mut [u8],
-        output_stride: usize,
-        width: usize,
-        padded_width: usize,
-        pixels_written: &mut usize,
-        upsampler_scratch_space: &mut [i16],
-    ) -> Result<(), DecodeErrors> {
-        if !self.is_interleaved
-            || (self.options.jpeg_get_out_colorspace() == ColorSpace::Luma && !self.luma_from_all())
-        {
-            return Ok(());
-        }
-        let is_vertically_sampled = self
-            .components
-            .iter()
-            .any(|c| c.sample_ratio == SampleRatios::HV || c.sample_ratio == SampleRatios::V);
-        if !is_vertically_sampled {
-            return Ok(());
-        }
-
-        let out_colorspace_components = self.options.jpeg_get_out_colorspace().num_components();
-        let row_bytes = width
-            .checked_mul(out_colorspace_components)
-            .ok_or(DecodeErrors::FormatStatic("output row size overflow"))?;
-        if output_stride < row_bytes {
-            return Err(DecodeErrors::FormatStatic(
-                "output stride is smaller than the converted row width",
-            ));
-        }
-
-        for component in &mut self.components {
-            if !component.needed {
-                continue;
-            }
-            match component.sample_ratio {
-                SampleRatios::V | SampleRatios::HV => {
-                    let stride_bytes_written =
-                        component.width_stride * component.sample_ratio.sample();
-                    let Some(dest) = component
-                        .first_row_upsample_dest
-                        .get_mut(0..stride_bytes_written)
-                    else {
-                        return Err(DecodeErrors::FormatStatic(
-                            "Upsample carry-over buffer is too small",
-                        ));
-                    };
-                    let row = &component.row[..];
-                    let row_up = &component.row_up[..];
-                    (component.up_sampler)(row, row_up, row, upsampler_scratch_space, dest);
-                }
-                SampleRatios::H | SampleRatios::Generic(_, _) => {
-                    let length = component.first_row_upsample_dest.len();
-                    let start = component.upsample_dest.len().checked_sub(length).ok_or(
-                        DecodeErrors::FormatStatic("Upsample destination is too small"),
-                    )?;
-                    component
-                        .first_row_upsample_dest
-                        .copy_from_slice(&component.upsample_dest[start..]);
-                }
-                SampleRatios::None => {}
-            }
-        }
-
-        let comp_len = self.components.len().min(MAX_COMPONENTS);
-        let mut samples: [&[i16]; MAX_COMPONENTS] = [&[]; MAX_COMPONENTS];
-        for (samp, component) in samples.iter_mut().zip(self.components.iter()) {
-            *samp = &component.first_row_upsample_dest;
-        }
-
-        let mut px = *pixels_written;
-        let num_iters = self.coeff * self.v_max;
-        if let Some(remaining) = pixels.get_mut(px..) {
-            for (pos, output) in remaining
-                .chunks_exact_mut(output_stride)
-                .take(num_iters)
-                .enumerate()
-            {
-                let mut raw_samples: [&[i16]; MAX_COMPONENTS] = [&[]; MAX_COMPONENTS];
-                for (j, samp) in raw_samples.iter_mut().enumerate().take(comp_len) {
-                    let Some(temp) = samples[j].get(pos * padded_width..(pos + 1) * padded_width)
-                    else {
-                        return Err(DecodeErrors::FormatStatic("Missing samples"));
-                    };
-                    *samp = temp;
-                }
-                color_convert(
-                    &raw_samples,
-                    self.color_convert_16,
-                    self.color_convert_row,
-                    self.input_colorspace,
-                    self.options.jpeg_get_out_colorspace(),
-                    &mut output[..row_bytes],
-                    width,
-                    padded_width,
-                )?;
-                px += output_stride;
-            }
-        }
-        *pixels_written = px;
         Ok(())
     }
 }

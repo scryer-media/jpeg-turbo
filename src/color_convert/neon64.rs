@@ -12,8 +12,8 @@
 #![cfg(target_arch = "aarch64")]
 use super::neon_ycc::{load_consts, ycbcr_to_rgb_16_ptr, ycbcr_to_rgb_16_vecs};
 use core::arch::aarch64::{
-    int16x8_t, uint8x16x3_t, uint8x16x4_t, vaddq_s16, vdupq_n_s16, vdupq_n_u8, vld1q_s16,
-    vshlq_n_s16, vst3q_u8, vst4q_u8,
+    int16x8_t, uint8x16x3_t, uint8x16x4_t, vaddq_s16, vdupq_n_s16, vdupq_n_u8, vshlq_n_s16,
+    vst3q_u8, vst4q_u8,
 };
 
 #[inline(always)]
@@ -134,22 +134,33 @@ pub fn ycbcr_to_bgra_neon(
     *offset += 64;
 }
 
+/// Eight samples, each widened to 16 bits.
+///
+/// # Safety
+/// `from` points to eight readable samples, and the CPU has NEON.
+#[inline(always)]
+unsafe fn load_wide(from: *const u8) -> int16x8_t {
+    use core::arch::aarch64::{vld1_u8, vmovl_u8, vreinterpretq_s16_u16};
+    // SAFETY: the caller gives eight readable samples, and has NEON.
+    unsafe { vreinterpretq_s16_u16(vmovl_u8(vld1_u8(from))) }
+}
+
 /// Fused h1v2 (4:4:0) vertical chroma upsampling + YCbCr -> RGBA/BGRA/RGB/BGR
 /// conversion for a pair of rows (`top` and `bot`), keeping upsampled Cb/Cr in
 /// NEON registers without writing/rereading intermediate upsample buffers.
 ///
 /// # Safety
-/// Caller guarantees AArch64 NEON availability and all input samples in `0..=255`.
+/// Caller guarantees AArch64 NEON availability.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn ycbcr_h1v2_pair_neon<const CHANNELS: usize, const SWAP_RB: bool>(
-    y_top: &[i16],
-    y_bot: &[i16],
-    cb_in: &[i16],
-    cb_near: &[i16],
-    cb_far: &[i16],
-    cr_in: &[i16],
-    cr_near: &[i16],
-    cr_far: &[i16],
+    y_top: &[u8],
+    y_bot: &[u8],
+    cb_in: &[u8],
+    cb_near: &[u8],
+    cb_far: &[u8],
+    cr_in: &[u8],
+    cr_near: &[u8],
+    cr_far: &[u8],
     out_top: &mut [u8],
     out_bot: Option<&mut [u8]>,
     width: usize,
@@ -195,26 +206,26 @@ pub unsafe fn ycbcr_h1v2_pair_neon<const CHANNELS: usize, const SWAP_RB: bool>(
         macro_rules! process_16 {
             ($x:expr, $has_bot:expr) => {{
                 let x = $x;
-                let cb_i0 = vld1q_s16(cb_in_ptr.add(x));
-                let cb_i1 = vld1q_s16(cb_in_ptr.add(x + 8));
-                let cb_n0 = vld1q_s16(cb_near_ptr.add(x));
-                let cb_n1 = vld1q_s16(cb_near_ptr.add(x + 8));
+                let cb_i0 = load_wide(cb_in_ptr.add(x));
+                let cb_i1 = load_wide(cb_in_ptr.add(x + 8));
+                let cb_n0 = load_wide(cb_near_ptr.add(x));
+                let cb_n1 = load_wide(cb_near_ptr.add(x + 8));
                 let cb_3_0 = vaddq_s16(cb_i0, vshlq_n_s16::<1>(cb_i0));
                 let cb_3_1 = vaddq_s16(cb_i1, vshlq_n_s16::<1>(cb_i1));
                 let cb_t0 = vshrq_n_s16::<2>(vaddq_s16(vaddq_s16(cb_3_0, cb_n0), v_one));
                 let cb_t1 = vshrq_n_s16::<2>(vaddq_s16(vaddq_s16(cb_3_1, cb_n1), v_one));
 
-                let cr_i0 = vld1q_s16(cr_in_ptr.add(x));
-                let cr_i1 = vld1q_s16(cr_in_ptr.add(x + 8));
-                let cr_n0 = vld1q_s16(cr_near_ptr.add(x));
-                let cr_n1 = vld1q_s16(cr_near_ptr.add(x + 8));
+                let cr_i0 = load_wide(cr_in_ptr.add(x));
+                let cr_i1 = load_wide(cr_in_ptr.add(x + 8));
+                let cr_n0 = load_wide(cr_near_ptr.add(x));
+                let cr_n1 = load_wide(cr_near_ptr.add(x + 8));
                 let cr_3_0 = vaddq_s16(cr_i0, vshlq_n_s16::<1>(cr_i0));
                 let cr_3_1 = vaddq_s16(cr_i1, vshlq_n_s16::<1>(cr_i1));
                 let cr_t0 = vshrq_n_s16::<2>(vaddq_s16(vaddq_s16(cr_3_0, cr_n0), v_one));
                 let cr_t1 = vshrq_n_s16::<2>(vaddq_s16(vaddq_s16(cr_3_1, cr_n1), v_one));
 
-                let yt0 = vld1q_s16(y_top_ptr.add(x));
-                let yt1 = vld1q_s16(y_top_ptr.add(x + 8));
+                let yt0 = load_wide(y_top_ptr.add(x));
+                let yt1 = load_wide(y_top_ptr.add(x + 8));
                 let (rt, gt, bt) =
                     ycbcr_to_rgb_16_vecs(yt0, yt1, cb_t0, cb_t1, cr_t0, cr_t1, cb_cr_bias, consts);
                 if CHANNELS == 4 {
@@ -234,18 +245,18 @@ pub unsafe fn ycbcr_h1v2_pair_neon<const CHANNELS: usize, const SWAP_RB: bool>(
                 }
 
                 if let Some(bot_ptr) = $has_bot {
-                    let cb_f0 = vld1q_s16(cb_far_ptr.add(x));
-                    let cb_f1 = vld1q_s16(cb_far_ptr.add(x + 8));
+                    let cb_f0 = load_wide(cb_far_ptr.add(x));
+                    let cb_f1 = load_wide(cb_far_ptr.add(x + 8));
                     let cb_b0 = vrshrq_n_s16::<2>(vaddq_s16(cb_3_0, cb_f0));
                     let cb_b1 = vrshrq_n_s16::<2>(vaddq_s16(cb_3_1, cb_f1));
 
-                    let cr_f0 = vld1q_s16(cr_far_ptr.add(x));
-                    let cr_f1 = vld1q_s16(cr_far_ptr.add(x + 8));
+                    let cr_f0 = load_wide(cr_far_ptr.add(x));
+                    let cr_f1 = load_wide(cr_far_ptr.add(x + 8));
                     let cr_b0 = vrshrq_n_s16::<2>(vaddq_s16(cr_3_0, cr_f0));
                     let cr_b1 = vrshrq_n_s16::<2>(vaddq_s16(cr_3_1, cr_f1));
 
-                    let yb0 = vld1q_s16(y_bot_ptr.add(x));
-                    let yb1 = vld1q_s16(y_bot_ptr.add(x + 8));
+                    let yb0 = load_wide(y_bot_ptr.add(x));
+                    let yb1 = load_wide(y_bot_ptr.add(x + 8));
                     let (rb, gb, bb) = ycbcr_to_rgb_16_vecs(
                         yb0, yb1, cb_b0, cb_b1, cr_b0, cr_b1, cb_cr_bias, consts,
                     );
@@ -295,17 +306,17 @@ pub unsafe fn ycbcr_h1v2_pair_neon<const CHANNELS: usize, const SWAP_RB: bool>(
 /// upsample_dest memory traffic for Cb and Cr.
 ///
 /// # Safety
-/// Caller guarantees AArch64 NEON availability and all input samples in `0..=255`.
+/// Caller guarantees AArch64 NEON availability.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn ycbcr_h2v2_pair_neon<const CHANNELS: usize, const SWAP_RB: bool>(
-    y_top: &[i16],
-    y_bot: &[i16],
-    cb_in: &[i16],
-    cb_near: &[i16],
-    cb_far: &[i16],
-    cr_in: &[i16],
-    cr_near: &[i16],
-    cr_far: &[i16],
+    y_top: &[u8],
+    y_bot: &[u8],
+    cb_in: &[u8],
+    cb_near: &[u8],
+    cb_far: &[u8],
+    cr_in: &[u8],
+    cr_near: &[u8],
+    cr_far: &[u8],
     out_top: &mut [u8],
     out_bot: Option<&mut [u8]>,
     width: usize,
@@ -353,16 +364,16 @@ pub unsafe fn ycbcr_h2v2_pair_neon<const CHANNELS: usize, const SWAP_RB: bool>(
 
         #[inline(always)]
         unsafe fn load_vert(
-            in_p: *const i16,
-            near_p: *const i16,
-            far_p: *const i16,
+            in_p: *const u8,
+            near_p: *const u8,
+            far_p: *const u8,
         ) -> (int16x8_t, int16x8_t) {
             // SAFETY: the caller gives three pointers with eight readable samples each,
             // and has NEON.
             unsafe {
-                let v = vld1q_s16(in_p);
-                let n = vld1q_s16(near_p);
-                let f = vld1q_s16(far_p);
+                let v = load_wide(in_p);
+                let n = load_wide(near_p);
+                let f = load_wide(far_p);
                 let c = vaddq_s16(v, vshlq_n_s16::<1>(v));
                 (vaddq_s16(c, n), vaddq_s16(c, f))
             }
@@ -393,8 +404,8 @@ pub unsafe fn ycbcr_h2v2_pair_neon<const CHANNELS: usize, const SWAP_RB: bool>(
                 let x = $x;
                 let (cbt0, cbt1) = horiz_pair($cb_tp, $cb_tc, $cb_tn, v_even, v_odd);
                 let (crt0, crt1) = horiz_pair($cr_tp, $cr_tc, $cr_tn, v_even, v_odd);
-                let yt0 = vld1q_s16(y_top_ptr.add(x));
-                let yt1 = vld1q_s16(y_top_ptr.add(x + 8));
+                let yt0 = load_wide(y_top_ptr.add(x));
+                let yt1 = load_wide(y_top_ptr.add(x + 8));
                 let (rt, gt, bt) =
                     ycbcr_to_rgb_16_vecs(yt0, yt1, cbt0, cbt1, crt0, crt1, cb_cr_bias, consts);
                 if CHANNELS == 4 {
@@ -416,8 +427,8 @@ pub unsafe fn ycbcr_h2v2_pair_neon<const CHANNELS: usize, const SWAP_RB: bool>(
                 if let Some(bot_ptr) = $bot_opt {
                     let (cbb0, cbb1) = horiz_pair($cb_bp, $cb_bc, $cb_bn, v_even, v_odd);
                     let (crb0, crb1) = horiz_pair($cr_bp, $cr_bc, $cr_bn, v_even, v_odd);
-                    let yb0 = vld1q_s16(y_bot_ptr.add(x));
-                    let yb1 = vld1q_s16(y_bot_ptr.add(x + 8));
+                    let yb0 = load_wide(y_bot_ptr.add(x));
+                    let yb1 = load_wide(y_bot_ptr.add(x + 8));
                     let (rb, gb, bb) =
                         ycbcr_to_rgb_16_vecs(yb0, yb1, cbb0, cbb1, crb0, crb1, cb_cr_bias, consts);
                     if CHANNELS == 4 {

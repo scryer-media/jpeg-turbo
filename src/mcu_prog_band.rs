@@ -2,8 +2,8 @@
 //! without the whole-image coefficient planes.
 //!
 //! Pass one runs the usual scan loop over buffers that keep only what a later
-//! scan's parse depends on: each block's map of nonzero coefficients, and its
-//! DC coefficient (10 bytes a block, against 136). It reports every error the
+//! scan's parse depends on: each block's map of nonzero coefficients (8 bytes a
+//! block, against 129). It reports every error the
 //! whole-plane decode would, before any row is output, and records each scan's
 //! starting state: bit reader, input position, restart counter, parameters and
 //! the Huffman tables it uses.
@@ -15,10 +15,11 @@
 //! path uses for that MCU row.
 //!
 //! The stream is decoded twice; in exchange the coefficient memory is about a
-//! thirteenth of the planes plus one MCU row.
+//! sixteenth of the planes, or one MCU row where that is more.
 
 use core::cmp::min;
 use core::mem::size_of;
+use core::ops::Range;
 use std::sync::Arc;
 
 use crate::alloc_util::{try_push, try_resize_preserving};
@@ -31,11 +32,14 @@ use crate::errors::DecodeErrors;
 use crate::huffman::HuffmanTable;
 use crate::mcu::DCT_BLOCK;
 use crate::mcu_prog::progressive_coefficient_count;
+use crate::scaled::ScaledSink;
 
-/// Bytes a block takes in pass one: its nonzero map and its DC coefficient.
-const MAP_BYTES: usize = size_of::<u64>() + size_of::<i16>();
+/// Bytes a block takes in pass one: the map of its nonzero coefficients.
+const MAP_BYTES: usize = size_of::<u64>();
 /// Bytes a block takes with its coefficients.
-const BLOCK_BYTES: usize = DCT_BLOCK * size_of::<i16>() + size_of::<u64>();
+const BLOCK_BYTES: usize = DCT_BLOCK * size_of::<i16>() + size_of::<u8>();
+
+const NO_ROOM: &str = "Could not allocate the coefficients of a band";
 
 /// A scan's decoding state: where its next band starts.
 #[derive(Clone)]
@@ -98,7 +102,7 @@ impl CoefficientMemory {
         }
         let h_max = factors.iter().map(|factor| factor.0).max()?;
         let v_max = factors.iter().map(|factor| factor.1).max()?;
-        let (mut planes, mut bands) = (0_usize, 0_usize);
+        let (mut planes, mut one, mut two) = (0_usize, 0_usize, 0_usize);
         for &(h, v) in factors {
             let blocks_wide = across.checked_mul(h)?;
             // A single-component scan's grid stays inside its MCU rows.
@@ -110,17 +114,19 @@ impl CoefficientMemory {
             let row = blocks_wide.checked_mul(v)?;
             let all = row.checked_mul(down)?;
             planes = planes.checked_add(all.checked_mul(BLOCK_BYTES)?)?;
-            bands = bands
-                .checked_add(all.checked_mul(MAP_BYTES)?)?
+            one = one.checked_add(all.checked_mul(MAP_BYTES)?)?;
+            // Smoothing takes the DC coefficients.
+            two = two
+                .checked_add(all.checked_mul(size_of::<i16>())?)?
                 .checked_add(row.checked_mul(BLOCK_BYTES)?)?;
         }
         // A cursor and at most four tables a scan; at most `max_scans + 1`
         // scans are read.
-        let per_scan = size_of::<ScanCursor>() + 4 * size_of::<HuffmanTable>();
+        let per_scan = size_of::<ScanCursor>() + 4 * HuffmanTable::PROGRESSIVE_BYTES;
         let scans = max_scans.saturating_add(1);
         Some(Self {
             planes,
-            bands: bands.saturating_add(scans.saturating_mul(per_scan)),
+            bands: one.max(two).saturating_add(scans.saturating_mul(per_scan)),
         })
     }
 
@@ -187,7 +193,13 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         mcu_width: usize,
         mcu_height: usize,
     ) -> bool {
-        let streamed = matches!(output, McuDecodeOutput::Pixels(sink) if sink.is_streamed());
+        let streamed = match output {
+            McuDecodeOutput::Pixels(sink) => sink.is_streamed(),
+            McuDecodeOutput::Scaled(_, sink) => {
+                matches!(sink, Some(ScaledSink::Rows(_) | ScaledSink::Planes(_)))
+            }
+            _ => false,
+        };
         if !self.refusing
             || !streamed
             || self.components.len() != self.input_colorspace.num_components()
@@ -213,27 +225,19 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         mcu_width: usize,
         mcu_height: usize,
     ) -> Result<(), DecodeErrors> {
-        const NO_ROOM: &str = "Could not allocate the coefficient map";
         #[cfg(test)]
         {
             self.band_used = true;
         }
-        let mut bands = Box::<Bands>::default();
         for (index, component) in self.components.iter().enumerate().take(MAX_COMPONENTS) {
             let (hs, vs) = (component.horizontal_sample, component.vertical_sample);
             let blocks = progressive_coefficient_count(mcu_width, mcu_height, hs, vs)? / DCT_BLOCK;
             block[index] = ProgressiveCoefficients::default();
             let map = &mut block[index];
             map.map_only = true;
-            try_resize_preserving(&mut map.values, blocks, 0, NO_ROOM)?;
             try_resize_preserving(&mut map.nonzero, blocks, 0, NO_ROOM)?;
-
-            let row = &mut bands.row[index];
-            let blocks = mcu_width * hs * vs;
-            try_resize_preserving(&mut row.values, blocks * DCT_BLOCK, 0, NO_ROOM)?;
-            try_resize_preserving(&mut row.nonzero, blocks, 0, NO_ROOM)?;
         }
-        self.bands = Some(bands);
+        self.bands = Some(Box::default());
         Ok(())
     }
 
@@ -313,7 +317,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         )
     }
 
-    /// Between the passes: free what only pass one needs.
+    /// Between the passes: free what only pass one needs, and make room for
+    /// the coefficients of one MCU row.
     pub(crate) fn begin_band_output(
         &mut self,
         block: &mut [ProgressiveCoefficients; MAX_COMPONENTS],
@@ -321,19 +326,97 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         if self.bands.is_none() {
             return Ok(());
         }
-        let smoothing = self.progressive_smoothing_enabled();
         for map in block.iter_mut() {
             map.nonzero = Vec::new();
-            if !smoothing {
-                map.values = Vec::new();
-            }
         }
         let mut end = self.scan_cursor(&BitStream::new())?;
         end.tables = self.entropy_tables.clone();
+        if self.progressive_smoothing_enabled() {
+            self.decode_dc_again(block)?;
+        }
         if let Some(bands) = &mut self.bands {
             bands.end = Some(end);
+            for (component, row) in self.components.iter().zip(&mut bands.row) {
+                let blocks = component.width_stride / 8 * component.vertical_sample;
+                try_resize_preserving(&mut row.values, blocks * DCT_BLOCK, 0, NO_ROOM)?;
+                try_resize_preserving(&mut row.last, blocks, 0, NO_ROOM)?;
+            }
         }
         Ok(())
+    }
+
+    /// Smoothing reads the DC coefficients of the rows around, so decode them
+    /// all. Few images need it: those whose scans leave AC coefficients out.
+    #[cold]
+    fn decode_dc_again(
+        &mut self,
+        block: &mut [ProgressiveCoefficients; MAX_COMPONENTS],
+    ) -> Result<(), DecodeErrors> {
+        for (component, map) in self.components.iter().zip(block.iter_mut()) {
+            let blocks = component.width_stride / 8 * component.vertical_sample * self.mcu_y;
+            try_resize_preserving(&mut map.values, blocks, 0, NO_ROOM)?;
+        }
+        let Some(bands) = self.bands.take() else {
+            return Ok(());
+        };
+        let mut result = Ok(());
+        for cursor in bands.scans.iter().filter(|scan| scan.spec_start == 0) {
+            let mut cursor = cursor.clone();
+            let rows = self.scan_rows(&cursor, 0..self.mcu_y);
+            result = self.decode_scan_rows(&mut cursor, block, rows);
+            if result.is_err() {
+                break;
+            }
+        }
+        self.bands = Some(bands);
+        result
+    }
+
+    /// The rows of blocks that a scan of one component has in the MCU rows
+    /// `rows`, or those MCU rows for a scan of several.
+    fn scan_rows(&self, cursor: &ScanCursor, rows: Range<usize>) -> Range<usize> {
+        if cursor.num_scans == 1 {
+            let component = cursor.z_order[0];
+            let v = self.components[component].vertical_sample;
+            let (_, end) = self.get_non_interleaved_dimensions(component);
+            rows.start * v..min(rows.end * v, end)
+        } else {
+            rows.start..min(rows.end, self.mcu_y)
+        }
+    }
+
+    /// Decode the rows `rows`, as [`scan_rows`](Self::scan_rows) counts them,
+    /// of the scan that `cursor` is in.
+    fn decode_scan_rows(
+        &mut self,
+        cursor: &mut ScanCursor,
+        buffer: &mut [ProgressiveCoefficients; MAX_COMPONENTS],
+        rows: Range<usize>,
+    ) -> Result<(), DecodeErrors> {
+        let component = cursor.z_order[0];
+        self.enter_scan(cursor)?;
+        let stream = &mut cursor.stream;
+        match (
+            cursor.num_scans == 1,
+            cursor.spec_start == 0,
+            cursor.succ_high == 0,
+        ) {
+            (true, true, true) => {
+                self.parse_dc_first_non_interleaved(stream, buffer, component, rows, 0, false)
+            }
+            (true, true, false) => {
+                self.parse_dc_refine_non_interleaved(stream, buffer, component, rows)
+            }
+            (true, false, true) => {
+                self.parse_ac_first_non_interleaved(stream, buffer, component, rows)
+            }
+            (true, false, false) => {
+                self.parse_ac_refine_non_interleaved(stream, buffer, component, rows)
+            }
+            (false, _, true) => self.parse_dc_first_interleaved(stream, buffer, rows, 0, false),
+            (false, _, false) => self.parse_dc_refine_interleaved(stream, buffer, rows),
+        }?;
+        self.leave_scan(cursor)
     }
 
     /// Pass two: decode every scan's part of MCU row `row`.
@@ -344,47 +427,21 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     ) -> Result<(), DecodeErrors> {
         for (component, band) in self.components.iter().zip(&mut bands.row) {
             band.values.fill(0);
-            band.nonzero.fill(0);
+            band.last.fill(0);
             band.first = row * component.vertical_sample * (component.width_stride / 8);
         }
         for cursor in &mut bands.scans {
             let component = cursor.z_order[0];
-            let single = cursor.num_scans == 1;
             // A component the output does not use is only decoded where its
             // scan is shared.
-            if single && !self.components.get(component).is_some_and(|c| c.needed) {
+            if cursor.num_scans == 1 && !self.components.get(component).is_some_and(|c| c.needed) {
                 continue;
             }
-            let rows = if single {
-                let v = self.components[component].vertical_sample;
-                let (_, end) = self.get_non_interleaved_dimensions(component);
-                row * v..min((row + 1) * v, end)
-            } else {
-                row..min(row + 1, self.mcu_y)
-            };
+            let rows = self.scan_rows(cursor, row..row + 1);
             if rows.is_empty() {
                 continue;
             }
-            self.enter_scan(cursor)?;
-            let stream = &mut cursor.stream;
-            let buffer = &mut bands.row;
-            match (single, cursor.spec_start == 0, cursor.succ_high == 0) {
-                (true, true, true) => {
-                    self.parse_dc_first_non_interleaved(stream, buffer, component, rows, 0, false)
-                }
-                (true, true, false) => {
-                    self.parse_dc_refine_non_interleaved(stream, buffer, component, rows)
-                }
-                (true, false, true) => {
-                    self.parse_ac_first_non_interleaved(stream, buffer, component, rows)
-                }
-                (true, false, false) => {
-                    self.parse_ac_refine_non_interleaved(stream, buffer, component, rows)
-                }
-                (false, _, true) => self.parse_dc_first_interleaved(stream, buffer, rows, 0, false),
-                (false, _, false) => self.parse_dc_refine_interleaved(stream, buffer, rows),
-            }?;
-            self.leave_scan(cursor)?;
+            self.decode_scan_rows(cursor, &mut bands.row, rows)?;
         }
         Ok(())
     }

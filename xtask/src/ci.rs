@@ -18,6 +18,9 @@ cargo xtask ci <check>...
   msrv    everything compiles with the oldest Rust the crate names, which has
           to be installed
   test    tests of the crate
+  test-levels
+          the same tests once for each CPU level with vector code of its own,
+          and once without any
   fuzz    builds the fuzz target, for which cargo-fuzz has to be installed
   miri    runs tests of the portable code in Miri, which has to be installed
           for the compiler of the fuzz target
@@ -88,6 +91,22 @@ const TEST: &[Step] = &[
     ]),
 ];
 
+/// Has the crate read `LEVEL_VARIABLE`.
+const CPU_TARGET: (&str, &str) = ("RUSTFLAGS", "--cfg jpeg_turbo_cpu_target");
+
+/// The variable that holds the decoder to a CPU level, by a name in
+/// `src/cpu.rs`.
+const LEVEL_VARIABLE: &str = "JPEG_TURBO_CPU_TARGET";
+
+const TEST_AT_LEVEL: &[&str] = &[
+    "nextest",
+    "run",
+    "--locked",
+    "-p",
+    "jpeg-turbo",
+    "--no-fail-fast",
+];
+
 /// What Miri runs: the reader, the options, the headers, and small pictures
 /// all the way through without vector code. The rest is left to
 /// AddressSanitizer.
@@ -148,6 +167,7 @@ pub fn ci(args: impl Iterator<Item = String>) -> ExitCode {
             "docs" => all(DOCS),
             "msrv" => msrv(),
             "test" => all(TEST),
+            "test-levels" => test_levels(),
             "fuzz" => fuzz(),
             "miri" => miri(),
             "asan" => asan(),
@@ -182,6 +202,51 @@ fn all(steps: &[Step]) -> bool {
         passed &= run(&mut command, step.args);
     }
     passed
+}
+
+/// The CPU levels the crate has code for, from the oldest to the newest, and
+/// whether this CPU has each. Build this program for x86-64 to test those of
+/// x86-64: the crate is built for the same target.
+fn cpu_levels() -> Vec<(&'static str, bool)> {
+    let mut levels = vec![("portable", true)];
+    #[cfg(target_arch = "x86_64")]
+    levels.extend([
+        ("sse2", true),
+        ("sse4.1", std::arch::is_x86_feature_detected!("sse4.1")),
+        ("avx2", std::arch::is_x86_feature_detected!("avx2")),
+    ]);
+    #[cfg(target_arch = "aarch64")]
+    levels.push(("neon", true));
+    levels
+}
+
+/// Runs the tests once for each level, and says at the end which ones ran.
+fn test_levels() -> bool {
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let mut args = TEST_AT_LEVEL.to_vec();
+    if cfg!(all(target_arch = "x86_64", target_os = "macos")) {
+        // On an Apple silicon Mac this program can run under Rosetta, where
+        // cargo would build for AArch64.
+        args.extend(["--target", "x86_64-apple-darwin"]);
+    }
+    let mut results = Vec::new();
+    for (level, present) in cpu_levels() {
+        if !present {
+            results.push(format!("{level}: not run, this CPU has none"));
+            continue;
+        }
+        println!("ci: {LEVEL_VARIABLE}='{level}'");
+        let mut command = Command::new(&cargo);
+        command
+            .args(&args)
+            .env(CPU_TARGET.0, CPU_TARGET.1)
+            .env(LEVEL_VARIABLE, level);
+        let passed = run(&mut command, &args);
+        let result = if passed { "passed" } else { "failed" };
+        results.push(format!("{level}: {result}"));
+    }
+    println!("ci: test-levels: {}", results.join("; "));
+    !results.iter().any(|result| result.ends_with("failed"))
 }
 
 /// Builds the fuzz target with the compiler `fuzz/rust-toolchain.toml` pins.

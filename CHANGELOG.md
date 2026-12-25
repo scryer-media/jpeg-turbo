@@ -31,6 +31,18 @@ Decoding:
   refused, without holding all its coefficients.
 - `JpegDecoder::rows_plan` says how much memory `decode_rows` will take, and
   whether it decodes in bands.
+- The samples of an MCU row take a byte each, and are upsampled and converted
+  one or two rows at a time. zune-jpeg holds two bytes for each, and the whole
+  MCU row again after upsampling. With truncated images refused the MCU row
+  that waits for the next one is held as samples too, not as pixels.
+- The first pass of a decode in bands holds 8 bytes for each block of 64
+  coefficients, and a decode that holds all coefficients 129.
+- A decode to a reduced size holds one MCU row of it, in `decode_rows`,
+  `decode_planes` and `decode_scaled_into`, and `decode_rows` and
+  `decode_planes` decode a large progressive image in bands there too.
+  zune-jpeg holds the whole reduced image, and all coefficients.
+  `decode_planes` gives rows of the reduced size, and `rows_plan` covers it.
+  If `decode_scaled_into` fails, part of the output may be written.
 - `JpegDecoder::try_decode_rows` has a row callback that can stop the decode,
   and `JpegDecoder::decode_planes` hands out rows of the components as they are
   stored.
@@ -42,9 +54,19 @@ Decoding:
 - Horizontal sampling factors of 3 are decoded. Factors that do not divide the
   largest one are refused with `UnsupportedSchemes::FractionalSampling`; they
   decoded to wrong pixels.
+- All mixes of sampling factors that divide the largest ones are decoded, to
+  the pixels libjpeg-turbo gives. Many were refused as damaged: vertical
+  factors of 4 and 2 in one image, and most images where a component that has
+  every row has fewer columns than another.
 - A progressive image whose first scan has invalid parameters is refused, with
   and without strict mode. A later scan like that ends the image, as other
   damage does.
+- Kernels for SSE2 and SSE4.1 in every stage that has one for AVX2, for x86
+  CPUs without AVX2. zune-jpeg has none.
+- The Huffman codes of an image that is in memory are read from a window of
+  several bytes, up to two coefficients at a time in baseline images.
+  `ZByteReaderTrait::take_window` hands the window out; a reader without one
+  is read as before.
 - `read` and `Still` are a second way to decode, beside `JpegDecoder`. They
   hold a file to `DecodeLimits` before anything is decoded, and refuse a file
   whose data ends early.
@@ -57,8 +79,7 @@ From the later work of zune-image:
   whose scans leave coefficients out.
 - Decoding at 1/2, 1/4 and 1/8 of the size, decoding to component planes, rows
   on demand, input that arrives in parts, and cancelling.
-- Kernels for NEON and AVX2 in all stages. Those for SSE2 and SSE4.1 are gone:
-  an x86 CPU without AVX2 runs the portable code.
+- Kernels for NEON and AVX2 in all stages.
 - Hierarchical files (SOF 5 and 6) are refused. They were decoded as if
   they were not hierarchical.
 - Limits on the scans of baseline images and on the size of metadata, and
@@ -71,7 +92,6 @@ Removed:
   formats, the switches for single instruction sets, the colour metadata, and
   the colour spaces no JPEG image is decoded from or to.
 - The error variants of `ZByteIoError` that only the removed code returned.
-- `DecoderOptions::use_sse2` and `use_sse41`.
 - From the later work of zune-image: arithmetic-coded, lossless and 12-bit
   images.
 - The upsampler for `portable_simd`, and the inverse transform that was public

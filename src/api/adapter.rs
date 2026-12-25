@@ -167,12 +167,9 @@ impl<'a> Source<'a> {
         mode: Mode,
         mut take: impl FnMut(ComponentRows<'_>) -> ControlFlow<()>,
     ) -> Result<(), DecodeError> {
-        let mut decoder = self.decoder(Pixels::Rgb, mode);
-        match mode.scale.of_decoder() {
-            Some(scale) => decoder.decode_scaled_planes(scale, &mut take),
-            None => decoder.decode_planes(&mut take),
-        }
-        .map_err(|reason| self.error(reason))
+        self.decoder(Pixels::Rgb, mode)
+            .decode_planes(&mut take)
+            .map_err(|reason| self.error(reason))
     }
 
     /// The rows of the picture in a row of MCUs at this size, and the layout

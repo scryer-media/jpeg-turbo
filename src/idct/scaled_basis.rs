@@ -113,7 +113,7 @@ mod tests {
         original[0] = 311;
         for (side, transform, expected) in cases {
             let stride = side + 5;
-            let mut output = vec![-321; stride * side];
+            let mut output = vec![99; stride * side];
             let mut coefficients = original;
             transform(&mut coefficients, &mut output, stride);
             assert_eq!(coefficients, original);
@@ -125,7 +125,7 @@ mod tests {
                 });
             assert_eq!(actual, expected, "native pixels for {side}x{side}");
             for row in output.chunks_exact(stride) {
-                assert!(row[side..].iter().all(|&sample| sample == -321));
+                assert!(row[side..].iter().all(|&sample| sample == 99));
             }
             for (dc, sample) in [(-4096, 0), (0, 128), (4096, 255)] {
                 let mut coefficients = [0; 64];
@@ -133,7 +133,7 @@ mod tests {
                 transform(&mut coefficients, &mut output, stride);
                 for row in output.chunks_exact(stride) {
                     assert!(row[..side].iter().all(|&value| value == sample));
-                    assert!(row[side..].iter().all(|&value| value == -321));
+                    assert!(row[side..].iter().all(|&value| value == 99));
                 }
             }
         }

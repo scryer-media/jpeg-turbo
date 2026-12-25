@@ -57,8 +57,9 @@
 //!
 //! # Vector code
 //!
-//! It is picked when the program runs, for the CPU it runs on: AVX2 on x86,
-//! NEON on AArch64. [`uses_assembly`] tells whether there is any, and
+//! It is picked when the program runs, for the CPU it runs on: AVX2,
+//! SSE4.1 or SSE2 on x86, NEON on AArch64. [`uses_assembly`] tells whether
+//! there is any, and
 //! [`DecoderOptions::set_use_unsafe`] turns it off for a [`JpegDecoder`].
 //!
 //! # The types of zune-jpeg
@@ -103,12 +104,14 @@ pub use sink::PlaneRows as ComponentRows;
 
 mod alloc_util;
 mod api;
+mod bit_window;
 mod bitstream;
 mod bytestream;
 mod cancel;
 mod color_convert;
 mod colorspace;
 mod components;
+mod cpu;
 mod decoder;
 pub mod errors;
 mod headers;
@@ -122,10 +125,12 @@ mod mcu;
 mod mcu_prog;
 mod mcu_prog_band;
 mod misc;
+mod nonzero;
 mod options;
 mod plan;
 #[cfg(test)]
 mod recovery_tests;
+mod rows;
 #[cfg(test)]
 mod rows_tests;
 mod scaled;
@@ -136,6 +141,8 @@ mod truncation_tests;
 mod unsafe_utils;
 mod unsafe_utils_avx2;
 mod unsafe_utils_neon;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod unsafe_utils_sse2;
 mod upsampler;
 mod worker;
 

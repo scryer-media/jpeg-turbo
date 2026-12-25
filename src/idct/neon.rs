@@ -183,7 +183,7 @@ unsafe fn finish_right_zero_pass2(
     p_lo: [int16x4_t; 8],
     sc0: int16x8_t,
     sc1: int16x8_t,
-    out_ptr: *mut i16,
+    out_ptr: *mut u8,
     stride: usize,
 ) {
     // SAFETY: arithmetic on registers; the pointer is passed on under the terms it came
@@ -240,27 +240,27 @@ unsafe fn finish_right_zero_pass2(
 }
 
 #[target_feature(enable = "neon")]
-pub unsafe fn idct_neon_1x1(in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize) {
+pub unsafe fn idct_neon_1x1(in_vector: &mut [i32; 64], out_vector: &mut [u8], stride: usize) {
     check_output_bounds(out_vector.len(), stride);
-    let coeff = ((in_vector[0].wrapping_add(1028)) >> 3).clamp(0, 255) as i16;
+    let coeff = ((in_vector[0].wrapping_add(1028)) >> 3).clamp(0, 255) as u8;
     let out_ptr = out_vector.as_mut_ptr();
     // SAFETY: `check_output_bounds` made sure that eight rows of eight samples, `stride`
     // apart, fit in the output.
     unsafe {
-        let idct_value = vdupq_n_s16(coeff);
-        vst1q_s16(out_ptr, idct_value);
-        vst1q_s16(out_ptr.add(stride), idct_value);
-        vst1q_s16(out_ptr.add(2 * stride), idct_value);
-        vst1q_s16(out_ptr.add(3 * stride), idct_value);
-        vst1q_s16(out_ptr.add(4 * stride), idct_value);
-        vst1q_s16(out_ptr.add(5 * stride), idct_value);
-        vst1q_s16(out_ptr.add(6 * stride), idct_value);
-        vst1q_s16(out_ptr.add(7 * stride), idct_value);
+        let idct_value = vdup_n_u8(coeff);
+        vst1_u8(out_ptr, idct_value);
+        vst1_u8(out_ptr.add(stride), idct_value);
+        vst1_u8(out_ptr.add(2 * stride), idct_value);
+        vst1_u8(out_ptr.add(3 * stride), idct_value);
+        vst1_u8(out_ptr.add(4 * stride), idct_value);
+        vst1_u8(out_ptr.add(5 * stride), idct_value);
+        vst1_u8(out_ptr.add(6 * stride), idct_value);
+        vst1_u8(out_ptr.add(7 * stride), idct_value);
     }
 }
 
 #[target_feature(enable = "neon")]
-pub unsafe fn idct_neon_4x4(in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize) {
+pub unsafe fn idct_neon_4x4(in_vector: &mut [i32; 64], out_vector: &mut [u8], stride: usize) {
     check_output_bounds(out_vector.len(), stride);
     let out_ptr = out_vector.as_mut_ptr();
     // SAFETY: `in_vector` holds 64 coefficients, and a row of eight starts at most at 56.
@@ -293,7 +293,7 @@ pub unsafe fn idct_neon_4x4(in_vector: &mut [i32; 64], out_vector: &mut [i16], s
 #[target_feature(enable = "neon")]
 unsafe fn idct_neon_impl<const CHECK_DC: bool>(
     in_vector: &[i32; 64],
-    out_ptr: *mut i16,
+    out_ptr: *mut u8,
     stride: usize,
 ) {
     // SAFETY: `in_vector` holds 64 coefficients, and a row of eight starts at most at 56.
@@ -321,16 +321,16 @@ unsafe fn idct_neon_impl<const CHECK_DC: bool>(
                 vorrq_s32(vorrq_s32(r2.0, r2.1), vorrq_s32(r3.0, r3.1)),
             );
             if vmaxvq_u32(vreinterpretq_u32_s32(vorrq_s32(bot_or, top_ac_or))) == 0 {
-                let coeff = ((in_vector[0].wrapping_add(1028)) >> 3).clamp(0, 255) as i16;
-                let idct_value = vdupq_n_s16(coeff);
-                vst1q_s16(out_ptr, idct_value);
-                vst1q_s16(out_ptr.add(stride), idct_value);
-                vst1q_s16(out_ptr.add(2 * stride), idct_value);
-                vst1q_s16(out_ptr.add(3 * stride), idct_value);
-                vst1q_s16(out_ptr.add(4 * stride), idct_value);
-                vst1q_s16(out_ptr.add(5 * stride), idct_value);
-                vst1q_s16(out_ptr.add(6 * stride), idct_value);
-                vst1q_s16(out_ptr.add(7 * stride), idct_value);
+                let coeff = ((in_vector[0].wrapping_add(1028)) >> 3).clamp(0, 255) as u8;
+                let idct_value = vdup_n_u8(coeff);
+                vst1_u8(out_ptr, idct_value);
+                vst1_u8(out_ptr.add(stride), idct_value);
+                vst1_u8(out_ptr.add(2 * stride), idct_value);
+                vst1_u8(out_ptr.add(3 * stride), idct_value);
+                vst1_u8(out_ptr.add(4 * stride), idct_value);
+                vst1_u8(out_ptr.add(5 * stride), idct_value);
+                vst1_u8(out_ptr.add(6 * stride), idct_value);
+                vst1_u8(out_ptr.add(7 * stride), idct_value);
                 return;
             }
         }
@@ -467,7 +467,7 @@ unsafe fn idct_neon_impl<const CHECK_DC: bool>(
 }
 
 #[target_feature(enable = "neon")]
-pub unsafe fn idct_neon(in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize) {
+pub unsafe fn idct_neon(in_vector: &mut [i32; 64], out_vector: &mut [u8], stride: usize) {
     check_output_bounds(out_vector.len(), stride);
     // SAFETY: `check_output_bounds` made sure that eight rows of eight samples, `stride`
     // apart, fit in the output.
@@ -475,7 +475,7 @@ pub unsafe fn idct_neon(in_vector: &mut [i32; 64], out_vector: &mut [i16], strid
 }
 
 #[target_feature(enable = "neon")]
-pub unsafe fn idct_neon_nonzero(in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize) {
+pub unsafe fn idct_neon_nonzero(in_vector: &mut [i32; 64], out_vector: &mut [u8], stride: usize) {
     check_output_bounds(out_vector.len(), stride);
     // SAFETY: `check_output_bounds` made sure that eight rows of eight samples, `stride`
     // apart, fit in the output.
@@ -506,7 +506,7 @@ unsafe fn condense_bottom_16(a: int32x4x2_t, b: int32x4x2_t) -> int16x8x2_t {
     unused_assignments,
     clippy::zero_prefixed_literal
 )]
-unsafe fn idct_neon_i32(in_vector: &[i32; 64], out_ptr: *mut i16, stride: usize) {
+unsafe fn idct_neon_i32(in_vector: &[i32; 64], out_ptr: *mut u8, stride: usize) {
     // SAFETY: `in_vector` holds 64 coefficients, and a row of eight starts at most at 56.
     // The caller gives a pointer that eight rows of eight samples, `stride` apart, can be
     // written through (`check_output_bounds`); the caller has NEON.
@@ -581,10 +581,9 @@ unsafe fn idct_neon_i32(in_vector: &[i32; 64], out_ptr: *mut i16, stride: usize)
         macro_rules! permute_store {
             ($x:tt,$y:tt) => {
                 let a = condense_bottom_16($x, $y);
-                let b = clamp256_neon(a);
-                vst1q_s16(out_ptr.add(pos), b.0);
+                vst1_u8(out_ptr.add(pos), vqmovun_s16(a.0));
                 pos += stride;
-                vst1q_s16(out_ptr.add(pos), b.1);
+                vst1_u8(out_ptr.add(pos), vqmovun_s16(a.1));
                 pos += stride;
             };
         }
@@ -595,46 +594,9 @@ unsafe fn idct_neon_i32(in_vector: &[i32; 64], out_ptr: *mut i16, stride: usize)
     }
 }
 
-#[inline]
-#[target_feature(enable = "neon")]
-unsafe fn clamp_neon(reg: int16x8_t) -> int16x8_t {
-    let min_s = vdupq_n_s16(0);
-    let max_s = vdupq_n_s16(255);
-
-    let max_v = vmaxq_s16(reg, min_s); //max(a,0)
-    vminq_s16(max_v, max_s) //min(max(a,0),255)
-}
-
-#[inline]
-#[target_feature(enable = "neon")]
-unsafe fn clamp256_neon(reg: int16x8x2_t) -> int16x8x2_t {
-    // SAFETY: arithmetic on registers alone; the caller has NEON.
-    unsafe { int16x8x2_t(clamp_neon(reg.0), clamp_neon(reg.1)) }
-}
-
 #[cfg(test)]
 mod test {
     use super::*;
-
-    #[test]
-    fn test_neon_clamp_256() {
-        // SAFETY: every AArch64 CPU this runs on has NEON; the arrays have the lengths
-        // that are read and written.
-        unsafe {
-            let vals: [i16; 16] = [-1, -2, -3, 4, 256, 257, 258, 240, -1, 290, 2, 3, 4, 5, 6, 7];
-            let loaded = vld1q_s16_x2(vals.as_ptr().cast());
-            let shuffled = clamp256_neon(loaded);
-
-            let mut result: [i16; 16] = [0; 16];
-
-            vst1q_s16_x2(result.as_mut_ptr().cast(), shuffled);
-
-            assert_eq!(
-                result,
-                [0, 0, 0, 4, 255, 255, 255, 240, 0, 255, 2, 3, 4, 5, 6, 7]
-            );
-        }
-    }
 
     #[test]
     fn test_neon_idct_4x4_1x1_and_fallback_match_scalar() {
@@ -647,8 +609,8 @@ mod test {
             let mut in_n = [0i32; 64];
             in_s[0] = dc;
             in_n[0] = dc;
-            let mut out_s = [0i16; 64];
-            let mut out_n = [0i16; 64];
+            let mut out_s = [0u8; 64];
+            let mut out_n = [0u8; 64];
             idct_int_1x1(&mut in_s, &mut out_s, 8);
             // SAFETY: every AArch64 CPU this runs on has NEON; the arrays have the lengths
             // that are read and written.
@@ -665,8 +627,8 @@ mod test {
                 }
             }
             let mut in_n = in_s;
-            let mut out_s = [0i16; 64];
-            let mut out_n = [0i16; 64];
+            let mut out_s = [0u8; 64];
+            let mut out_n = [0u8; 64];
             idct4x4(&mut in_s, &mut out_s, 8);
             // SAFETY: every AArch64 CPU this runs on has NEON; the arrays have the lengths
             // that are read and written.
@@ -681,8 +643,8 @@ mod test {
                 *v = ((idx as i32 * 17) % 41 - 20) * scale;
             }
             let mut in_n = in_s;
-            let mut out_s = [0i16; 64];
-            let mut out_n = [0i16; 64];
+            let mut out_s = [0u8; 64];
+            let mut out_n = [0u8; 64];
             idct_int(&mut in_s, &mut out_s, 8);
             // SAFETY: every AArch64 CPU this runs on has NEON; the arrays have the lengths
             // that are read and written.

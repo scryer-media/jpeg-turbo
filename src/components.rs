@@ -11,7 +11,6 @@
 //!
 //! The data is extracted from a SOF header.
 
-use crate::alloc_util::try_resize_preserving;
 use crate::decoder::MAX_COMPONENTS;
 use crate::errors::DecodeErrors;
 use crate::log::trace;
@@ -65,22 +64,18 @@ pub(crate) struct Components {
     pub id: u8,
     /// Whether we need to decode this image component.
     pub needed: bool,
-    /// Upsample scanline
-    pub raw_coeff: Vec<i16>,
-    /// Upsample destination, stores a scanline worth of sub sampled data
-    pub upsample_dest: Vec<i16>,
-    /// previous row, used to handle MCU boundaries
-    pub row_up: Vec<i16>,
-    /// current row, used to handle MCU boundaries again
-    pub row: Vec<i16>,
-    pub first_row_upsample_dest: Vec<i16>,
+    /// The samples of one MCU row, `width_stride` a row.
+    pub raw_coeff: Vec<u8>,
+    /// The samples of the MCU row before it, while that waits for this one.
+    pub held: Vec<u8>,
+    /// The last `vertical_sample + 1` rows of samples of the MCU row before
+    /// this one, for an image that is upsampled downwards.
+    pub carry: Vec<u8>,
     pub idct_pos: usize,
     pub x: usize,
     pub w2: usize,
     pub y: usize,
     pub sample_ratio: SampleRatios,
-    // a very annoying bug
-    pub fix_an_annoying_bug: usize,
 }
 
 impl Components {
@@ -146,7 +141,6 @@ impl Components {
             vertical_sample,
             horizontal_sample,
             quantization_table_number,
-            first_row_upsample_dest: vec![],
             // These two will be set with sof marker
             dc_huff_table: 0,
             ac_huff_table: 0,
@@ -162,69 +156,14 @@ impl Components {
             id: a[0],
             needed: true,
             raw_coeff: vec![],
-            upsample_dest: vec![],
-            row_up: vec![],
-            row: vec![],
+            held: vec![],
+            carry: vec![],
             idct_pos: 0,
             x: 0,
             y: 0,
             w2: 0,
             sample_ratio: SampleRatios::None,
-            fix_an_annoying_bug: 1,
         })
-    }
-    /// Setup space for upsampling
-    ///
-    /// During upsample, we need a reference of the last row so that upsampling can
-    /// proceed correctly,
-    /// so we store the last line of every scanline and use it for the next upsampling procedure
-    /// to store this, but since we don't need it for 1v1 upsampling,
-    /// we only call this for routines that need upsampling
-    ///
-    /// # Requirements
-    ///  - width stride of this element is set for the component.
-    pub fn setup_upsample_scanline(&mut self) -> Result<(), DecodeErrors> {
-        fn init_if_size_changed(
-            buffer: &mut Vec<i16>,
-            len: usize,
-            value: i16,
-        ) -> Result<(), DecodeErrors> {
-            if buffer.len() != len {
-                try_resize_preserving(
-                    buffer,
-                    len,
-                    value,
-                    "Could not allocate upsampling scanline buffer",
-                )?;
-            }
-            Ok(())
-        }
-
-        let row_len = self.width_stride.checked_mul(self.vertical_sample).ok_or(
-            DecodeErrors::FormatStatic("Upsampling scanline buffer size overflow"),
-        )?;
-        init_if_size_changed(&mut self.row, row_len, 0)?;
-        init_if_size_changed(&mut self.row_up, row_len, 0)?;
-
-        let first_row_len = self
-            .vertical_sample
-            .checked_mul(self.width_stride)
-            .and_then(|len| len.checked_mul(self.sample_ratio.sample()))
-            .ok_or(DecodeErrors::FormatStatic(
-                "Upsampling scanline buffer size overflow",
-            ))?;
-        init_if_size_changed(&mut self.first_row_upsample_dest, first_row_len, 128)?;
-
-        let upsample_len = self
-            .width_stride
-            .checked_mul(self.sample_ratio.sample())
-            .and_then(|len| len.checked_mul(self.fix_an_annoying_bug))
-            .and_then(|len| len.checked_mul(8))
-            .ok_or(DecodeErrors::FormatStatic(
-                "Upsampling scanline buffer size overflow",
-            ))?;
-        init_if_size_changed(&mut self.upsample_dest, upsample_len, 0)?;
-        Ok(())
     }
 }
 
@@ -251,16 +190,4 @@ pub enum SampleRatios {
     Generic(usize, usize),
     #[default]
     None,
-}
-
-impl SampleRatios {
-    #[must_use]
-    pub fn sample(self) -> usize {
-        match self {
-            SampleRatios::HV => 4,
-            SampleRatios::V | SampleRatios::H => 2,
-            SampleRatios::Generic(a, b) => a * b,
-            SampleRatios::None => 1,
-        }
-    }
 }

@@ -10,10 +10,9 @@
 
 use crate::bytestream::ZByteReaderTrait;
 
-use core::ops::ControlFlow;
-
 use crate::JpegDecoder;
 use crate::alloc_util::{check_array_layout, try_push, try_vec_filled, try_vec_with_capacity};
+use crate::colorspace::ColorSpace;
 use crate::decoder::{IDCTPtr, MAX_COMPONENTS, McuDecodeOutput};
 use crate::errors::DecodeErrors;
 use crate::idct::scalar::{
@@ -21,6 +20,7 @@ use crate::idct::scalar::{
     idct_scaled_4x4_sparse, idct_scaled_5x5, idct_scaled_6x6, idct_scaled_7x7, idct_scaled_10x10,
     idct_scaled_12x12, idct_scaled_14x14, idct_scaled_dc,
 };
+use crate::plan::PlanFrame;
 use crate::sink::{PlaneFn, PlaneRows, RowFn, flow};
 use crate::worker::color_convert;
 
@@ -67,11 +67,14 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// Decode a complete reduced frame into packed pixels.
     ///
     /// A short buffer is rejected before decoding. Bytes beyond
-    /// [`Self::scaled_output_buffer_size`] are untouched. Enable
-    /// [`Self::set_incremental_mode`] for growing input and retry with the same
-    /// scale: reduced planes and entropy checkpoints survive recoverable scan
-    /// EOF, without publishing partial pixels. Successful calls with the same
-    /// scale copy the cached frame without decoding the input again.
+    /// [`Self::scaled_output_buffer_size`] are untouched. The rows are written
+    /// as they are decoded, and about two MCU rows of reduced samples are held.
+    ///
+    /// For input that grows, enable [`Self::set_incremental_mode`] and retry
+    /// with the same scale: reduced planes and entropy checkpoints survive
+    /// recoverable scan EOF, without publishing partial pixels. The samples of
+    /// the whole reduced image are held then, and successful calls with the
+    /// same scale copy them without decoding the input again.
     ///
     /// Changing scale, changing options, or switching between scaled and
     /// full-size/raw/scanline output discards the previous output sequence and
@@ -94,13 +97,25 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         }
         self.abort_raw_pull_sequence();
         self.abort_scanline_sequence();
+        if !self.incremental_mode() {
+            self.scaled_output = None;
+            self.clear_scan_checkpoints();
+            let result = self.decode_scaled_output(
+                scale,
+                Held::Rows { waiting: false },
+                ScaledSink::Buffer(&mut output[..length]),
+            );
+            self.pixels_decoded = 0;
+            self.progressive_displayed_scans = 0;
+            return result;
+        }
         let mut state = match self.scaled_output.take() {
             Some(state) if state.scale == scale => state,
             _ => {
                 self.clear_scan_checkpoints();
                 Box::new(ScaledDecodeState {
                     scale,
-                    output: ScaledOutput::new(self, scale, false)?,
+                    output: ScaledOutput::new(self, scale, Held::Image)?,
                     complete: false,
                 })
             }
@@ -110,10 +125,14 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 self.prepare_for_scan_decode()?;
                 self.decode_mcu_output_with_success_cleanup(&mut McuDecodeOutput::Scaled(
                     &mut state.output,
+                    None,
                 ))?;
                 state.complete = true;
             }
-            state.output.pack(self, &mut output[..length])
+            state.output.next_row = 0;
+            let height = state.output.shape.height;
+            let mut sink = ScaledSink::Buffer(&mut output[..length]);
+            state.output.output_rows(self, &mut sink, height)
         })();
         self.pixels_decoded = 0;
         self.progressive_displayed_scans = 0;
@@ -121,7 +140,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         result
     }
 
-    /// The rows of a decode at a reduced size, one at a time.
+    /// The rows of a decode at a reduced size, as they are decoded.
     pub(crate) fn decode_scaled_rows(
         &mut self,
         scale: JpegScale,
@@ -130,18 +149,16 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         let size = self
             .scaled_output_buffer_size(scale)
             .ok_or(Self::SCALED_OUTPUT_SIZE_ERROR)?;
-        let output = self.decode_scaled_output(scale, false)?;
-        output.each_row(self, each_row)?;
+        let held = Held::Rows {
+            waiting: self.refusing,
+        };
+        let mut each_row = |row: &[u8]| each_row(row);
+        self.decode_scaled_output(scale, held, ScaledSink::Rows(&mut each_row))?;
         self.pixels_decoded = size;
         Ok(())
     }
 
     /// [`decode_planes`](Self::decode_planes) at a reduced size.
-    ///
-    /// The transform reduces each component by as much as brings it closest to
-    /// the output size, so that a subsampled one may have the size of the
-    /// others. The rows are handed over once all scans are decoded. The
-    /// samples of all components are held at that size until then.
     pub(crate) fn decode_scaled_planes(
         &mut self,
         scale: JpegScale,
@@ -149,23 +166,26 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     ) -> Result<(), DecodeErrors> {
         self.guarded(|decoder| {
             decoder.prepare_streamed()?;
-            let output = decoder.decode_scaled_output(scale, true)?;
-            output.each_plane(decoder, each)
+            let mut each = |rows: PlaneRows<'_>| each(rows);
+            decoder.decode_scaled_output(scale, Held::Planes, ScaledSink::Planes(&mut each))
         })
     }
 
     fn decode_scaled_output(
         &mut self,
         scale: JpegScale,
-        planes: bool,
-    ) -> Result<ScaledOutput, DecodeErrors> {
+        held: Held,
+        sink: ScaledSink<'_>,
+    ) -> Result<(), DecodeErrors> {
         if self.scaled_dimensions(scale).is_none() {
             return Err(Self::SCALED_OUTPUT_SIZE_ERROR);
         }
         self.prepare_for_scan_decode()?;
-        let mut output = ScaledOutput::new(self, scale, planes)?;
-        self.decode_mcu_output_with_success_cleanup(&mut McuDecodeOutput::Scaled(&mut output))?;
-        Ok(output)
+        let mut output = ScaledOutput::new(self, scale, held)?;
+        self.decode_mcu_output_with_success_cleanup(&mut McuDecodeOutput::Scaled(
+            &mut output,
+            Some(sink),
+        ))
     }
 
     pub(crate) const SCALED_OUTPUT_SIZE_ERROR: DecodeErrors =
@@ -199,16 +219,176 @@ pub(crate) const fn scaled_block_size(
     size
 }
 
-pub(crate) struct ScaledOutput {
-    width: usize,
-    height: usize,
-    planes: Vec<ScaledPlane>,
-    /// Every component is wanted, whatever the output colour space.
-    wants_planes: bool,
+/// The bytes that a decode at a reduced size holds of samples, and of rows
+/// being made: by rows to `output`, or by the rows of every component for
+/// `None`. `waiting` as in [`Held::Rows`].
+pub(crate) fn scaled_bytes(
+    frame: &PlanFrame,
+    output: Option<ColorSpace>,
+    scale: JpegScale,
+    waiting: bool,
+) -> Option<(usize, usize)> {
+    let shape = ScaledShape::new(frame, output.unwrap_or(ColorSpace::RGB), scale)?;
+    let held = match output {
+        Some(_) => Held::Rows { waiting },
+        None => Held::Planes,
+    };
+    let mut samples = 0_usize;
+    let mut wide = 0_usize;
+    for plane in shape.planes.iter().flatten() {
+        if plane.wanted || held == Held::Planes {
+            let len = plane.stride.checked_mul(plane.held_rows(&shape, held)?)?;
+            samples = samples.checked_add(len)?;
+            wide += 1;
+        }
+    }
+    let rows = match output {
+        Some(output) => shape
+            .width
+            .checked_mul(output.num_components())?
+            .checked_add(shape.padded_width().checked_mul(wide * size_of::<i16>())?)?,
+        None => 0,
+    };
+    Some((samples, rows))
 }
 
-/// One row of each component at the output size.
-type ScaledRows = [Vec<i16>; MAX_COMPONENTS];
+/// Where the output goes as it is decoded.
+pub(crate) enum ScaledSink<'a> {
+    /// Into a buffer for the whole image.
+    Buffer(&'a mut [u8]),
+    Rows(&'a mut RowFn<'a>),
+    Planes(&'a mut PlaneFn<'a>),
+}
+
+/// How much of the samples to hold.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// All, for a decode that is taken up again.
+    Image,
+    /// An MCU row, and the row above it, which upsampling reads. With
+    /// `waiting` the MCU row before as well: truncated images are refused, and
+    /// its rows go out once the next one has decoded.
+    Rows { waiting: bool },
+    /// An MCU row of every component, whatever the output colour space.
+    Planes,
+}
+
+/// The sizes of a reduced image.
+#[derive(Clone, Copy)]
+struct ScaledShape {
+    width: usize,
+    height: usize,
+    /// MCU rows in the image.
+    mcu_rows: usize,
+    /// Rows of output that an MCU row gives.
+    rows_each: usize,
+    /// Upsampling reads the rows of samples above and below.
+    interpolated_down: bool,
+    planes: [Option<PlaneShape>; MAX_COMPONENTS],
+}
+
+/// The sizes of a component of a reduced image.
+#[derive(Clone, Copy)]
+struct PlaneShape {
+    width: usize,
+    height: usize,
+    stride: usize,
+    /// Rows of samples in an MCU row.
+    rows_each: usize,
+    block_size: usize,
+    horizontal_expand: usize,
+    vertical_expand: usize,
+    fancy: bool,
+    /// The output colour space needs it.
+    wanted: bool,
+}
+
+impl ScaledShape {
+    /// `None` for sizes that overflow.
+    fn new(frame: &PlanFrame, output: ColorSpace, scale: JpegScale) -> Option<Self> {
+        let reduced = |side: usize| (side * scale.numerator()).div_ceil(scale.denominator());
+        let (coded_width, coded_height) = (frame.width, frame.height);
+        let (width, height) = (reduced(coded_width), reduced(coded_height));
+        let minimum = 8 * scale.numerator() / scale.denominator();
+        let factors = frame.factors().iter().copied();
+        let (h_max, v_max) = frame.largest();
+        let (_, mcu_rows) = frame.mcus();
+        // As `JpegDecoder::luma_from_all`, before the decode is set up.
+        let first_alone = output == ColorSpace::Luma
+            && frame.factors().len() != 4
+            && !frame.luma_from_all(output);
+        let mut planes = [None; MAX_COMPONENTS];
+        for (index, ((h, v), shape)) in factors.zip(&mut planes).enumerate() {
+            let block_size = scaled_block_size(minimum, (h_max, v_max), (h, v));
+            *shape = Some(PlaneShape {
+                width: (coded_width * h * block_size).div_ceil(h_max * 8),
+                height: (coded_height * v * block_size).div_ceil(v_max * 8),
+                stride: coded_width
+                    .div_ceil(h_max * 8)
+                    .checked_mul(h)?
+                    .checked_mul(block_size)?,
+                rows_each: v * block_size,
+                block_size,
+                horizontal_expand: h_max * minimum / (h * block_size),
+                vertical_expand: v_max * minimum / (v * block_size),
+                fancy: minimum > 1,
+                wanted: index == 0 || !first_alone,
+            });
+        }
+        Some(Self {
+            width,
+            height,
+            mcu_rows,
+            rows_each: v_max * minimum,
+            interpolated_down: planes
+                .iter()
+                .flatten()
+                .any(|plane| plane.fancy && plane.vertical_expand == 2),
+            planes,
+        })
+    }
+
+    fn padded_width(&self) -> usize {
+        self.width.div_ceil(16) * 16
+    }
+
+    /// The rows of output that the first `mcu_rows` MCU rows finish.
+    fn finished_rows(&self, mcu_rows: usize) -> usize {
+        if mcu_rows >= self.mcu_rows {
+            self.height
+        } else {
+            // The last row of an MCU row is made with the next one.
+            (mcu_rows * self.rows_each)
+                .saturating_sub(usize::from(self.interpolated_down))
+                .min(self.height)
+        }
+    }
+}
+
+impl PlaneShape {
+    /// Rows of samples to hold.
+    fn held_rows(&self, shape: &ScaledShape, held: Held) -> Option<usize> {
+        match held {
+            Held::Image => shape.mcu_rows.checked_mul(self.rows_each),
+            Held::Rows { waiting } => Some(1 + self.rows_each * (1 + usize::from(waiting))),
+            Held::Planes => Some(self.rows_each),
+        }
+    }
+}
+
+pub(crate) struct ScaledOutput {
+    shape: ScaledShape,
+    held: Held,
+    planes: Vec<ScaledPlane>,
+    /// MCU rows decoded, of an output that leaves as it is decoded.
+    decoded: usize,
+    /// Rows of output made.
+    next_row: usize,
+    /// A row of each component at the output size.
+    wide: [Vec<i16>; MAX_COMPONENTS],
+    /// A row of output.
+    window: Vec<u8>,
+}
 
 enum ScaledTransform {
     Dc1x1,
@@ -223,24 +403,21 @@ enum ScaledTransform {
 }
 
 struct ScaledPlane {
-    width: usize,
-    height: usize,
-    stride: usize,
-    /// Rows in one MCU row.
-    mcu_rows: usize,
-    block_size: usize,
-    horizontal_expand: usize,
-    vertical_expand: usize,
-    fancy: bool,
+    shape: PlaneShape,
     transform: ScaledTransform,
-    samples: Vec<i16>,
+    /// The row of the component that `samples` starts with. In front of the
+    /// first one there may be room that is not used.
+    first: isize,
+    /// Samples to hold, or 0 for a component that the output does not need.
+    len: usize,
+    samples: Vec<u8>,
 }
 
 fn scaled_plane_sample_count(stride: usize, rows: usize) -> Result<usize, DecodeErrors> {
     let length = stride
         .checked_mul(rows)
         .ok_or(DecodeErrors::FormatStatic("scaled component size overflow"))?;
-    check_array_layout::<i16>(length, "scaled component size overflow")?;
+    check_array_layout::<u8>(length, "scaled component size overflow")?;
     Ok(length)
 }
 
@@ -248,42 +425,25 @@ impl ScaledOutput {
     fn new<T: ZByteReaderTrait>(
         decoder: &JpegDecoder<T>,
         scale: JpegScale,
-        wants_planes: bool,
+        held: Held,
     ) -> Result<Self, DecodeErrors> {
-        let width = usize::from(decoder.info.width);
-        let height = usize::from(decoder.info.height);
-        if width == 0 || height == 0 {
-            return Err(DecodeErrors::FormatStatic(
+        const TOO_LARGE: DecodeErrors =
+            DecodeErrors::FormatStatic("scaled component size overflow");
+        let shape = decoder
+            .scaled_dimensions(scale)
+            .and_then(|_| decoder.plan_frame())
+            .and_then(|frame| {
+                ScaledShape::new(&frame, decoder.options.jpeg_get_out_colorspace(), scale)
+            })
+            .ok_or(DecodeErrors::FormatStatic(
                 "scaled decoding requires known image dimensions",
-            ));
-        }
-        let minimum = 8 * scale.numerator() / scale.denominator();
-        // The sampling factors of a single component have no effect.
-        let single = decoder.components.len() == 1;
-        let factors = decoder.components.iter().map(|c| {
-            if single {
-                (1, 1)
-            } else {
-                (c.horizontal_sample, c.vertical_sample)
-            }
-        });
-        let h_max = factors
-            .clone()
-            .map(|factor| factor.0)
-            .max()
-            .ok_or(DecodeErrors::FormatStatic("scaled image has no components"))?;
-        let v_max = factors
-            .clone()
-            .map(|factor| factor.1)
-            .max()
-            .ok_or(DecodeErrors::FormatStatic("scaled image has no components"))?;
+            ))?;
         let mut planes = try_vec_with_capacity(
             decoder.components.len(),
             "Could not allocate scaled component list",
         )?;
-        for (h, v) in factors {
-            let block_size = scaled_block_size(minimum, (h_max, v_max), (h, v));
-            let transform = match block_size {
+        for plane in shape.planes.iter().flatten() {
+            let transform = match plane.block_size {
                 1 => ScaledTransform::Dc1x1,
                 2 => ScaledTransform::Quarter,
                 3 => ScaledTransform::Basis(idct_scaled_3x3),
@@ -301,46 +461,102 @@ impl ScaledOutput {
                 14 => ScaledTransform::Basis(idct_scaled_14x14),
                 _ => unreachable!(),
             };
-            let stride = width
-                .div_ceil(h_max * 8)
-                .checked_mul(h)
-                .and_then(|v| v.checked_mul(block_size))
-                .ok_or(DecodeErrors::FormatStatic("scaled component size overflow"))?;
-            let rows = height
-                .div_ceil(v_max * 8)
-                .checked_mul(v)
-                .and_then(|v| v.checked_mul(block_size))
-                .ok_or(DecodeErrors::FormatStatic("scaled component size overflow"))?;
-            let length = scaled_plane_sample_count(stride, rows)?;
-            let samples =
-                try_vec_filled(length, 128, "Could not allocate scaled component buffer")?;
+            let rows = if plane.wanted || held == Held::Planes {
+                plane.held_rows(&shape, held).ok_or(TOO_LARGE)?
+            } else {
+                0
+            };
             try_push(
                 &mut planes,
                 ScaledPlane {
-                    width: (width * h * block_size).div_ceil(h_max * 8),
-                    height: (height * v * block_size).div_ceil(v_max * 8),
-                    stride,
-                    mcu_rows: v * block_size,
-                    block_size,
-                    horizontal_expand: h_max * minimum / (h * block_size),
-                    vertical_expand: v_max * minimum / (v * block_size),
-                    fancy: minimum > 1,
+                    shape: *plane,
                     transform,
-                    samples,
+                    first: match held {
+                        Held::Image | Held::Planes => 0,
+                        Held::Rows { .. } => plane.rows_each as isize - rows as isize,
+                    },
+                    len: scaled_plane_sample_count(plane.stride, rows)?,
+                    samples: Vec::new(),
                 },
                 "Could not allocate scaled component list",
             )?;
         }
         Ok(Self {
-            width: (width * scale.numerator()).div_ceil(scale.denominator()),
-            height: (height * scale.numerator()).div_ceil(scale.denominator()),
+            shape,
+            held,
             planes,
-            wants_planes,
+            decoded: 0,
+            next_row: 0,
+            wide: core::array::from_fn(|_| Vec::new()),
+            window: Vec::new(),
         })
     }
 
-    pub(crate) const fn wants_planes(&self) -> bool {
-        self.wants_planes
+    /// Every component is wanted, whatever the output colour space.
+    pub(crate) fn wants_planes(&self) -> bool {
+        self.held == Held::Planes
+    }
+
+    /// Make room for the samples, once blocks are about to be transformed:
+    /// before that a decode may need its memory for other things.
+    pub(crate) fn make_room(&mut self) -> Result<(), DecodeErrors> {
+        for plane in &mut self.planes {
+            if plane.samples.len() != plane.len {
+                plane.samples =
+                    try_vec_filled(plane.len, 128, "Could not allocate scaled component buffer")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// An MCU row was decoded: output the rows that are ready, and make room
+    /// for the next one.
+    pub(crate) fn mcu_row_decoded<T: ZByteReaderTrait>(
+        &mut self,
+        decoder: &JpegDecoder<T>,
+        sink: Option<&mut ScaledSink<'_>>,
+    ) -> Result<(), DecodeErrors> {
+        let Some(sink) = sink else { return Ok(()) };
+        if self.held == Held::Image || self.decoded >= self.shape.mcu_rows {
+            return Ok(());
+        }
+        self.decoded += 1;
+        let ready = self.decoded - usize::from(self.held == Held::Rows { waiting: true });
+        self.output_rows(decoder, sink, self.shape.finished_rows(ready))?;
+        for plane in &mut self.planes {
+            let stride = plane.shape.stride;
+            let rows = plane.shape.rows_each;
+            let Some(kept) = plane.samples.len().checked_sub(rows * stride) else {
+                continue;
+            };
+            plane.samples.copy_within(rows * stride.., 0);
+            // What the data leaves out is mid grey.
+            plane.samples[kept..].fill(128);
+            plane.first += rows as isize;
+        }
+        Ok(())
+    }
+
+    /// The decode has succeeded: output the rest. What the data did not reach
+    /// is mid grey.
+    pub(crate) fn finish<T: ZByteReaderTrait>(
+        &mut self,
+        decoder: &JpegDecoder<T>,
+        mut sink: Option<&mut ScaledSink<'_>>,
+    ) -> Result<(), DecodeErrors> {
+        if self.held == Held::Image {
+            return Ok(());
+        }
+        self.make_room()?;
+        while self.decoded < self.shape.mcu_rows {
+            self.mcu_row_decoded(decoder, sink.as_deref_mut())?;
+        }
+        match sink {
+            Some(sink) if self.held != Held::Planes => {
+                self.output_rows(decoder, sink, self.shape.height)
+            }
+            _ => Ok(()),
+        }
     }
 
     pub(crate) fn write_block(
@@ -351,40 +567,41 @@ impl ScaledOutput {
         coefficients: &mut [i32; 64],
         coefficient_count: u16,
     ) -> Result<(), DecodeErrors> {
-        let plane = self
-            .planes
-            .get_mut(component)
-            .ok_or(DecodeErrors::FormatStatic(
+        let Some(plane) = self.planes.get_mut(component) else {
+            return Err(DecodeErrors::FormatStatic(
                 "invalid scaled output component",
-            ))?;
-        let side = plane.block_size;
-        if x >= plane.stride / side || y >= plane.samples.len() / plane.stride / side {
+            ));
+        };
+        let (side, stride) = (plane.shape.block_size, plane.shape.stride);
+        let held = plane.samples.len() / stride;
+        // One above the first row that is held wraps to a row past all of them.
+        let row = (y * side).wrapping_add_signed(plane.first.wrapping_neg());
+        if x >= stride / side || row >= held || side > held - row {
             return Err(DecodeErrors::FormatStatic("scaled block outside component"));
         }
-        let offset = y * side * plane.stride + x * side;
-        let output = &mut plane.samples[offset..];
+        let output = &mut plane.samples[row * stride + x * side..];
         match plane.transform {
-            ScaledTransform::Dc1x1 => idct_scaled_1x1(coefficients, output, plane.stride),
+            ScaledTransform::Dc1x1 => idct_scaled_1x1(coefficients, output, stride),
             ScaledTransform::Quarter => match coefficient_count {
-                0 | 1 => idct_scaled_dc(coefficients, output, plane.stride, 2, 32768, 13, 20),
-                2..=10 => idct_scaled_2x2_sparse(coefficients, output, plane.stride),
-                _ => idct_scaled_2x2(coefficients, output, plane.stride),
+                0 | 1 => idct_scaled_dc(coefficients, output, stride, 2, 32768, 13, 20),
+                2..=10 => idct_scaled_2x2_sparse(coefficients, output, stride),
+                _ => idct_scaled_2x2(coefficients, output, stride),
             },
             ScaledTransform::Half => match coefficient_count {
-                0 | 1 => idct_scaled_dc(coefficients, output, plane.stride, 4, 16384, 12, 19),
-                2..=10 => idct_scaled_4x4_sparse(coefficients, output, plane.stride),
-                _ => idct_scaled_4x4(coefficients, output, plane.stride),
+                0 | 1 => idct_scaled_dc(coefficients, output, stride, 4, 16384, 12, 19),
+                2..=10 => idct_scaled_4x4_sparse(coefficients, output, stride),
+                _ => idct_scaled_4x4(coefficients, output, stride),
             },
             ScaledTransform::Basis(full) => {
                 if coefficient_count <= 1 {
-                    idct_scaled_dc(coefficients, output, plane.stride, side, 8192, 11, 18);
+                    idct_scaled_dc(coefficients, output, stride, side, 8192, 11, 18);
                 } else {
-                    full(coefficients, output, plane.stride);
+                    full(coefficients, output, stride);
                 }
             }
             ScaledTransform::Full8x8 { dc, sparse, full } => {
                 if coefficient_count <= 1 {
-                    dc(coefficients, output, plane.stride);
+                    dc(coefficients, output, stride);
                 } else {
                     // Full-size chroma IDCTs may mutate their input. Keep the entropy
                     // decoder's sparse scratch coefficients intact on every backend.
@@ -394,136 +611,82 @@ impl ScaledOutput {
                     } else {
                         full
                     };
-                    transform(&mut copy, output, plane.stride);
+                    transform(&mut copy, output, stride);
                 }
             }
         }
         Ok(())
     }
 
-    fn pack<T: ZByteReaderTrait>(
-        &self,
+    /// Output the rows up to `end`, or the MCU row of samples if planes are
+    /// wanted.
+    fn output_rows<T: ZByteReaderTrait>(
+        &mut self,
         decoder: &JpegDecoder<T>,
-        output: &mut [u8],
+        sink: &mut ScaledSink<'_>,
+        end: usize,
     ) -> Result<(), DecodeErrors> {
-        let mut rows = self.rows()?;
-        let row_bytes = self.row_bytes(decoder);
-        let mut cancel = decoder.cancel_debounced(self.width.div_ceil(8));
-        for (y, row) in output.chunks_exact_mut(row_bytes).enumerate() {
-            if cancel.is_cancelled() {
-                return Err(DecodeErrors::Cancelled);
-            }
-            self.pack_row(decoder, &mut rows, y, row)?;
-        }
-        Ok(())
-    }
-
-    fn row_bytes<T: ZByteReaderTrait>(&self, decoder: &JpegDecoder<T>) -> usize {
-        self.width * decoder.options.jpeg_get_out_colorspace().num_components()
-    }
-
-    fn rows(&self) -> Result<ScaledRows, DecodeErrors> {
-        let padded_width = self
-            .width
-            .checked_next_multiple_of(16)
-            .ok_or(DecodeErrors::FormatStatic("scaled row width overflow"))?;
-        let mut rows: ScaledRows = core::array::from_fn(|_| Vec::new());
-        for row in &mut rows {
-            *row = try_vec_filled(padded_width, 0, "Could not allocate scaled row buffer")?;
-        }
-        Ok(rows)
-    }
-
-    /// Bring row `y` of every component to the output size, and convert it.
-    fn pack_row<T: ZByteReaderTrait>(
-        &self,
-        decoder: &JpegDecoder<T>,
-        rows: &mut ScaledRows,
-        y: usize,
-        output: &mut [u8],
-    ) -> Result<(), DecodeErrors> {
-        for (plane, samples) in self.planes.iter().zip(rows.iter_mut()) {
-            plane.fill_row(y, &mut samples[..self.width]);
-            let edge = samples[self.width - 1];
-            samples[self.width..].fill(edge);
-        }
-        color_convert(
-            &core::array::from_fn(|index| rows[index].as_slice()),
-            decoder.color_convert_16,
-            decoder.color_convert_row,
-            decoder.input_colorspace,
-            decoder.options.jpeg_get_out_colorspace(),
-            output,
-            self.width,
-            rows[0].len(),
-        )
-    }
-
-    /// Hand over the packed rows from the top down.
-    fn each_row<T: ZByteReaderTrait>(
-        &self,
-        decoder: &JpegDecoder<T>,
-        each_row: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
-    ) -> Result<(), DecodeErrors> {
-        let mut rows = self.rows()?;
-        let mut row = try_vec_filled(
-            self.row_bytes(decoder),
-            0,
-            "Could not allocate the output row",
-        )?;
-        let mut cancel = decoder.cancel_debounced(self.width.div_ceil(8));
-        for y in 0..self.height {
-            if cancel.is_cancelled() {
-                return Err(DecodeErrors::Cancelled);
-            }
-            self.pack_row(decoder, &mut rows, y, &mut row)?;
-            flow(each_row(&row))?;
-        }
-        Ok(())
-    }
-
-    /// Hand over the samples of every component, an MCU row at a time.
-    fn each_plane<T: ZByteReaderTrait>(
-        &self,
-        decoder: &JpegDecoder<T>,
-        each: &mut PlaneFn<'_>,
-    ) -> Result<(), DecodeErrors> {
-        let largest = self.planes.iter().map(|plane| {
-            let rows = plane.mcu_rows.min(plane.height);
-            rows * plane.width
-        });
-        let mut window = try_vec_filled(
-            largest.max().unwrap_or(0),
-            0_u8,
-            "Could not allocate the plane window",
-        )?;
-        let mcu_rows = self.planes.iter().map(|p| p.height.div_ceil(p.mcu_rows));
-        let mut cancel = decoder.cancel_debounced(self.width.div_ceil(8));
-        for mcu_row in 0..mcu_rows.max().unwrap_or(0) {
-            if cancel.is_cancelled() {
-                return Err(DecodeErrors::Cancelled);
-            }
+        if let ScaledSink::Planes(each) = sink {
             for (component, plane) in self.planes.iter().enumerate() {
-                let first_row = mcu_row * plane.mcu_rows;
-                let rows = plane.height.saturating_sub(first_row).min(plane.mcu_rows);
-                if rows == 0 {
-                    continue;
+                let (shape, first_row) = (&plane.shape, plane.first as usize);
+                let rows = shape.rows_each.min(shape.height.saturating_sub(first_row));
+                if rows > 0 {
+                    flow(each(PlaneRows {
+                        component,
+                        width: shape.width,
+                        first_row,
+                        rows,
+                        stride: shape.stride,
+                        samples: &plane.samples[..rows * shape.stride],
+                    }))?;
                 }
-                let samples = &mut window[..rows * plane.width];
-                let source = plane.samples[first_row * plane.stride..].chunks_exact(plane.stride);
-                for (to, from) in samples.chunks_exact_mut(plane.width).zip(source) {
-                    for (to, from) in to.iter_mut().zip(from) {
-                        *to = (*from).clamp(0, 255) as u8;
-                    }
+            }
+            return Ok(());
+        }
+        let output_colorspace = decoder.options.jpeg_get_out_colorspace();
+        let width = self.shape.width;
+        let row_bytes = width * output_colorspace.num_components();
+        let padded_width = self.shape.padded_width();
+        for (plane, wide) in self.planes.iter().zip(&mut self.wide) {
+            if !plane.samples.is_empty() && wide.len() < padded_width {
+                *wide = try_vec_filled(padded_width, 0, "Could not allocate scaled row buffer")?;
+            }
+        }
+        if matches!(sink, ScaledSink::Rows(_)) && self.window.len() < row_bytes {
+            self.window = try_vec_filled(row_bytes, 0, "Could not allocate the row window")?;
+        }
+        let mut cancel = decoder.cancel_debounced(width.div_ceil(8));
+        while self.next_row < end {
+            if cancel.is_cancelled() {
+                return Err(DecodeErrors::Cancelled);
+            }
+            let y = self.next_row;
+            for (plane, wide) in self.planes.iter().zip(&mut self.wide) {
+                if !plane.samples.is_empty() {
+                    plane.fill_row(y, &mut wide[..width]);
+                    let edge = wide[width - 1];
+                    wide[width..].fill(edge);
                 }
-                flow(each(PlaneRows {
-                    component,
-                    width: plane.width,
-                    first_row,
-                    rows,
-                    stride: plane.width,
-                    samples,
-                }))?;
+            }
+            let row = match sink {
+                ScaledSink::Buffer(pixels) => pixels
+                    .get_mut(y * row_bytes..(y + 1) * row_bytes)
+                    .ok_or(DecodeErrors::FormatStatic("scaled row outside output"))?,
+                _ => &mut self.window[..row_bytes],
+            };
+            color_convert(
+                &core::array::from_fn(|index| self.wide[index].as_slice()),
+                decoder.color_convert_16,
+                decoder.color_convert_row,
+                decoder.input_colorspace,
+                output_colorspace,
+                row,
+                width,
+                padded_width,
+            )?;
+            self.next_row += 1;
+            if let ScaledSink::Rows(each_row) = sink {
+                flow(each_row(&self.window[..row_bytes]))?;
             }
         }
         Ok(())
@@ -531,25 +694,36 @@ impl ScaledOutput {
 }
 
 impl ScaledPlane {
+    /// The samples of row `y` of the component.
+    fn row(&self, y: usize) -> &[u8] {
+        let last = (self.samples.len() / self.shape.stride).saturating_sub(1);
+        let row = y as isize - self.first;
+        debug_assert!((0..=last as isize).contains(&row), "row {y} is not held");
+        let row = row.clamp(0, last as isize) as usize;
+        &self.samples[row * self.shape.stride..][..self.shape.width]
+    }
+
     fn fill_row(&self, y: usize, dst: &mut [i16]) {
         let dst_width = dst.len();
-        let sy = (y / self.vertical_expand).min(self.height - 1);
-        let src_row = &self.samples[sy * self.stride..][..self.width];
+        let sy = (y / self.shape.vertical_expand).min(self.shape.height - 1);
+        let src_row = self.row(sy);
+        let src = |x: usize| i16::from(src_row[x]);
 
-        match (self.horizontal_expand, self.vertical_expand) {
-            (1, 2) if self.fancy => {
+        match (self.shape.horizontal_expand, self.shape.vertical_expand) {
+            (1, 2) if self.shape.fancy => {
                 let source_y = y / 2;
                 let ay = (if y.is_multiple_of(2) {
                     source_y.saturating_sub(1)
                 } else {
                     source_y + 1
                 })
-                .min(self.height - 1);
-                let adj_row = &self.samples[ay * self.stride..][..self.width];
+                .min(self.shape.height - 1);
+                let adj_row = self.row(ay);
+                let adj = |x: usize| i16::from(adj_row[x]);
                 let bias = if y.is_multiple_of(2) { 1 } else { 2 };
-                let width = dst_width.min(self.width);
+                let width = dst_width.min(self.shape.width);
                 for x in 0..width {
-                    dst[x] = (3 * src_row[x] + adj_row[x] + bias) >> 2;
+                    dst[x] = (3 * src(x) + adj(x) + bias) >> 2;
                 }
                 if width < dst_width {
                     let edge = dst[width - 1];
@@ -557,20 +731,22 @@ impl ScaledPlane {
                 }
             }
             (1, 1 | 2) => {
-                let width = dst_width.min(self.width);
-                dst[..width].copy_from_slice(&src_row[..width]);
+                let width = dst_width.min(self.shape.width);
+                for (to, from) in dst.iter_mut().zip(&src_row[..width]) {
+                    *to = i16::from(*from);
+                }
                 let edge = dst[width - 1];
                 dst[width..].fill(edge);
             }
-            (2, 1) if self.fancy && self.width > 2 => {
+            (2, 1) if self.shape.fancy && self.shape.width > 2 => {
                 if dst_width >= 2 {
-                    dst[0] = (3 * src_row[0] + src_row[0] + 1) >> 2;
-                    dst[1] = (3 * src_row[0] + src_row[1] + 2) >> 2;
-                    let max_sx = (dst_width / 2).min(self.width - 1);
+                    dst[0] = (3 * src(0) + src(0) + 1) >> 2;
+                    dst[1] = (3 * src(0) + src(1) + 2) >> 2;
+                    let max_sx = (dst_width / 2).min(self.shape.width - 1);
                     for sx in 1..max_sx {
-                        let curr = 3 * src_row[sx];
-                        dst[sx * 2] = (curr + src_row[sx - 1] + 1) >> 2;
-                        dst[sx * 2 + 1] = (curr + src_row[sx + 1] + 2) >> 2;
+                        let curr = 3 * src(sx);
+                        dst[sx * 2] = (curr + src(sx - 1) + 1) >> 2;
+                        dst[sx * 2 + 1] = (curr + src(sx + 1) + 2) >> 2;
                     }
                     for (x, sample) in dst.iter_mut().enumerate().skip(max_sx * 2) {
                         *sample = self.sample(x, y);
@@ -581,25 +757,26 @@ impl ScaledPlane {
                     }
                 }
             }
-            (2, 2) if self.fancy && self.width > 2 => {
+            (2, 2) if self.shape.fancy && self.shape.width > 2 => {
                 let source_y = y / 2;
                 let ay = (if y.is_multiple_of(2) {
                     source_y.saturating_sub(1)
                 } else {
                     source_y + 1
                 })
-                .min(self.height - 1);
-                let adj_row = &self.samples[ay * self.stride..][..self.width];
+                .min(self.shape.height - 1);
+                let adj_row = self.row(ay);
+                let adj = |x: usize| i16::from(adj_row[x]);
                 if dst_width >= 2 {
-                    let c0 = 3 * src_row[0] + adj_row[0];
-                    let c1 = 3 * src_row[1] + adj_row[1];
+                    let c0 = 3 * src(0) + adj(0);
+                    let c1 = 3 * src(1) + adj(1);
                     dst[0] = (3 * c0 + c0 + 8) >> 4;
                     dst[1] = (3 * c0 + c1 + 7) >> 4;
-                    let max_sx = (dst_width / 2).min(self.width - 1);
+                    let max_sx = (dst_width / 2).min(self.shape.width - 1);
                     for sx in 1..max_sx {
-                        let near = 3 * src_row[sx] + adj_row[sx];
-                        let prev = 3 * src_row[sx - 1] + adj_row[sx - 1];
-                        let next = 3 * src_row[sx + 1] + adj_row[sx + 1];
+                        let near = 3 * src(sx) + adj(sx);
+                        let prev = 3 * src(sx - 1) + adj(sx - 1);
+                        let next = 3 * src(sx + 1) + adj(sx + 1);
                         dst[sx * 2] = (3 * near + prev + 8) >> 4;
                         dst[sx * 2 + 1] = (3 * near + next + 7) >> 4;
                     }
@@ -613,9 +790,9 @@ impl ScaledPlane {
                 }
             }
             (2, 1 | 2) => {
-                let max_sx = (dst_width / 2).min(self.width);
+                let max_sx = (dst_width / 2).min(self.shape.width);
                 for sx in 0..max_sx {
-                    let v = src_row[sx];
+                    let v = src(sx);
                     dst[sx * 2] = v;
                     dst[sx * 2 + 1] = v;
                 }
@@ -632,12 +809,12 @@ impl ScaledPlane {
     }
 
     fn at(&self, x: usize, y: usize) -> i16 {
-        self.samples[y.min(self.height - 1) * self.stride + x.min(self.width - 1)]
+        i16::from(self.row(y.min(self.shape.height - 1))[x.min(self.shape.width - 1)])
     }
 
     fn sample(&self, x: usize, y: usize) -> i16 {
-        let source_x = x / self.horizontal_expand;
-        let source_y = y / self.vertical_expand;
+        let source_x = x / self.shape.horizontal_expand;
+        let source_y = y / self.shape.vertical_expand;
         let current = self.at(source_x, source_y);
         let adjacent_x = if x.is_multiple_of(2) {
             source_x.saturating_sub(1)
@@ -649,20 +826,20 @@ impl ScaledPlane {
         } else {
             source_y + 1
         };
-        match (self.horizontal_expand, self.vertical_expand) {
-            (2, 1) if self.fancy && self.width > 2 => {
+        match (self.shape.horizontal_expand, self.shape.vertical_expand) {
+            (2, 1) if self.shape.fancy && self.shape.width > 2 => {
                 (3 * current
                     + self.at(adjacent_x, source_y)
                     + if x.is_multiple_of(2) { 1 } else { 2 })
                     >> 2
             }
-            (1, 2) if self.fancy => {
+            (1, 2) if self.shape.fancy => {
                 (3 * current
                     + self.at(source_x, adjacent_y)
                     + if y.is_multiple_of(2) { 1 } else { 2 })
                     >> 2
             }
-            (2, 2) if self.fancy && self.width > 2 => {
+            (2, 2) if self.shape.fancy && self.shape.width > 2 => {
                 let near = 3 * current + self.at(source_x, adjacent_y);
                 let far = 3 * self.at(adjacent_x, source_y) + self.at(adjacent_x, adjacent_y);
                 (3 * near + far + if x.is_multiple_of(2) { 8 } else { 7 }) >> 4
@@ -674,16 +851,14 @@ impl ScaledPlane {
 
 #[cfg(test)]
 mod tests {
-    use core::mem::size_of;
-
-    use super::{ScaledPlane, ScaledTransform, scaled_plane_sample_count};
+    use super::{PlaneShape, ScaledPlane, ScaledTransform, scaled_plane_sample_count};
 
     #[test]
     fn scaled_plane_sample_count_checks_overflow_and_isize_limit() {
         assert_eq!(scaled_plane_sample_count(16, 8).unwrap(), 128);
         assert!(scaled_plane_sample_count(usize::MAX, 2).is_err());
 
-        let max_samples = (isize::MAX as usize) / size_of::<i16>();
+        let max_samples = isize::MAX as usize;
         assert_eq!(
             scaled_plane_sample_count(max_samples, 1).unwrap(),
             max_samples
@@ -698,22 +873,27 @@ mod tests {
                 for src_w in [1, 2, 3, 4, 7] {
                     for src_h in [1, 2, 3, 5] {
                         let stride = src_w + 2;
-                        let mut samples = vec![0_i16; src_h * stride];
+                        let mut samples = vec![0_u8; src_h * stride];
                         for y in 0..src_h {
                             for x in 0..src_w {
-                                samples[y * stride + x] = ((y * 37 + x * 53 + 11) % 256) as i16;
+                                samples[y * stride + x] = ((y * 37 + x * 53 + 11) % 256) as u8;
                             }
                         }
                         let plane = ScaledPlane {
-                            width: src_w,
-                            height: src_h,
-                            stride,
-                            mcu_rows: 1,
-                            block_size: 1,
-                            horizontal_expand: he,
-                            vertical_expand: ve,
-                            fancy,
+                            shape: PlaneShape {
+                                width: src_w,
+                                height: src_h,
+                                stride,
+                                rows_each: 1,
+                                block_size: 1,
+                                horizontal_expand: he,
+                                vertical_expand: ve,
+                                fancy,
+                                wanted: true,
+                            },
                             transform: ScaledTransform::Dc1x1,
+                            first: 0,
+                            len: samples.len(),
                             samples,
                         };
                         for dst_w in [1, 2, src_w * he, src_w * he + 1] {

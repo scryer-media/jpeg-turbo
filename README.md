@@ -123,8 +123,8 @@ lists the `unsafe` code and what checks it.
 ## Processors
 
 The portable Rust code is complete on its own. On x86 and x86-64 there are also
-kernels for AVX2, and on AArch64 for NEON. They are chosen when the program runs
-and give the same pixels.
+kernels for SSE2, SSE4.1 and AVX2, and on AArch64 for NEON. They are chosen
+when the program runs and give the same pixels.
 
 ## Moving from zune-jpeg
 

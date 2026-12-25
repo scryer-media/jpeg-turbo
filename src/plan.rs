@@ -7,7 +7,7 @@ use crate::decoder::MAX_COMPONENTS;
 use crate::mcu::DCT_BLOCK;
 use crate::mcu_prog_band::CoefficientMemory;
 use crate::options::JpegScale;
-use crate::scaled::scaled_block_size;
+use crate::scaled::{scaled_block_size, scaled_bytes};
 
 /// The buffers [`JpegDecoder::decode_rows`] allocates for a file, in bytes.
 ///
@@ -21,10 +21,10 @@ pub struct RowsPlan {
     pub bands: bool,
     /// Coefficients kept between scans: 0 for a baseline file with one scan.
     pub coefficients: usize,
-    /// One MCU row of every component the output needs, and what upsampling
-    /// it takes.
+    /// One MCU row of every component the output needs, another one that waits
+    /// if truncated files are refused, and what upsampling takes.
     pub samples: usize,
-    /// Output rows not handed over yet.
+    /// The output rows being made.
     pub output: usize,
 }
 
@@ -50,17 +50,6 @@ pub(crate) struct PlanFrame {
     pub(crate) colorspace: ColorSpace,
     factors: [(usize, usize); MAX_COMPONENTS],
     components: usize,
-}
-
-/// The samples of a decode, in bytes.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Samples {
-    /// One MCU row of every component the output needs, and upsampling it.
-    pub(crate) work: usize,
-    /// The rows of pixels that one MCU row finishes.
-    pub(crate) rows: usize,
-    /// What those rows go through on their way to the output colour space.
-    pub(crate) convert: usize,
 }
 
 impl PlanFrame {
@@ -121,6 +110,11 @@ impl PlanFrame {
         if !self.progressive && self.one_scan {
             return Some(0);
         }
+        if self.progressive
+            && let Some(memory) = self.coefficient_memory(0)
+        {
+            return Some(memory.planes);
+        }
         let (across, down) = self.mcus();
         let mut blocks = 0_usize;
         for &(h, v) in self.factors() {
@@ -134,58 +128,46 @@ impl PlanFrame {
     }
 
     /// Luma output needs every component.
-    fn luma_from_all(&self, output: ColorSpace) -> bool {
+    pub(crate) fn luma_from_all(&self, output: ColorSpace) -> bool {
         self.components > 1
             && output == ColorSpace::Luma
             && (self.factors[0] != self.largest() || !matches!(self.colorspace, ColorSpace::YCbCr))
     }
 
     /// The samples of a decode to `output`, or of every component as they are
-    /// stored for `None`. `None` when a size overflows.
-    pub(crate) fn samples(&self, output: Option<ColorSpace>) -> Option<Samples> {
+    /// stored for `None`: one MCU row of every component that is needed,
+    /// another one if it is `waiting` for the next, and what upsampling takes.
+    /// `None` when a size overflows.
+    fn samples(&self, output: Option<ColorSpace>, waiting: bool) -> Option<usize> {
         let (h_max, v_max) = self.largest();
         let (across, _) = self.mcus();
-        let channels = output.map_or(self.components, |output| output.num_components());
-        let luma_from_all = output.is_some_and(|output| self.luma_from_all(output));
-        let mut work = 0_usize;
+        let held = 1 + usize::from(waiting);
+        // Vertical interpolation, by a factor of two, reads the rows around.
+        let down = self.factors().iter().any(|&(_, v)| v * 2 == v_max);
+        let mut samples = 0_usize;
         for (index, &(h, v)) in self.factors().iter().enumerate() {
-            if index >= channels && self.components != 4 && !luma_from_all {
+            let needed = output.is_none_or(|output| {
+                index < output.num_components()
+                    || self.components == 4
+                    || self.luma_from_all(output)
+            });
+            if !needed {
                 continue;
             }
-            let row = across
-                .checked_mul(h * v)?
-                .checked_mul(DCT_BLOCK * size_of::<i16>())?;
-            work = work.checked_add(row)?;
+            let row = across.checked_mul(h * v)?.checked_mul(DCT_BLOCK)?;
+            samples = samples.checked_add(row.checked_mul(held)?)?;
+            let mut rows = size_of::<i16>();
             if h_max * v_max > 1 {
-                // The upsampled row, twice that for the sampling factors that
-                // need it, its first line, and two lines of history.
-                let up = h_max.div_ceil(h) * v_max.div_ceil(v);
-                work = work.checked_add(row.checked_mul(up)?.checked_mul(2)?)?;
-                work = work.checked_add(row.checked_mul(up + 2)? / 8)?;
+                let (across, below) = (h_max.div_ceil(h), v_max.div_ceil(v));
+                // The rows kept for the next MCU row, of a byte a sample.
+                let kept = if down { v + 1 } else { 0 };
+                // Upsampling reads up to three rows and makes the others; both
+                // ways it sums two more between.
+                rows = kept + size_of::<i16>() * (3 + across * below + 2);
             }
+            samples = samples.checked_add(across.checked_mul(8 * h)?.checked_mul(rows)?)?;
         }
-        if h_max * v_max > 1 {
-            work = work.checked_add(across * h_max * 8 * 8 * size_of::<i16>())?;
-        }
-
-        // The rows one MCU row finishes, and the ones vertical upsampling held
-        // back before them.
-        let mut rows = (8 + usize::from(v_max > 1)) * v_max;
-        if self.components > 1 && channels == 1 && v_max == 2 && !luma_from_all {
-            rows *= 2;
-        }
-        let rows = rows.min(self.height);
-        let convert = if matches!(self.colorspace, ColorSpace::YCbCr) {
-            0
-        } else {
-            // Some conversions go through RGB.
-            rows.checked_mul(self.width)?.checked_mul(3)?
-        };
-        Some(Samples {
-            work,
-            rows: rows.checked_mul(self.width.checked_mul(channels)?)?,
-            convert,
-        })
+        Some(samples)
     }
 
     /// The samples across and down that the transform makes of a block of each
@@ -213,47 +195,45 @@ impl PlanFrame {
         })
     }
 
-    /// The samples of all components at a reduced size, and what brings them
-    /// to one size and to the output colour space row by row.
-    pub(crate) fn scaled(&self, scale: JpegScale) -> Option<usize> {
-        let (across, down) = self.mcus();
-        let mut samples = 0_usize;
-        for (&(h, v), size) in self.factors().iter().zip(self.block_sizes(Some(scale))) {
-            let stride = across.checked_mul(h * size)?;
-            samples = samples.checked_add(stride.checked_mul(down)?.checked_mul(v * size)?)?;
-        }
-        let width = (self.width * scale.numerator()).div_ceil(scale.denominator());
-        let row = width.next_multiple_of(16);
-        samples
-            .checked_add(row * MAX_COMPONENTS)?
-            .checked_mul(size_of::<i16>())?
-            // The row that is handed out, and one of RGB.
-            .checked_add(width * (MAX_COMPONENTS + 3))
-    }
-
-    /// What a decode to `output` by rows holds, with truncated files refused
-    /// or not. `bands` is what a decode in bands holds of the coefficients,
-    /// when it is done that way.
-    pub(crate) fn rows(
+    /// What a decode holds to `output`, or of every component as they are
+    /// stored for `None`. `waiting` tells that an MCU row waits for the next
+    /// one, as it does in a decode by rows with truncated files refused.
+    /// `bands` is what a decode in bands holds of the coefficients, when it is
+    /// done that way.
+    pub(crate) fn plan(
         &self,
-        output: ColorSpace,
-        refuse: bool,
+        output: Option<ColorSpace>,
+        scale: Option<JpegScale>,
+        waiting: bool,
         bands: Option<usize>,
     ) -> Option<RowsPlan> {
-        let samples = self.samples(Some(output))?;
         let coefficients = match bands {
             Some(bands) => bands,
             None => self.coefficients()?,
         };
-        // With truncated files refused, as many rows again wait for the next.
-        let output = samples
-            .rows
-            .checked_mul(1 + usize::from(refuse))?
-            .checked_add(samples.convert)?;
+        let (samples, output) = if let Some(scale) = scale {
+            scaled_bytes(self, output, scale, waiting)?
+        } else {
+            let samples = self.samples(output, waiting)?;
+            let output = match output {
+                None => 0,
+                Some(output) => {
+                    // Two rows being converted, or one of a colour that
+                    // repeats. Some conversions go through RGB.
+                    let rgb = if self.colorspace == ColorSpace::YCbCr {
+                        0
+                    } else {
+                        3
+                    };
+                    self.width.checked_mul(output.num_components() * 3 + rgb)?
+                }
+            };
+            (samples, output)
+        };
         Some(RowsPlan {
             bands: bands.is_some(),
             coefficients,
-            samples: samples.work,
+            samples,
             output,
         })
     }
@@ -271,19 +251,10 @@ impl PlanFrame {
 }
 
 impl<T: ZByteReaderTrait> JpegDecoder<T> {
-    /// What [`decode_rows`](Self::decode_rows) will hold for this file with
-    /// the options and settings the decoder has now. No memory is allocated.
-    ///
-    /// `None` before [`decode_headers`](Self::decode_headers), at a reduced
-    /// size, where the samples of the whole image are held, and for a file
-    /// that states its height after its first scan, where the output is.
-    #[must_use]
-    pub fn rows_plan(&self) -> Option<RowsPlan> {
-        self.input_colorspace()?;
-        if self.options.jpeg_get_scale().is_some() || self.scan_starts_with_unknown_height() {
-            return None;
-        }
-        let frame = PlanFrame::new(
+    /// What the memory of this decode follows from, once the headers are
+    /// decoded.
+    pub(crate) fn plan_frame(&self) -> Option<PlanFrame> {
+        PlanFrame::new(
             (usize::from(self.info.width), usize::from(self.info.height)),
             self.components
                 .iter()
@@ -293,15 +264,30 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 usize::from(self.num_scans) == self.components.len(),
             ),
             self.input_colorspace,
-        )?;
+        )
+    }
+
+    /// What [`decode_rows`](Self::decode_rows) will hold for this file with
+    /// the options and settings the decoder has now. No memory is allocated.
+    ///
+    /// `None` before [`decode_headers`](Self::decode_headers), and for a file
+    /// that states its height after its first scan, whose whole output is held.
+    #[must_use]
+    pub fn rows_plan(&self) -> Option<RowsPlan> {
+        self.input_colorspace()?;
+        if self.scan_starts_with_unknown_height() {
+            return None;
+        }
+        let frame = self.plan_frame()?;
         let (across, down) = frame.mcus();
         let bands = if self.is_progressive && self.wants_bands(across, down) {
             Some(self.coefficient_memory(across, down)?.bands)
         } else {
             None
         };
-        frame.rows(
-            self.options.jpeg_get_out_colorspace(),
+        frame.plan(
+            Some(self.options.jpeg_get_out_colorspace()),
+            self.options.jpeg_get_scale(),
             self.refuse_truncated(),
             bands,
         )

@@ -50,6 +50,8 @@ const SCALE_BITS: i32 = (1 << (OUTPUT_SHIFT - 1)) + (128 << OUTPUT_SHIFT);
 pub mod avx2;
 pub mod neon;
 mod neon_islow;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod sse2;
 
 pub mod scalar;
 mod scaled_basis;
@@ -61,7 +63,7 @@ pub fn choose_idct_func(options: &DecoderOptions) -> IDCTPtr {
     {
         if options.use_avx2() {
             debug!("Using vector integer IDCT");
-            return |a: &mut [i32; 64], b: &mut [i16], c: usize| {
+            return |a: &mut [i32; 64], b: &mut [u8], c: usize| {
                 // SAFETY: `options.use_avx2()` only returns true if avx2 is supported.
                 unsafe { avx2::idct_avx2(a, b, c) }
             };
@@ -71,11 +73,16 @@ pub fn choose_idct_func(options: &DecoderOptions) -> IDCTPtr {
     {
         if options.use_neon() {
             debug!("Using vector integer IDCT");
-            return |a: &mut [i32; 64], b: &mut [i16], c: usize| {
+            return |a: &mut [i32; 64], b: &mut [u8], c: usize| {
                 // SAFETY: `options.use_neon()` only returns true if neon is supported.
                 unsafe { neon::idct_neon(a, b, c) }
             };
         }
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if options.use_sse2() {
+        // SAFETY: `use_sse2` asked the CPU for SSE2, all that the kernel needs.
+        return |a, b, c| unsafe { sse2::idct(a, b, c) };
     }
     debug!("Using scalar integer IDCT");
     // use generic one
@@ -94,7 +101,7 @@ pub fn choose_idct_4x4_func(options: &DecoderOptions) -> IDCTPtr {
     {
         if options.use_avx2() {
             debug!("Using vector integer IDCT");
-            return |a: &mut [i32; 64], b: &mut [i16], c: usize| {
+            return |a: &mut [i32; 64], b: &mut [u8], c: usize| {
                 // SAFETY: `options.use_avx2()` only returns true if avx2 is supported.
                 unsafe { avx2::idct_avx2_4x4(a, b, c) }
             };
@@ -104,11 +111,16 @@ pub fn choose_idct_4x4_func(options: &DecoderOptions) -> IDCTPtr {
     {
         if options.use_neon() {
             debug!("Using vector integer 4x4 IDCT");
-            return |a: &mut [i32; 64], b: &mut [i16], c: usize| {
+            return |a: &mut [i32; 64], b: &mut [u8], c: usize| {
                 // SAFETY: `options.use_neon()` only returns true if neon is supported.
                 unsafe { neon::idct_neon_4x4(a, b, c) }
             };
         }
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if options.use_sse2() {
+        // SAFETY: `use_sse2` asked the CPU for SSE2, all that the kernel needs.
+        return |a, b, c| unsafe { sse2::idct_4x4(a, b, c) };
     }
 
     scalar::idct4x4
@@ -119,7 +131,7 @@ pub fn choose_idct_1x1_func(options: &DecoderOptions) -> IDCTPtr {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         if options.use_avx2() {
-            return |a: &mut [i32; 64], b: &mut [i16], c: usize| {
+            return |a: &mut [i32; 64], b: &mut [u8], c: usize| {
                 // SAFETY: `options.use_avx2()` only returns true if avx2 is supported.
                 unsafe { avx2::idct_avx2_1x1(a, b, c) }
             };
@@ -128,11 +140,16 @@ pub fn choose_idct_1x1_func(options: &DecoderOptions) -> IDCTPtr {
     #[cfg(target_arch = "aarch64")]
     {
         if options.use_neon() {
-            return |a: &mut [i32; 64], b: &mut [i16], c: usize| {
+            return |a: &mut [i32; 64], b: &mut [u8], c: usize| {
                 // SAFETY: `options.use_neon()` only returns true if neon is supported.
                 unsafe { neon::idct_neon_1x1(a, b, c) }
             };
         }
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if options.use_sse2() {
+        // SAFETY: `use_sse2` asked the CPU for SSE2, all that the kernel needs.
+        return |a, b, c| unsafe { sse2::idct_1x1(a, b, c) };
     }
     idct_int_1x1
 }
@@ -143,16 +160,16 @@ pub fn choose_idct_1x1_func(options: &DecoderOptions) -> IDCTPtr {
 mod tests {
     use super::*;
 
-    fn check_scaled_idct(input: [i32; 64], half: [i16; 16], quarter: [i16; 4], eighth: i16) {
+    fn check_scaled_idct(input: [i32; 64], half: [u8; 16], quarter: [u8; 4], eighth: u8) {
         const STRIDE: usize = 7;
-        let cases: [(usize, IDCTPtr, &[i16]); 3] = [
+        let cases: [(usize, IDCTPtr, &[u8]); 3] = [
             (4, scalar::idct_scaled_4x4, &half),
             (2, scalar::idct_scaled_2x2, &quarter),
             (1, scalar::idct_scaled_1x1, core::slice::from_ref(&eighth)),
         ];
         for (side, transform, expected) in cases {
             let mut coefficients = input;
-            let mut output = vec![-1; (side - 1) * STRIDE + side];
+            let mut output = vec![1; (side - 1) * STRIDE + side];
             transform(&mut coefficients, &mut output, STRIDE);
             assert_eq!(coefficients, input);
             for (index, sample) in output.into_iter().enumerate() {
@@ -161,7 +178,7 @@ mod tests {
                 let value = if column < side {
                     expected[row * side + column]
                 } else {
-                    -1
+                    1
                 };
                 assert_eq!(sample, value, "scale 1/{}, position {index}", 8 / side);
             }
@@ -239,7 +256,7 @@ mod tests {
         check_scaled_idct(input, [128; 16], [128; 4], 128);
     }
 
-    fn check_idct(input: [i32; 64], expected: [i16; 64], reduced: bool) {
+    fn check_idct(input: [i32; 64], expected: [u8; 64], reduced: bool) {
         const STRIDE: usize = 13;
         let mut functions: Vec<(&str, IDCTPtr)> = vec![
             ("scalar", idct_int),
@@ -269,11 +286,11 @@ mod tests {
         }
         for (name, function) in functions {
             let mut coefficients = input;
-            let mut output = [-1; 8 * STRIDE];
+            let mut output = [1; 8 * STRIDE];
             function(&mut coefficients, &mut output, STRIDE);
             for (row, expected) in output.chunks_exact(STRIDE).zip(expected.chunks_exact(8)) {
                 assert_eq!(&row[..8], expected, "{name}");
-                assert_eq!(&row[8..], &[-1; STRIDE - 8], "{name} overwrote padding");
+                assert_eq!(&row[8..], &[1; STRIDE - 8], "{name} overwrote padding");
             }
             if name.ends_with("4x4") {
                 for (index, coefficient) in coefficients.iter().enumerate() {
@@ -368,7 +385,7 @@ mod tests {
         for dc in [-2048, -1024, -1023, -4, -1, 0, 3, 4, 1015, 1016, 1023, 2047] {
             let mut coefficients = [0; 64];
             coefficients[0] = dc;
-            let sample = (((dc + 4) >> 3) + 128).clamp(0, 255) as i16;
+            let sample = (((dc + 4) >> 3) + 128).clamp(0, 255) as u8;
             check_idct(coefficients, [sample; 64], true);
         }
     }
@@ -398,7 +415,7 @@ mod tests {
         for dc in [-76500_i32, -65536, -32769, 32768, 65535, 65536, 76500] {
             let mut coefficients = [0; 64];
             coefficients[0] = dc;
-            let sample = (dc.wrapping_add(1028) >> 3).clamp(0, 255) as i16;
+            let sample = (dc.wrapping_add(1028) >> 3).clamp(0, 255) as u8;
             check_idct(coefficients, [sample; 64], false);
         }
     }
@@ -452,7 +469,7 @@ mod tests {
                     .is_err()
                 );
             }
-            let mut output = [-1; 8 + 7 * 13];
+            let mut output = [99; 8 + 7 * 13];
             function(&mut [0; 64], &mut output, 13);
             for row in 0..8 {
                 assert_eq!(&output[row * 13..row * 13 + 8], &[128; 8]);
@@ -537,7 +554,7 @@ mod tests {
         for idct in v {
             let mut a = [0i32; 64];
             a[..32].copy_from_slice(&A);
-            let mut b = [0i16; 64];
+            let mut b = [0u8; 64];
 
             idct(&mut a, &mut b, 8);
 
@@ -571,7 +588,7 @@ mod tests {
                 let mut a_s = [0i32; 64];
                 a_s[0] = dc;
                 let mut a_v = a_s;
-                let mut out_s = vec![-7i16; stride * 8 + 5];
+                let mut out_s = vec![7u8; stride * 8 + 5];
                 let mut out_v = out_s.clone();
                 idct_int_1x1(&mut a_s, &mut out_s, stride);
                 // SAFETY: options.use_avx2() verified AVX2 support above.
@@ -610,7 +627,7 @@ mod tests {
                 let mut a_s = *b;
                 let mut a_v = *b;
                 let mut a_nz = *b;
-                let mut out_s = vec![-9i16; stride * 8 + 3];
+                let mut out_s = vec![9u8; stride * 8 + 3];
                 let mut out_v = out_s.clone();
                 let mut out_nz = out_s.clone();
                 idct_int(&mut a_s, &mut out_s, stride);
@@ -659,7 +676,7 @@ mod tests {
             for b in &blocks_4x4 {
                 let mut a_s = *b;
                 let mut a_v = *b;
-                let mut out_s = vec![-5i16; stride * 8 + 3];
+                let mut out_s = vec![5u8; stride * 8 + 3];
                 let mut out_v = out_s.clone();
                 scalar::idct4x4(&mut a_s, &mut out_s, stride);
                 // SAFETY: options.use_avx2() verified AVX2 support above.

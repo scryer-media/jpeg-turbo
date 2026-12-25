@@ -135,16 +135,18 @@ pub struct PlaneRows<'a> {
     channel: Channel,
     width: u32,
     rows: Range<u32>,
+    stride: usize,
     samples: &'a [u8],
 }
 
 impl<'a> PlaneRows<'a> {
-    /// The rows as the decoder hands them out. It leaves nothing between two.
+    /// The rows as the decoder hands them out.
     pub(super) fn of_decoder(channel: Channel, from: &ComponentRows<'a>) -> Self {
         Self {
             channel,
             width: from.width as u32,
             rows: rows_of(from),
+            stride: from.stride,
             samples: from.samples,
         }
     }
@@ -169,10 +171,11 @@ impl<'a> PlaneRows<'a> {
     }
 
     /// The bytes from the start of one row to that of the next in
-    /// [`Self::samples`].
+    /// [`Self::samples`]. It may be more than [`Self::width`], and then the
+    /// bytes between two rows mean nothing. It may differ between components.
     #[must_use]
     pub fn stride(&self) -> usize {
-        self.width as usize
+        self.stride
     }
 
     /// The samples of all the rows from left to right, [`Self::stride`] bytes
@@ -204,14 +207,18 @@ pub(super) struct Waiting {
 }
 
 impl Waiting {
-    /// Copies the rows. It is false when there is no memory for them.
+    /// Copies the rows, without what is between them. It is false when there is
+    /// no memory for them.
     #[must_use]
     pub(super) fn keep(&mut self, from: &ComponentRows<'_>) -> bool {
         self.samples.clear();
-        if self.samples.try_reserve_exact(from.samples.len()).is_err() {
+        let len = from.width * from.rows;
+        if self.samples.try_reserve_exact(len).is_err() {
             return false;
         }
-        self.samples.extend_from_slice(from.samples);
+        for row in from.samples.chunks(from.stride).take(from.rows) {
+            self.samples.extend_from_slice(&row[..from.width]);
+        }
         self.width = from.width as u32;
         self.rows = rows_of(from);
         true
@@ -222,6 +229,7 @@ impl Waiting {
             channel,
             width: self.width,
             rows: self.rows.clone(),
+            stride: self.width as usize,
             samples: &self.samples,
         }
     }

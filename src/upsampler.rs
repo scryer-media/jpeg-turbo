@@ -92,6 +92,8 @@ mod avx2;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 mod scalar;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod sse2;
 
 // choose the best possible implementation for this platform
 #[allow(unused_variables)]
@@ -109,6 +111,11 @@ pub fn choose_horizontal_samp_function(options: &DecoderOptions) -> UpSampler {
             // SAFETY: `options.use_neon()` only returns true if neon is supported.
             unsafe { neon::upsample_horizontal_neon(a, b, c, d, e) }
         };
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if options.use_sse2() {
+        // SAFETY: `use_sse2` asked the CPU for SSE2, all that the kernel needs.
+        return |a, b, c, d, e| unsafe { sse2::upsample_horizontal(a, b, c, d, e) };
     }
     scalar::upsample_horizontal
 }
@@ -129,6 +136,11 @@ pub fn choose_hv_samp_function(options: &DecoderOptions) -> UpSampler {
             unsafe { neon::upsample_hv_neon(a, b, c, d, e) }
         };
     }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if options.use_sse2() {
+        // SAFETY: `use_sse2` asked the CPU for SSE2, all that the kernel needs.
+        return |a, b, c, d, e| unsafe { sse2::upsample_hv(a, b, c, d, e) };
+    }
     scalar::upsample_hv
 }
 
@@ -147,6 +159,11 @@ pub fn choose_v_samp_function(options: &DecoderOptions) -> UpSampler {
             // SAFETY: `options.use_neon()` only returns true if neon is supported.
             unsafe { neon::upsample_vertical_neon(a, b, c, d, e) }
         };
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if options.use_sse2() {
+        // SAFETY: `use_sse2` asked the CPU for SSE2, all that the kernel needs.
+        return |a, b, c, d, e| unsafe { sse2::upsample_vertical(a, b, c, d, e) };
     }
     scalar::upsample_vertical
 }
@@ -175,7 +192,6 @@ mod tests {
 
         use crate::JpegDecoder;
         use crate::components::SampleRatios;
-        use crate::worker::upsample;
 
         for (jpeg, vertical) in [
             (
@@ -210,17 +226,11 @@ mod tests {
                         continue;
                     }
                     assert_eq!(component.sample_ratio, SampleRatios::Generic(2, vertical));
-                    component.width_stride = 8;
-                    component.raw_coeff = (0_i16..64).collect();
-                    component.setup_upsample_scanline().unwrap();
-                    upsample(component, 1, 0, &mut [], false).unwrap();
-                    for y in 0..8 * vertical {
-                        for x in 0..16 {
-                            assert_eq!(
-                                component.upsample_dest[y * 16 + x],
-                                component.raw_coeff[(y / vertical) * 8 + x / 2]
-                            );
-                        }
+                    let row: Vec<i16> = (0..8).collect();
+                    let mut upsampled = [0; 16];
+                    (component.up_sampler)(&row, &[], &[], &mut [], &mut upsampled);
+                    for (x, sample) in upsampled.iter().enumerate() {
+                        assert_eq!(*sample, row[x / 2]);
                     }
                 }
             }

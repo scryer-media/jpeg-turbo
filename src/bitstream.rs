@@ -49,15 +49,19 @@
 
 use std::sync::Arc;
 
+use crate::bit_window::{BitWindow, CLEAR_BYTES, has_ff_byte};
 use crate::bytestream::{ZByteIoError, ZByteReaderTrait, ZReader};
 use crate::log::warn;
 
-use crate::decoder::EntropyTables;
+use crate::decoder::{AcBlocks, EntropyTables};
 use crate::errors::DecodeErrors;
-use crate::huffman::{HUFF_LOOKAHEAD, HuffmanTable};
+use crate::huffman::{HUFF_LOOKAHEAD, HuffmanTable, STEP_LOOKAHEAD};
 use crate::marker::Marker;
 use crate::mcu::DCT_BLOCK;
 use crate::misc::UN_ZIGZAG;
+use crate::nonzero::{last_of, nonzero_mask};
+
+const BAD_CODE: &str = "Bad Huffman Code Corrupt JPEG";
 
 macro_rules! decode_huff {
     ($stream:tt,$symbol:tt,$table:tt) => {
@@ -87,7 +91,7 @@ macro_rules! decode_huff {
 
             if code_length == 17{
                 if $stream.strict || !$stream.baseline {
-                    return Err(DecodeErrors::FormatStatic("Bad Huffman Code Corrupt JPEG"));
+                    return Err(DecodeErrors::FormatStatic(BAD_CODE));
                 }
                 // A failed canonical search consumes 17 bits and substitutes
                 // zero: a DC difference of zero, or an AC end-of-block.
@@ -376,7 +380,7 @@ impl BitStream {
                 pos += 1;
                 last_nz = pos;
             } else {
-                symbol = ac_table.lookup[symbol as usize];
+                symbol = i32::from(ac_table.lookup[symbol as usize]);
                 decode_huff!(self, symbol, ac_table);
 
                 r = symbol >> 4;
@@ -446,7 +450,7 @@ impl BitStream {
         }
         // look a head HUFF_LOOKAHEAD bits into the bitstream
         symbol = self.peek_bits::<HUFF_LOOKAHEAD>();
-        symbol = dc_table.lookup[symbol as usize];
+        symbol = i32::from(dc_table.lookup[symbol as usize]);
 
         decode_huff!(self, symbol, dc_table);
 
@@ -477,7 +481,7 @@ impl BitStream {
         }
         // look a head HUFF_LOOKAHEAD bits into the bitstream
         symbol = self.peek_bits::<HUFF_LOOKAHEAD>();
-        symbol = dc_table.lookup[symbol as usize];
+        symbol = i32::from(dc_table.lookup[symbol as usize]);
 
         decode_huff!(self, symbol, dc_table);
 
@@ -584,6 +588,25 @@ impl BitStream {
         // leave this local bitstream changed; the caller drops it and retries
         // from the decoder's scan checkpoint.
         let minimum_bits = (usize::BITS - 7) as u8;
+        if minimum_bits == 57 && self.bits_left < minimum_bits {
+            // The same bytes at once, if there is no 0xFF among them.
+            let next = reader.window().first_chunk::<8>();
+            if let Some(next) = next.map(|next| u64::from_be_bytes(*next))
+                && !has_ff_byte(next)
+            {
+                let count = (64 - self.bits_left) / 8;
+                reader.take_window(usize::from(count))?;
+                self.aligned_buffer = if self.bits_left == 0 {
+                    next
+                } else {
+                    self.buffer << (64 - self.bits_left) | next >> self.bits_left
+                };
+                self.bits_left += count * 8;
+                self.buffer = self.aligned_buffer >> (64 - self.bits_left);
+                self.aligned_buffer = self.buffer << (64 - self.bits_left);
+                return Ok(());
+            }
+        }
         while self.bits_left < minimum_bits {
             if !self.refill_byte::<T, true>(reader)? {
                 break;
@@ -606,11 +629,11 @@ impl BitStream {
         if self.bits_left < 8 {
             self.refill_progressive_dc(reader)?;
         }
-        let mut entry = table.lookup[self.peek_bits::<HUFF_LOOKAHEAD>() as usize];
+        let mut entry = i32::from(table.lookup[self.peek_bits::<HUFF_LOOKAHEAD>() as usize]);
         let mut length = entry >> HUFF_LOOKAHEAD;
         if length > 8 && self.bits_left < HUFF_LOOKAHEAD {
             self.refill_progressive_dc(reader)?;
-            entry = table.lookup[self.peek_bits::<HUFF_LOOKAHEAD>() as usize];
+            entry = i32::from(table.lookup[self.peek_bits::<HUFF_LOOKAHEAD>() as usize]);
             length = entry >> HUFF_LOOKAHEAD;
         }
         let mut symbol = entry & ((1 << HUFF_LOOKAHEAD) - 1);
@@ -631,7 +654,7 @@ impl BitStream {
             }
             if length == 17 {
                 if self.strict {
-                    return Err(DecodeErrors::FormatStatic("Bad Huffman Code Corrupt JPEG"));
+                    return Err(DecodeErrors::FormatStatic(BAD_CODE));
                 }
                 symbol = 0;
             }
@@ -694,17 +717,17 @@ impl BitStream {
     }
     #[inline(always)]
     pub(crate) fn get_dc_ac_tables(
-        tables: &mut EntropyTables,
+        tables: &EntropyTables,
         dc_pos: usize,
         ac_pos: usize,
-    ) -> Result<(&mut Arc<HuffmanTable>, &mut Arc<HuffmanTable>), DecodeErrors> {
+    ) -> Result<(&HuffmanTable, &HuffmanTable), DecodeErrors> {
         let dc_table = tables
             .dc_huffman
-            .get_mut(dc_pos)
+            .get(dc_pos)
             .ok_or_else(|| {
                 DecodeErrors::Format(format!("No huffman table for DC component: {dc_pos}"))
             })?
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| {
                 DecodeErrors::Format(format!(
                     "DC Huffman table at index {dc_pos} not initialized"
@@ -713,11 +736,11 @@ impl BitStream {
 
         let ac_table = tables
             .ac_huffman
-            .get_mut(ac_pos)
+            .get(ac_pos)
             .ok_or_else(|| {
                 DecodeErrors::Format(format!("No huffman table for AC component: {ac_pos}"))
             })?
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| {
                 DecodeErrors::Format(format!(
                     "AC Huffman table at index {ac_pos} not initialized"
@@ -1008,6 +1031,397 @@ impl BitStream {
         Ok(true)
     }
 
+    /// Decodes a block of a baseline scan from the bytes that the reader holds
+    /// in memory.
+    ///
+    /// Returns what [`decode_mcu_block_from_reader`](Self::decode_mcu_block_from_reader)
+    /// does, which goes on where those bytes run out or a marker comes.
+    ///
+    /// `KEEP` is for a block that is not all zeros: places that the data does
+    /// not mention stay as they are.
+    #[inline(always)]
+    pub(crate) fn decode_mcu_block_fast<const KEEP: bool, T: ZByteReaderTrait>(
+        &mut self,
+        reader: &mut ZReader<T>,
+        dc_table: &HuffmanTable,
+        ac_table: &HuffmanTable,
+        qt_table: &[i32; DCT_BLOCK],
+        block: &mut [i32; 64],
+        dc_prediction: &mut i32,
+    ) -> i32 {
+        if self.skip_mcu || !self.is_undisturbed() {
+            return -1;
+        }
+        let bytes = reader.window();
+        let (Some(ac_steps), CLEAR_BYTES..) = (&ac_table.steps, bytes.len()) else {
+            return self.decode_mcu_block_from_reader(
+                reader,
+                dc_table,
+                ac_table,
+                qt_table,
+                block,
+                dc_prediction,
+            );
+        };
+        let mut window = BitWindow::new(bytes, self.aligned_buffer, u32::from(self.bits_left));
+        let first_prediction = *dc_prediction;
+
+        macro_rules! leave {
+            ($code:expr) => {{
+                let end = window.finish();
+                if end.0 + CLEAR_BYTES > bytes.len() {
+                    // The reader's own way to refill may have met the end of
+                    // the data in this block, which is of note: it goes back
+                    // to the start. The coefficients so far come again.
+                    *dc_prediction = first_prediction;
+                    return self.decode_mcu_block_from_reader(
+                        reader,
+                        dc_table,
+                        ac_table,
+                        qt_table,
+                        block,
+                        dc_prediction,
+                    );
+                }
+                return if self.go_on_from(reader, end).is_ok() {
+                    $code
+                } else {
+                    -101
+                };
+            }};
+        }
+
+        if !window.refill() {
+            leave!(-1);
+        }
+        let step = dc_table.step(window.bits());
+        // A size over 15 looks like a run.
+        if !step.is_known() || step.run() != 0 {
+            leave!(-1);
+        }
+        *dc_prediction = dc_prediction.wrapping_add(step.value(window.bits()));
+        window.drop_bits(step.length());
+        block[0] = dc_prediction.wrapping_mul(qt_table[0]);
+
+        let mut pos = 1;
+        // Where the zeros that end the block start.
+        let end = loop {
+            if window.held() < u32::from(STEP_LOOKAHEAD) && !window.refill() {
+                leave!(-(pos as i32 + 200));
+            }
+            let steps = ac_steps[window.next_index()];
+            let after = pos + steps.places();
+            if !steps.is_single() && after + usize::from(steps.ends_block()) <= 64 {
+                let (first, first_value) = steps.first();
+                let (second, second_value) = steps.second();
+                let first = UN_ZIGZAG[(pos + first) & 63] & 63;
+                let second = UN_ZIGZAG[(pos + second) & 63] & 63;
+                // An end alone comes with a zero for the next place.
+                if !KEEP || steps.places() != 0 {
+                    block[first] = first_value.wrapping_mul(qt_table[first]);
+                    block[second] = second_value.wrapping_mul(qt_table[second]);
+                }
+                window.drop_bits(steps.length());
+                pos = after;
+                if steps.ends_block() {
+                    break pos;
+                }
+                continue;
+            }
+            if pos >= 64 {
+                break 64;
+            }
+            if window.held() < 32 && !window.refill() {
+                leave!(-(pos as i32 + 200));
+            }
+            let mut step = steps.single();
+            if !steps.is_single() || !step.is_known() {
+                step = ac_table.first_step(window.bits());
+                if !step.is_known() {
+                    leave!(-(pos as i32 + 200));
+                }
+            }
+            let value = step.value(window.bits());
+            if step.size() != 0 {
+                pos += step.run();
+                if self.strict && pos > 63 {
+                    leave!(-100);
+                }
+                let place = UN_ZIGZAG[pos] & 63;
+                block[place] = value.wrapping_mul(qt_table[place]);
+                pos += 1;
+            }
+            window.drop_bits(step.length());
+            if step.size() == 0 {
+                if step.run() != 15 {
+                    break pos;
+                }
+                pos += 16;
+            }
+        };
+        leave!(end as i32)
+    }
+
+    /// Whether the next bits are data that has been read or is still to come,
+    /// without a marker met or the end reached.
+    #[inline(always)]
+    fn is_undisturbed(&self) -> bool {
+        self.marker.is_none()
+            && !self.seen_eoi
+            && self.overread_by == 0
+            && self.marker_bits.is_none()
+    }
+
+    /// Takes over where a [`BitWindow`] on the bytes of `reader` finished.
+    #[inline(always)]
+    fn go_on_from<T: ZByteReaderTrait>(
+        &mut self,
+        reader: &mut ZReader<T>,
+        (taken, bits, held): (usize, u64, u32),
+    ) -> Result<(), ZByteIoError> {
+        self.bits_left = held as u8;
+        self.aligned_buffer = bits;
+        self.buffer = if held == 0 { 0 } else { bits >> (64 - held) };
+        reader.take_window(taken)
+    }
+
+    /// Decodes blocks of an AC scan, from the first of `blocks` on, for as long
+    /// as the bytes that `reader` holds in memory have no marker in a block.
+    /// Returns how many.
+    ///
+    /// The first scan of a band and those that refine it differ in `REFINE`.
+    pub(crate) fn decode_ac_blocks<const REFINE: bool, T: ZByteReaderTrait>(
+        &mut self,
+        reader: &mut ZReader<T>,
+        table: &HuffmanTable,
+        blocks: AcBlocks<'_>,
+    ) -> Result<usize, DecodeErrors> {
+        if !self.is_undisturbed() {
+            return Ok(0);
+        }
+        let mut window = BitWindow::new(
+            reader.window(),
+            self.aligned_buffer,
+            u32::from(self.bits_left),
+        );
+        let mut done = 0;
+        let result = match blocks {
+            AcBlocks::Kept(blocks, last) => {
+                blocks.iter_mut().zip(last).try_for_each(|(block, last)| {
+                    done += 1;
+                    if !REFINE && self.eob_run > 0 {
+                        self.eob_run -= 1;
+                        return Ok(());
+                    }
+                    // Bit 0 stands for whatever else is in the block.
+                    let mut nonzero = match *last {
+                        0 => 0,
+                        last if REFINE => nonzero_mask(block, last),
+                        _ => 1,
+                    };
+                    let result =
+                        self.decode_ac_block::<REFINE, _>(&mut window, table, block, &mut nonzero);
+                    *last = (*last).max(last_of(nonzero));
+                    result
+                })
+            }
+            AcBlocks::Map(nonzero) => nonzero.iter_mut().try_for_each(|nonzero| {
+                done += 1;
+                self.decode_ac_block::<REFINE, _>(&mut window, table, &mut Dropped, nonzero)
+            }),
+        };
+        // No block came near a marker or the end, so that the reader's own way
+        // to refill has not met it either. How many zeros follow data that is cut short depends on where
+        // `refill` reads four bytes at once.
+        let missing = window.round_to_words();
+        let end = window.finish();
+        self.go_on_from(reader, end)?;
+        for _ in 0..missing {
+            if !self.refill_byte::<T, false>(reader)? {
+                break;
+            }
+            self.aligned_buffer = self.buffer << (64 - self.bits_left);
+        }
+        match result {
+            Ok(()) => Ok(done),
+            Err(Stop::BeforeBlock) => Ok(done - 1),
+            Err(Stop::Error(error)) => Err(error),
+        }
+    }
+
+    #[inline(always)]
+    fn decode_ac_block<const REFINE: bool, B: AcBlock>(
+        &mut self,
+        window: &mut BitWindow<'_>,
+        table: &HuffmanTable,
+        block: &mut B,
+        nonzero: &mut u64,
+    ) -> Result<(), Stop> {
+        if !REFINE && self.eob_run > 0 {
+            self.eob_run -= 1;
+            return Ok(());
+        }
+        let start = (window.keep(), *nonzero, self.eob_run);
+        // A coefficient that a refining scan adds was zero before. That is so
+        // in a first scan too, if there is none in the block.
+        let kept = (!REFINE && *nonzero != 0).then_some(*block);
+        let result = if REFINE {
+            self.refine_ac_block(window, table, block, nonzero)
+        } else {
+            let result = self.decode_first_ac_block(window, table, block, nonzero);
+            window.stays_clear();
+            result
+        };
+        if window.is_short() {
+            match kept {
+                Some(kept) => *block = kept,
+                None => block.clear(*nonzero & !start.1),
+            }
+            (*window, *nonzero, self.eob_run) = start;
+            return Err(Stop::BeforeBlock);
+        }
+        result.map_err(Stop::Error)
+    }
+
+    /// What [`decode_mcu_ac_first`](Self::decode_mcu_ac_first) does, from a
+    /// window.
+    #[inline(always)]
+    fn decode_first_ac_block<B: AcBlock>(
+        &mut self,
+        window: &mut BitWindow<'_>,
+        table: &HuffmanTable,
+        block: &mut B,
+        nonzero: &mut u64,
+    ) -> Result<(), DecodeErrors> {
+        let Some(fast_ac) = &table.ac_lookup else {
+            return Err(DecodeErrors::FormatStatic(BAD_CODE));
+        };
+        let bit = self.successive_low_mask;
+        let end = usize::from(self.spec_end);
+        let mut k = usize::from(self.spec_start);
+        while k <= end {
+            if window.held() < 32 {
+                window.refill_or_pad();
+            }
+            let index = (window.bits() >> (64 - HUFF_LOOKAHEAD)) as usize;
+            let short = fast_ac[index];
+            if short != 0 {
+                k += (short >> 4 & 15) as usize;
+                window.drop_bits((short & 15) as u32);
+                let value = (short >> 8).wrapping_mul(bit);
+                store_masked(block, nonzero, self.ac_position(k)?, value);
+                k += 1;
+                continue;
+            }
+            let step = table.first_step(window.bits());
+            if !step.is_known() {
+                return Err(DecodeErrors::FormatStatic(BAD_CODE));
+            }
+            if step.size() != 0 {
+                k += step.run();
+                let value = (step.value(window.bits()) as i16).wrapping_mul(bit);
+                window.drop_bits(step.length());
+                store_masked(block, nonzero, self.ac_position(k)?, value);
+                k += 1;
+            } else {
+                window.drop_bits(step.length());
+                if step.run() != 15 {
+                    let run = step.run() as u32;
+                    self.eob_run = (1 << run) + window.take_bits(run) as i32 - 1;
+                    break;
+                }
+                k += 16;
+            }
+        }
+        Ok(())
+    }
+
+    /// What [`decode_mcu_ac_refine`](Self::decode_mcu_ac_refine) does, from a
+    /// window. If that [is short](BitWindow::is_short) in the end, coefficients
+    /// have been added at most.
+    #[inline(always)]
+    fn refine_ac_block<B: AcBlock>(
+        &mut self,
+        window: &mut BitWindow<'_>,
+        table: &HuffmanTable,
+        block: &mut B,
+        nonzero: &mut u64,
+    ) -> Result<(), DecodeErrors> {
+        let bit = self.successive_low_mask;
+        let mut k = u32::from(self.spec_start);
+        let end = u32::from(self.spec_end);
+        // The coefficients that were there before each have a correction bit in
+        // the data, in their order, spread between the codes. They are applied
+        // together at the end.
+        let mut corrections =
+            Corrections::new(*nonzero & band_mask(self.spec_start, self.spec_end));
+        // The places for coefficients to come, from `k` on.
+        let mut zeros = !*nonzero & band_mask(self.spec_start, self.spec_end);
+        if self.eob_run == 0 {
+            while k <= end {
+                if window.held() < 32 {
+                    window.refill_or_pad();
+                }
+                let mut entry =
+                    u32::from(table.lookup[(window.bits() >> (64 - HUFF_LOOKAHEAD)) as usize]);
+                if entry >> HUFF_LOOKAHEAD > u32::from(HUFF_LOOKAHEAD) {
+                    let step = table.first_step(window.bits());
+                    if !step.is_known() {
+                        if window.stays_clear() {
+                            corrections.apply(block, bit);
+                        }
+                        return Err(DecodeErrors::FormatStatic(BAD_CODE));
+                    }
+                    entry = (step.length() - step.size()) << HUFF_LOOKAHEAD
+                        | (step.run() as u32) << 4
+                        | step.size();
+                }
+                window.drop_bits(entry >> HUFF_LOOKAHEAD);
+                let (run, size) = (entry >> 4 & 15, entry & 15);
+                let mut value = 0;
+                if size != 0 {
+                    if size != 1 {
+                        warn!("Bad Huffman code, corrupt JPEG?");
+                    }
+                    value = if window.take_bits(1) != 0 { bit } else { -bit };
+                } else if run != 15 {
+                    self.eob_run = (1 << run) + window.take_bits(run) as i32;
+                    break;
+                }
+                zeros = without_lowest(zeros, run);
+                if zeros == 0 {
+                    // Fewer than `run` zeros are left: the coefficient takes the
+                    // last place, whatever is there.
+                    corrections.read_rest(window);
+                    if !window.stays_clear() {
+                        return Ok(());
+                    }
+                    corrections.apply(block, bit);
+                    if value != 0 {
+                        store_masked(block, nonzero, end as usize, value);
+                    }
+                    return Ok(());
+                }
+                // Past `run` zeros; the others up to there are corrected.
+                let place = zeros.trailing_zeros();
+                zeros &= zeros - 1;
+                corrections.read(window, place - k - run);
+                if value != 0 {
+                    store_masked(block, nonzero, place as usize, value);
+                }
+                k = place + 1;
+            }
+        }
+        if self.eob_run > 0 {
+            corrections.read_rest(window);
+            self.eob_run -= 1;
+        }
+        if window.stays_clear() {
+            corrections.apply(block, bit);
+        }
+        Ok(())
+    }
+
     #[allow(
         clippy::many_single_char_names,
         clippy::cast_possible_truncation,
@@ -1019,11 +1433,11 @@ impl BitStream {
     /// fall back to `decode_mcu_block`, or `<= -2` to resume AC decoding via
     /// `decode_mcu_block_resume_ac`.
     #[inline(never)]
-    pub(crate) fn decode_mcu_block_fast<T>(
+    fn decode_mcu_block_from_reader<T>(
         &mut self,
         reader: &mut ZReader<T>,
-        dc_table: &mut Arc<HuffmanTable>,
-        ac_table: &mut Arc<HuffmanTable>,
+        dc_table: &HuffmanTable,
+        ac_table: &HuffmanTable,
         qt_table: &[i32; DCT_BLOCK],
         block: &mut [i32; 64],
         dc_prediction: &mut i32,
@@ -1161,7 +1575,7 @@ impl BitStream {
         }
 
         let dc_idx = (aligned_buffer >> (64 - HUFF_LOOKAHEAD)) as usize;
-        let dc_entry = dc_table.lookup[dc_idx];
+        let dc_entry = i32::from(dc_table.lookup[dc_idx]);
         let mut dc_len = dc_entry >> HUFF_LOOKAHEAD;
         let mut dc_sym = dc_entry & ((1 << HUFF_LOOKAHEAD) - 1);
         if dc_len > i32::from(HUFF_LOOKAHEAD) {
@@ -1230,7 +1644,7 @@ impl BitStream {
                     refill_32!(pos);
                 }
                 let idx = (aligned_buffer >> (64 - HUFF_LOOKAHEAD)) as usize;
-                let entry = ac_table.lookup[idx];
+                let entry = i32::from(ac_table.lookup[idx]);
                 let mut code_length = entry >> HUFF_LOOKAHEAD;
                 let mut symbol = entry & ((1 << HUFF_LOOKAHEAD) - 1);
                 if code_length > i32::from(HUFF_LOOKAHEAD) {
@@ -1291,7 +1705,7 @@ impl BitStream {
     pub(crate) fn decode_mcu_block_resume_ac<T>(
         &mut self,
         reader: &mut ZReader<T>,
-        ac_table: &mut Arc<HuffmanTable>,
+        ac_table: &HuffmanTable,
         qt_table: &[i32; DCT_BLOCK],
         block: &mut [i32; 64],
         code: i32,
@@ -1337,8 +1751,8 @@ impl BitStream {
     pub(crate) fn decode_mcu_block<T>(
         &mut self,
         reader: &mut ZReader<T>,
-        dc_table: &mut Arc<HuffmanTable>,
-        ac_table: &mut Arc<HuffmanTable>,
+        dc_table: &HuffmanTable,
+        ac_table: &HuffmanTable,
         qt_table: &[i32; DCT_BLOCK],
         block: &mut [i32; 64],
         dc_prediction: &mut i32,
@@ -1349,8 +1763,14 @@ impl BitStream {
         if self.skip_mcu {
             return Ok(0);
         }
-        let fast =
-            self.decode_mcu_block_fast(reader, dc_table, ac_table, qt_table, block, dc_prediction);
+        let fast = self.decode_mcu_block_fast::<true, _>(
+            reader,
+            dc_table,
+            ac_table,
+            qt_table,
+            block,
+            dc_prediction,
+        );
         if fast >= 0 {
             return Ok(fast as u16);
         }
@@ -1367,8 +1787,8 @@ impl BitStream {
     pub(crate) fn discard_mcu_block<T>(
         &mut self,
         reader: &mut ZReader<T>,
-        dc_table: &mut Arc<HuffmanTable>,
-        ac_table: &mut Arc<HuffmanTable>,
+        dc_table: &HuffmanTable,
+        ac_table: &HuffmanTable,
     ) -> Result<u16, DecodeErrors>
     where
         T: ZByteReaderTrait,
@@ -1393,7 +1813,7 @@ impl BitStream {
             self.refill(reader)?;
             symbol = self.peek_bits::<HUFF_LOOKAHEAD>();
             fast_ac = ac_lookup[symbol as usize];
-            symbol = ac_table.lookup[symbol as usize];
+            symbol = i32::from(ac_table.lookup[symbol as usize]);
 
             if fast_ac != 0 {
                 //  FAST AC path
@@ -1432,7 +1852,7 @@ impl BitStream {
     pub(crate) fn decode_prog_dc_first<T>(
         &mut self,
         reader: &mut ZReader<T>,
-        dc_table: &mut Arc<HuffmanTable>,
+        dc_table: &HuffmanTable,
         block: &mut i16,
         dc_prediction: &mut i32,
         suspend_at_eof: bool,
@@ -1470,17 +1890,35 @@ impl BitStream {
             }
         }
 
-        if self.get_bit() == 1 {
-            *block = block.wrapping_add(self.successive_low_mask);
-        }
+        let bit = self.get_bit() == 1;
+        self.refine_dc(block, bit);
 
         Ok(())
+    }
+
+    /// Adds the next bit of a DC coefficient.
+    #[inline(always)]
+    pub(crate) fn refine_dc(&self, value: &mut i16, bit: bool) {
+        *value = value.wrapping_add(self.successive_low_mask * i16::from(bit));
+    }
+
+    /// The next `count` bits from the top down, if so many are held, and there
+    /// was no marker and no end of the data.
+    #[inline(always)]
+    pub(crate) fn take_held_bits(&mut self, count: usize) -> Option<u64> {
+        if count >= 64 || count > usize::from(self.bits_left) || !self.is_undisturbed() {
+            return None;
+        }
+        let bits = self.aligned_buffer;
+        self.aligned_buffer <<= count;
+        self.bits_left -= count as u8;
+        Some(bits)
     }
 
     pub(crate) fn decode_mcu_ac_first<T>(
         &mut self,
         reader: &mut ZReader<T>,
-        ac_table: &mut Arc<HuffmanTable>,
+        ac_table: &HuffmanTable,
         block: &mut [i16; 64],
         nonzero: &mut u64,
     ) -> Result<(), DecodeErrors>
@@ -1500,13 +1938,13 @@ impl BitStream {
 
             symbol = self.peek_bits::<HUFF_LOOKAHEAD>();
             fac = fast_ac[symbol as usize];
-            symbol = ac_table.lookup[symbol as usize];
+            symbol = i32::from(ac_table.lookup[symbol as usize]);
 
             if fac != 0 {
                 // fast ac path
                 k += ((fac >> 4) & 15) as usize; // run
                 let value = (fac >> 8).wrapping_mul(bit);
-                store_coefficient(block, nonzero, self.ac_position(k)?, value);
+                store_masked(block, nonzero, self.ac_position(k)?, value);
                 self.drop_bits_unpadded((fac & 15) as u8);
                 k += 1;
             } else {
@@ -1520,7 +1958,7 @@ impl BitStream {
                     r = self.get_bits_unpadded(symbol as u8);
                     symbol = huff_extend(r, symbol);
                     let value = (symbol as i16).wrapping_mul(bit);
-                    store_coefficient(block, nonzero, self.ac_position(k)?, value);
+                    store_masked(block, nonzero, self.ac_position(k)?, value);
                     k += 1;
                 } else {
                     if r != 15 {
@@ -1544,7 +1982,7 @@ impl BitStream {
     pub(crate) fn decode_mcu_ac_refine<T>(
         &mut self,
         reader: &mut ZReader<T>,
-        table: &mut Arc<HuffmanTable>,
+        table: &HuffmanTable,
         block: &mut [i16; 64],
         nonzero: &mut u64,
     ) -> Result<bool, DecodeErrors>
@@ -1562,7 +2000,7 @@ impl BitStream {
                 self.refill(reader)?;
 
                 symbol = self.peek_bits::<HUFF_LOOKAHEAD>();
-                symbol = table.lookup[symbol as usize];
+                symbol = i32::from(table.lookup[symbol as usize]);
 
                 decode_huff!(self, symbol, table, drop_bits_unpadded);
 
@@ -1640,7 +2078,7 @@ impl BitStream {
 
                 if symbol != 0 {
                     // output new non-zero coefficient.
-                    store_coefficient(block, nonzero, k as usize, symbol as i16);
+                    store_masked(block, nonzero, k as usize, symbol as i16);
                 }
 
                 k += 1;
@@ -1706,14 +2144,6 @@ impl BitStream {
     }
 }
 
-/// Store an AC coefficient at zigzag index `k`, keeping the block's non-zero mask in step.
-#[inline(always)]
-fn store_coefficient(block: &mut [i16; 64], nonzero: &mut u64, k: usize, value: i16) {
-    let k = k & 63;
-    block[UN_ZIGZAG[k] & 63] = value;
-    *nonzero = (*nonzero & !(1 << k)) | (u64::from(value != 0) << k);
-}
-
 /// Apply a set correction bit to the non-zero coefficient at zigzag index `k`, unless an
 /// earlier (corrupt) scan already set that bit.
 #[inline(always)]
@@ -1726,6 +2156,144 @@ fn correct_coefficient(block: &mut [i16; 64], k: usize, bit: i16) {
             coefficient.wrapping_sub(bit)
         };
     }
+}
+
+/// `bits` without the lowest `count` of those that are set.
+#[inline(always)]
+fn without_lowest(mut bits: u64, count: u32) -> u64 {
+    // Few are the rule, and a branch on how many is badly predicted.
+    for index in 0..2 {
+        let fewer = bits & bits.wrapping_sub(1);
+        bits = core::hint::select_unpredictable(index < count, fewer, bits);
+    }
+    for _ in 2..count {
+        bits &= bits.wrapping_sub(1);
+    }
+    bits
+}
+
+/// The correction bits of a block.
+struct Corrections {
+    /// The coefficients that get one, none of which is zero.
+    pending: u64,
+    /// Those read, the last one lowest.
+    bits: u64,
+    count: u32,
+}
+
+impl Corrections {
+    #[inline(always)]
+    const fn new(pending: u64) -> Self {
+        Self {
+            pending,
+            bits: 0,
+            count: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn read(&mut self, window: &mut BitWindow<'_>, mut count: u32) {
+        while count > window.held() {
+            count -= window.held();
+            self.read_held(window, window.held());
+            window.refill_or_pad();
+        }
+        self.read_held(window, count);
+    }
+
+    /// At most 63 at once.
+    #[inline(always)]
+    fn read_held(&mut self, window: &mut BitWindow<'_>, count: u32) {
+        self.bits = self.bits << count | window.bits() >> 1 >> (63 - count);
+        self.count += count;
+        window.drop_bits(count);
+    }
+
+    #[inline(always)]
+    fn read_rest(&mut self, window: &mut BitWindow<'_>) {
+        self.read(window, self.pending.count_ones() - self.count);
+    }
+
+    #[inline(always)]
+    fn apply<B: AcBlock>(&self, block: &mut B, bit: i16) {
+        if self.count != 0 {
+            block.correct(
+                self.pending,
+                self.count,
+                self.bits << (64 - self.count),
+                bit,
+            );
+        }
+    }
+}
+
+/// Why [`BitStream::decode_ac_blocks`] went no further.
+enum Stop {
+    /// The block needs more than is in memory before a marker.
+    BeforeBlock,
+    Error(DecodeErrors),
+}
+
+/// Where the values of a block in an AC scan go.
+trait AcBlock: Copy {
+    fn store(&mut self, k: usize, value: i16);
+
+    /// Applies the first `count` of `corrections` to the first coefficients in
+    /// `pending`.
+    fn correct(&mut self, pending: u64, count: u32, corrections: u64, bit: i16);
+
+    /// Sets the coefficients in `places` to zero.
+    fn clear(&mut self, places: u64);
+}
+
+impl AcBlock for [i16; 64] {
+    #[inline(always)]
+    fn store(&mut self, k: usize, value: i16) {
+        self[UN_ZIGZAG[k & 63] & 63] = value;
+    }
+
+    #[inline(always)]
+    fn correct(&mut self, mut pending: u64, count: u32, mut corrections: u64, bit: i16) {
+        for _ in 0..count {
+            let coefficient = &mut self[UN_ZIGZAG[pending.trailing_zeros() as usize & 63] & 63];
+            let old = *coefficient;
+            let step = if old > 0 { bit } else { bit.wrapping_neg() };
+            let is_set = corrections >> 63 != 0 && old & bit == 0;
+            *coefficient = old.wrapping_add(if is_set { step } else { 0 });
+            corrections <<= 1;
+            pending &= pending - 1;
+        }
+    }
+
+    fn clear(&mut self, mut places: u64) {
+        while places != 0 {
+            self.store(places.trailing_zeros() as usize, 0);
+            places &= places - 1;
+        }
+    }
+}
+
+/// No values are kept.
+#[derive(Clone, Copy)]
+struct Dropped;
+
+impl AcBlock for Dropped {
+    #[inline(always)]
+    fn store(&mut self, _: usize, _: i16) {}
+
+    #[inline(always)]
+    fn correct(&mut self, _: u64, _: u32, _: u64, _: i16) {}
+
+    #[inline(always)]
+    fn clear(&mut self, _: u64) {}
+}
+
+/// Stores an AC coefficient at zigzag index `k` and keeps the mask in step.
+#[inline(always)]
+fn store_masked<B: AcBlock>(block: &mut B, nonzero: &mut u64, k: usize, value: i16) {
+    let k = k & 63;
+    block.store(k, value);
+    *nonzero = (*nonzero & !(1 << k)) | (u64::from(value != 0) << k);
 }
 
 /// Bits `start..=end` of a block mask; empty when `start > end`.
@@ -1922,5 +2490,222 @@ mod marker_padding_tests {
         assert!(stream.stuffed_past_end);
         assert!(stream.overread_by > 0);
         assert!(stream.consumed_past_end());
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use crate::bytestream::{ZCursor, ZReader};
+    use crate::huffman::HuffmanTable;
+    use crate::misc::UN_ZIGZAG;
+
+    use crate::decoder::AcBlocks;
+    use crate::nonzero::{last_of, nonzero_mask};
+
+    use super::{BitStream, DecodeErrors};
+
+    const BLOCKS: usize = 40;
+
+    struct Random(u32);
+
+    impl Random {
+        fn next(&mut self, below: u32) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            self.0 % below
+        }
+
+        /// Bytes that decode to something, now and then with a marker in them.
+        fn data(&mut self) -> Vec<u8> {
+            let mut data = Vec::new();
+            for _ in 0..self.next(900) {
+                match self.next(256) {
+                    255 => data.extend([0xFF, 0]),
+                    byte => data.push(byte as u8),
+                }
+            }
+            if self.next(3) != 0 {
+                data.extend([0xFF, 0xD9]);
+                data.extend((0..self.next(20)).map(|_| 0x55));
+            }
+            data
+        }
+
+        /// A table with a few codes of each length, some of them too long for
+        /// one lookup, and with bits that start no code.
+        fn table(&mut self, symbols: &[u8]) -> HuffmanTable {
+            let mut codes = [0; 17];
+            let mut values = [0; 256];
+            let mut free = 2_u32;
+            let mut count = 0;
+            for code in codes.iter_mut().skip(1) {
+                let used = self.next(free.min(6));
+                *code = used as u8;
+                for _ in 0..used {
+                    values[count] = symbols[self.next(symbols.len() as u32) as usize];
+                    count += 1;
+                }
+                free = (free - used) * 2;
+            }
+            HuffmanTable::new(&codes, values, false, true).unwrap()
+        }
+    }
+
+    fn stream(strict: bool, band: (u8, u8), low: u8) -> BitStream {
+        let mut stream = BitStream::new_progressive(low, band.0, band.1);
+        stream.strict = strict;
+        stream
+    }
+
+    /// The blocks, their masks, the blocks left at an error and the error, the
+    /// run left, and the bits that follow.
+    type Outcome = (
+        Vec<[i16; 64]>,
+        Vec<u64>,
+        usize,
+        Option<String>,
+        i32,
+        Option<u64>,
+    );
+
+    fn decode<const REFINE: bool>(
+        stream: &mut BitStream,
+        data: &[u8],
+        table: &HuffmanTable,
+        mut blocks: Vec<[i16; 64]>,
+        mut nonzero: Vec<u64>,
+        in_runs: bool,
+        keep_values: bool,
+    ) -> Outcome {
+        let mut reader = ZReader::new(ZCursor::new(data));
+        let mut last: Vec<_> = nonzero.iter().map(|mask| last_of(*mask)).collect();
+        let mut done = 0;
+        let mut decode = || -> Result<(), DecodeErrors> {
+            while done < BLOCKS {
+                if in_runs {
+                    let blocks = if keep_values {
+                        AcBlocks::Kept(&mut blocks[done..], &mut last[done..])
+                    } else {
+                        AcBlocks::Map(&mut nonzero[done..])
+                    };
+                    done += stream.decode_ac_blocks::<REFINE, _>(&mut reader, table, blocks)?;
+                    if done == BLOCKS {
+                        break;
+                    }
+                }
+                let mut scratch = [0; 64];
+                let mut mask = nonzero_mask(&blocks[done], last[done]);
+                let (block, nonzero) = if keep_values {
+                    (&mut blocks[done], &mut mask)
+                } else {
+                    (&mut scratch, &mut nonzero[done])
+                };
+                let mut result = Ok(());
+                if REFINE {
+                    result = stream
+                        .decode_mcu_ac_refine(&mut reader, table, block, nonzero)
+                        .map(drop);
+                } else if stream.eob_run > 0 {
+                    stream.eob_run -= 1;
+                } else {
+                    result = stream.decode_mcu_ac_first(&mut reader, table, block, nonzero);
+                }
+                last[done] = last[done].max(last_of(*nonzero));
+                result?;
+                done += 1;
+            }
+            Ok(())
+        };
+        let error = decode().err().map(|error| format!("{error:?}"));
+        let next = error.is_none().then(|| {
+            let _ = stream.refill(&mut reader);
+            stream.aligned_buffer >> 32
+        });
+        if keep_values {
+            for ((block, last), nonzero) in blocks.iter().zip(last).zip(&mut nonzero) {
+                *nonzero = nonzero_mask(block, 63);
+                assert!(last >= last_of(*nonzero));
+            }
+        }
+        (
+            blocks,
+            nonzero,
+            if in_runs && error.is_some() { 0 } else { done },
+            error,
+            stream.eob_run,
+            next,
+        )
+    }
+
+    fn compare<const REFINE: bool>(symbols: &[u8]) {
+        let mut random = Random(0x9E37_79B9);
+        let mut whole = 0;
+        for round in 0..3000 {
+            let data = random.data();
+            let table = random.table(symbols);
+            let band = [(1, 5), (6, 63), (1, 63), (7, 7)][round % 4];
+            let low = random.next(3) as u8;
+            let strict = random.next(4) == 0;
+            let density = random.next(8) + 1;
+            let mut blocks = vec![[0_i16; 64]; BLOCKS];
+            let mut nonzero = vec![0_u64; BLOCKS];
+            if REFINE || random.next(3) == 0 {
+                for (block, nonzero) in blocks.iter_mut().zip(&mut nonzero) {
+                    for k in 1..64 {
+                        if random.next(density) == 0 {
+                            let value = random.next(200) as i16 - 100;
+                            block[UN_ZIGZAG[k]] = value << (low + 1);
+                            *nonzero |= u64::from(value != 0) << k;
+                        }
+                    }
+                }
+            }
+            let outcome = |in_runs, keep_values| {
+                decode::<REFINE>(
+                    &mut stream(strict, band, low),
+                    &data,
+                    &table,
+                    blocks.clone(),
+                    nonzero.clone(),
+                    in_runs,
+                    keep_values,
+                )
+            };
+            for keep_values in [true, false] {
+                let mut expected = outcome(false, keep_values);
+                if expected.3.is_some() {
+                    expected.2 = 0;
+                } else {
+                    whole += 1;
+                }
+                let found = outcome(true, keep_values);
+                assert_eq!(
+                    (&found.1, found.2, &found.3, found.4, found.5),
+                    (&expected.1, expected.2, &expected.3, expected.4, expected.5),
+                    "round {round}"
+                );
+                for (index, (found, expected)) in found.0.iter().zip(&expected.0).enumerate() {
+                    assert_eq!(found, expected, "round {round}, block {index}");
+                }
+            }
+        }
+        assert!(whole > 500, "{whole} scans had no error");
+    }
+
+    #[test]
+    fn first_scans_in_runs_match_block_by_block() {
+        compare::<false>(&[
+            0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x02, 0x03, 0x11, 0x11, 0x21, 0x31, 0x12, 0x05,
+            0x0A, 0x41, 0x72, 0xF0, 0x10, 0x20, 0x50, 0xE0, 0x0F, 0xFF,
+        ]);
+    }
+
+    #[test]
+    fn refining_scans_in_runs_match_block_by_block() {
+        compare::<true>(&[
+            0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x11, 0x11, 0x21, 0x31, 0x41, 0x71, 0xF0, 0x10,
+            0x20, 0x50, 0xE0, 0xF1, 0x02,
+        ]);
     }
 }
