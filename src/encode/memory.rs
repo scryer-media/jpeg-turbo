@@ -1,86 +1,332 @@
 //! How much memory an encode takes.
+//!
+//! What is held for each sample is known, but not how few bytes the levels fit
+//! in, nor how long the file is. Both are bounded by what a block can hold: its
+//! coefficients have the energy of its samples, and that is limited.
 
 use super::{
-    Block, EncodeOptions, Scans, Subsampling,
+    EncodeOptions, Scans, Subsampling,
+    adaptive::Field,
+    output::PART,
     picture::{self, quantizers},
-    quant::Quantizer,
+    store::{self, Plane, Shape},
+    tables::STANDARD_HUFFMAN,
     trellis,
 };
 
 /// The most scans that are coded at the same time.
-const MOST_SCANS: u64 = 9;
-/// The bytes of the tables that a thread holds while it codes a scan.
-const SCAN_TABLES: u64 = 14 * 1024;
+const MOST_SCANS: usize = 9;
+/// What a thread holds while it codes a scan: tables, counts and bytes that are
+/// not passed on yet.
+const SCAN: usize = 24 * 1024 + PART;
+/// The counts of a search, and the tables of the scans it compares.
+const SEARCH: usize = 160 * 1024;
+/// The tables of a file and what is smaller still.
+const REST: usize = 32 * 1024;
 
-/// The most bytes an encode holds at any time, for a picture whose samples are
-/// all noise. Without `subsampling` it is grey.
+/// The most that the squares of a block's AC coefficients add up to, half of its
+/// samples being black and half white, and a little more for rounding.
+const ENERGY: f64 = 64.0 * 127.5 * 127.5 * 1.02;
+/// The same when white can be made brighter, by [`super::deringing`].
+const ENERGY_BENT: f64 = 64.0 * 143.0 * 143.0 * 1.02;
+
+/// The categories of AC levels.
+const CATEGORIES: usize = 10;
+
+/// The bits that symbols take, at most: of an AC level by the zeros before it, up
+/// to 15, and its category, less one; and of what else there is in a block. The
+/// bits behind the code are among them.
+struct Costs {
+    levels: [[f64; CATEGORIES]; 16],
+    long_run: f64,
+    end: f64,
+    /// By category.
+    dc: [f64; 12],
+}
+
+impl Costs {
+    /// Those of the standard tables. A code that begins with eight ones or more
+    /// can give a byte that takes one more, if the byte begins at the right one.
+    fn standard(chroma: usize) -> Self {
+        let [dc, ac] = &STANDARD_HUFFMAN[chroma];
+        let mut costs = Self {
+            levels: [[0.0; CATEGORIES]; 16],
+            long_run: 0.0,
+            end: 0.0,
+            dc: [0.0; 12],
+        };
+        let mut each = |table: &super::tables::Standard, is_dc: bool| {
+            let mut symbols = table.symbols.iter();
+            let mut code = 0_u16;
+            for (length, &count) in (1..).zip(&table.counts) {
+                code <<= 1;
+                for &symbol in symbols.by_ref().take(usize::from(count)) {
+                    let ones = (code << (16 - length)).leading_ones();
+                    code = code.wrapping_add(1);
+                    let (run, bits) = (usize::from(symbol >> 4), usize::from(symbol & 15));
+                    let more = f64::from(ones.max(7) - 7);
+                    let all = f64::from(length) + more + bits as f64;
+                    match (is_dc, bits) {
+                        (true, _) => costs.dc[bits.min(11)] = all,
+                        (false, 0) if run == 15 => costs.long_run = all,
+                        (false, 0) => costs.end = all,
+                        _ => costs.levels[run][(bits - 1).min(CATEGORIES - 1)] = all,
+                    }
+                }
+            }
+        };
+        each(dc, true);
+        each(ac, false);
+        costs
+    }
+
+    /// Those of one table that suits any picture well enough. One that is made
+    /// for the picture does not take more. In it the codes of four categories,
+    /// from `first` on, have 3 bits, and those of the other six have 4. Behind
+    /// zeros it is 11, and 9 for the end of a block and the rest.
+    fn made(first: usize) -> Self {
+        let level = |run: usize, bits: usize| {
+            let code = match run {
+                0 if (first..first + 4).contains(&bits) => 3,
+                0 => 4,
+                _ => 11,
+            };
+            (code + bits + 1) as f64
+        };
+        Self {
+            levels: std::array::from_fn(|run| std::array::from_fn(|bits| level(run, bits))),
+            long_run: 9.0,
+            end: 9.0,
+            dc: std::array::from_fn(|bits| (4 + bits) as f64),
+        }
+    }
+}
+
+/// The most bits the AC levels of a block take whose coefficients have at most
+/// this energy.
 ///
-/// The coefficients are most of it and are known. What is coded depends on the
-/// picture, and noise takes the most bits there are.
+/// Each level takes the more bits the larger it is, and the more of the energy.
+/// For any price of the energy, the block that has the most bits after its price
+/// is paid gives a limit: no block has more bits than that and the price of all
+/// energy together. Of several prices the lowest limit counts.
+fn most_bits(table: &[u8; 64], energy: f64, costs: &Costs) -> f64 {
+    let mut limit = f64::INFINITY;
+    for price in [0.35, 0.5, 0.72, 1.0, 1.5] {
+        let price = price * 63.0 / energy;
+        // The most up to each coefficient, when that is the last so far that is
+        // not zero.
+        let mut best = [0.0_f64; 64];
+        let mut most = costs.end;
+        for at in 1..64 {
+            // The most that a level gives here, by the zeros before it.
+            let mut levels = [f64::NEG_INFINITY; 16];
+            for bits in 0..CATEGORIES {
+                // The least that is rounded to a level of so many bits.
+                let least = (f64::from(1_u32 << bits) - 0.5) * f64::from(table[at]);
+                let paid = least * least;
+                if paid > energy {
+                    break;
+                }
+                for (level, cost) in levels.iter_mut().zip(&costs.levels) {
+                    *level = level.max(cost[bits] - paid * price);
+                }
+            }
+            let gives = |before: usize| {
+                let zeros = at - before - 1;
+                best[before] + (zeros / 16) as f64 * costs.long_run + levels[zeros % 16]
+            };
+            best[at] = (0..at).map(gives).fold(f64::NEG_INFINITY, f64::max);
+            let end = if at < 63 { costs.end } else { 0.0 };
+            most = most.max(best[at] + end);
+        }
+        limit = limit.min(most + price * energy);
+    }
+    limit
+}
+
+/// The most AC levels of a block that take more than a byte.
+fn most_large(table: &[u8; 64], energy: f64) -> usize {
+    let mut entries = [0_u8; 256];
+    for &entry in &table[1..] {
+        entries[usize::from(entry)] += 1;
+    }
+    // The finest have the most energy left for others.
+    let (mut left, mut large) = (energy, 0);
+    for (entry, &count) in entries.iter().enumerate().skip(1) {
+        let least = (f64::from(store::LARGE) - 0.5) * entry as f64;
+        for _ in 0..count {
+            left -= least * least;
+            if left < 0.0 {
+                return large;
+            }
+            large += 1;
+        }
+    }
+    large
+}
+
+/// The most bits of a block of a component, by its table.
+fn block_bits(options: &EncodeOptions<'_>, chroma: usize, table: &[u8; 64], energy: f64) -> f64 {
+    // The largest difference of two DC levels.
+    let largest = 2 * 1024 / u32::from(table[0]).max(1);
+    let dc = |costs: &Costs| {
+        let categories = 1 + largest.checked_ilog2().map_or(0, |bits| bits as usize + 1);
+        let costs = costs.dc.iter().take(categories);
+        costs.fold(0.0_f64, |most, &cost| most.max(cost))
+    };
+    let of = |costs: &Costs| most_bits(table, energy, costs) + dc(costs);
+
+    let standard = of(&Costs::standard(chroma));
+    if options.is_direct() {
+        return standard;
+    }
+    // Around the category that noise has with an entry from the middle.
+    let mean = (energy / 63.0) as u32;
+    let entry = u32::from(table[21]);
+    let usual = (mean / (entry * entry)).checked_ilog2().unwrap_or(0) as usize / 2;
+    let made = of(&Costs::made(usual.saturating_sub(2).min(CATEGORIES - 4)));
+    // A second scan of the block has an end of its own.
+    let scans = if options.progressive { 9.0 } else { 0.0 };
+    standard.min(made) + scans
+}
+
+/// What an encode takes at most.
+pub(super) struct Estimate {
+    /// Bytes that are there at any time.
+    pub(super) most: u64,
+    /// Bytes of the file.
+    pub(super) file: usize,
+}
+
+/// The most bytes an encode holds. Without `subsampling` the picture
+/// is grey. `is_held` says whether the file is.
 pub(super) fn estimate(
     options: &EncodeOptions<'_>,
     width: usize,
     height: usize,
     subsampling: Option<Subsampling>,
-) -> Option<u64> {
-    let kept = picture::memory(options, width, height, subsampling)? as u64;
-    let (h, v) = subsampling.map_or((1, 1), Subsampling::factors);
-    let units_wide = width.div_ceil(8 * h) as u64;
-    let units = units_wide * height.div_ceil(8 * v) as u64;
-    let luma = (h * v) as u64;
-
-    // The bits of a block of noise.
-    let of_table = |quantizer: &Quantizer| {
-        let bits = |&entry: &u8| {
-            // The spread of noise in steps of the table, and what the code of
-            // its category takes. The standard codes suit it badly.
-            let code = if options.is_direct() { 5 } else { 3 };
-            u64::from(8 - entry.ilog2()) + code
-        };
-        quantizer.table.iter().map(bits).sum::<u64>()
-    };
+    is_held: bool,
+) -> Option<Estimate> {
+    let (shapes, count) = picture::shapes(width, height, subsampling);
+    let shapes = &shapes[..count];
+    let luma = &shapes[0];
     let quantizers = quantizers(options, subsampling);
-    let bits = quantizers.iter().map(of_table);
-    // Of each component there is a block in a unit, but of luma there are more.
-    let bits: u64 = bits
-        .zip([luma, 1, 1])
-        .map(|(bits, blocks)| bits * blocks)
-        .sum();
-    let coded = units * bits / 8;
+    let energy = if options.deringing {
+        ENERGY_BENT
+    } else {
+        ENERGY
+    };
+    let sum = |of: &dyn Fn(&Shape) -> usize| shapes.iter().map(of).sum::<usize>();
+
+    // Two components with one table have the same bits.
+    let mut bits = [0.0; 3];
+    for number in 0..count {
+        let table = &quantizers[number].table;
+        bits[number] = if number == 2 && *table == quantizers[1].table {
+            bits[1]
+        } else {
+            block_bits(options, number.min(1), table, energy)
+        };
+    }
+    let coded = |blocks: &dyn Fn(&Shape) -> usize| {
+        let bits = shapes.iter().zip(bits).map(|(shape, bits)| {
+            // Blocks to fill up units take little, but are few.
+            blocks(shape) as f64 * bits
+        });
+        let bytes = bits.sum::<f64>() / 8.0;
+        (bytes * (1.0 + 1.0 / 128.0)) as usize
+    };
+    let restarts = if options.restart_interval > 0 {
+        let scans = match options.scans {
+            _ if !options.progressive => 0,
+            Scans::Refined => 4,
+            Scans::Search | Scans::Simple => 2,
+        };
+        let units = luma.blocks() + sum(&Shape::blocks) * scans;
+        units.div_ceil(options.restart_interval.into()) * 4
+    } else {
+        0
+    };
     let metadata = [options.icc_profile, options.exif, options.xmp];
     let metadata: usize = metadata.iter().flatten().map(|data| data.len()).sum();
-    let metadata = metadata as u64;
-    let file = coded + metadata + 4096;
+    let metadata = metadata + metadata / 1024;
+    let file = coded(&Shape::blocks)
+        .checked_add(restarts)?
+        .checked_add(metadata + 2048)?;
 
-    let mut most = kept;
-    if options.is_direct() {
-        // The file grows, and is there twice while it moves.
-        most += 3 * file;
-    } else if options.progressive && options.scans == Scans::Search {
-        // The best scans so far, those that may be better, and the header.
-        most += 5 * file / 2;
-        // The counts of the symbols of each component.
-        most += 3 * 4 * 16 * 1024;
+    // The samples of a row of units, its blocks, and chroma before it is halved.
+    let halved = if subsampling.is_some() && luma.horizontal > 1 {
+        luma.stride * 8 * 4
     } else {
-        // What comes before the first scan moves once.
-        most += file + file / 64 + metadata;
-    }
-    if options.progressive && options.threads > 1 {
-        // The scans that are coded at once have tables of their own, and those of
-        // the symbols stay until all are done.
-        let scans = u64::from(options.threads).min(MOST_SCANS);
-        most += scans * SCAN_TABLES + 3 * 12 * 1024;
-    }
-    if options.trellis {
-        let threads = if options.is_direct() {
-            1
-        } else {
-            u64::from(options.threads.max(1))
+        0
+    };
+    let row = sum(&Shape::unit_row);
+    let units = row * 64 * 3 + halved;
+    let field = if options.is_adaptive() {
+        Field::memory(luma.blocks_wide(), 2 * luma.vertical)
+    } else {
+        0
+    };
+    let trellises = if options.trellis {
+        count * trellis::memory(luma.stride)
+    } else {
+        0
+    };
+    let held = |bytes: usize| if is_held { bytes } else { 0 };
+
+    let most = if options.is_direct() {
+        // The bytes of a row are passed on together, and move as they grow.
+        let row = coded(&Shape::unit_row);
+        let passed = if row > PART / 2 { 3 * row } else { 0 };
+        let encoding = units + field + trellises + SCAN + passed + metadata;
+        // Its length is only known in the end, when it is made one piece.
+        (encoding.checked_add(held(file + PART))?).max(held(file.checked_mul(2)?))
+    } else {
+        let threads = usize::from(options.threads.max(1));
+        let base = sum(&Plane::memory);
+        let of_levels = |shape: &Shape, table| {
+            let most = store::most(most_large(table, energy));
+            shape.blocks_wide() * shape.blocks_high() * most
         };
-        // No more threads work than there are bands of blocks.
-        let bands = 3 + (kept / size_of::<Block>() as u64).div_ceil(picture::BAND_BLOCKS as u64);
-        most += threads.min(bands) * trellis::memory(units_wide as usize * h) as u64;
-    }
-    // Tables and what is smaller still.
-    Some(most + 64 * 1024)
+        let levels = shapes.iter().zip(&quantizers);
+        let levels = levels.map(|(shape, quantizer)| of_levels(shape, &quantizer.table));
+        let levels: usize = levels.sum();
+        // The levels of a row of blocks, before they are kept.
+        let packed = 2 * luma.stride * store::most(63);
+
+        // While the levels are made. Where the samples are kept first, those of a
+        // row go when its levels come.
+        let mut making = levels;
+        let mut each = units + packed;
+        if options.trellis {
+            making = making.max(sum(&|shape: &Shape| shape.blocks() * 64));
+            let band = picture::band(shapes, threads);
+            each = threads.min(luma.units_high.div_ceil(band)) * (each + trellises);
+        }
+        let making = making.checked_add(each + field + metadata)?;
+
+        // While they are coded.
+        let mut scans = 1;
+        let mut coding = metadata + held(file + PART);
+        if options.progressive {
+            coding += if options.scans == Scans::Search {
+                SEARCH
+            } else {
+                SEARCH / 4
+            };
+            if threads > 1 {
+                scans = threads.min(MOST_SCANS);
+                // Scans that are coded at once are held.
+                coding = coding.checked_add(file)?;
+            }
+        } else {
+            coding += row * 128;
+        }
+        let coding = levels.checked_add(coding + scans * SCAN)?;
+        // A file that is longer than was thought is made one piece in the end.
+        let whole = held(file.checked_mul(2)?);
+        making.max(coding).checked_add(base)?.max(whole)
+    };
+    let most = u64::try_from(most.checked_add(REST)?).ok()?;
+    Some(Estimate { most, file })
 }

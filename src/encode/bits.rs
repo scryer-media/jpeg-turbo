@@ -212,6 +212,11 @@ impl Writer {
         stuff(&mut self.out, &self.held[..place.bytes]);
     }
 
+    /// The bytes that are written, for the caller to take away.
+    pub(super) const fn out(&mut self) -> &mut Vec<u8> {
+        &mut self.out
+    }
+
     /// Ends the scan and gives back the bytes.
     pub(super) fn finish(mut self) -> Vec<u8> {
         self.flush(self.place);

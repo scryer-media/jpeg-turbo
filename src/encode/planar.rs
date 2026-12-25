@@ -1,6 +1,6 @@
 //! Pictures that come as planes: what is asked of them, whole and by rows.
 
-use super::{EncodeError, EncodeInput, Subsampling, picture::Picture};
+use super::{EncodeError, EncodeInput, Subsampling, output::Output, picture::Picture};
 use crate::{Channel, Layout, PlaneRows};
 
 /// One plane of a [`PlanarImage`], 8 bits a sample, row by row.
@@ -168,12 +168,10 @@ impl PlanarImage<'_> {
         Ok(())
     }
 
-    /// Gives all rows to `picture`. The planes have been checked for it.
-    pub(super) fn push_to(&self, picture: &mut Picture<'_>) {
-        picture.push_planes(self.format.height as usize, |plane, y| {
-            let InputPlane { samples, stride } = self.planes[plane];
-            &samples[y * stride..]
-        });
+    /// A row of a plane, and what comes behind it. The planes have been checked.
+    pub(super) fn row(&self, plane: usize, y: usize) -> &[u8] {
+        let InputPlane { samples, stride } = self.planes[plane];
+        &samples[y * stride..]
     }
 }
 
@@ -182,6 +180,7 @@ impl PlanarImage<'_> {
 pub(super) fn push_rows(
     picture: &mut Picture<'_>,
     planes: &[PlaneRows<'_>],
+    out: &mut dyn Output,
 ) -> Result<(), EncodeError> {
     let subsampling = picture.subsampling();
     let (width, height) = picture.size();
@@ -233,9 +232,9 @@ pub(super) fn push_rows(
         }
         check_samples(channel, (width, rows), plane.stride(), plane.samples())?;
     }
-    picture.push_planes(whole, |plane, y| {
+    let row = |plane: usize, y| {
         let plane = &planes[plane];
         &plane.samples()[(y - plane.rows().start as usize) * plane.stride()..]
-    });
-    Ok(())
+    };
+    picture.push_planes(whole, row, out)
 }

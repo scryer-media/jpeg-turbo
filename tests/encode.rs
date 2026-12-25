@@ -1,10 +1,13 @@
 //! What the encoder writes, read back by the decoder of this crate.
 
+use std::io;
+
 use jpeg_turbo::{
     Channel, ColorSpace, DecoderOptions, Effort, EncodeError, EncodeInput, EncodeOptions,
     InputPlane, JpegDecoder, Layout, MetadataKind, PlanarFormat, PlanarImage, PlaneRows,
-    QuantTables, RowEncoder, Scans, ZCursor, encode_gray8, encode_planes, encode_rgb8,
-    encode_rgba8,
+    QuantTables, RowEncoder, RowWriter, Scans, ZCursor, encode_gray8, encode_gray8_into,
+    encode_planes, encode_planes_into, encode_rgb8, encode_rgb8_into, encode_rgba8,
+    encode_rgba8_into,
 };
 
 const SUBSAMPLINGS: [Layout; 3] = [Layout::I444, Layout::I422, Layout::I420];
@@ -271,6 +274,97 @@ fn rows_give_the_same_file_however_they_come() {
             assert!(encoder.finish().unwrap() == whole, "{mode}");
         }
     }
+}
+
+#[test]
+fn a_file_that_is_written_out_is_the_same() {
+    for image in [smooth(65, 65), noise(130, 140)] {
+        let (width, height) = (image.width as u32, image.height as u32);
+        let (rgb, row) = (&image.pixels, image.width * 3);
+        for (mode, options) in modes(80) {
+            for threads in [1, 3] {
+                let options = options.with_threads(threads);
+                let mut file = Vec::new();
+                encode_rgb8_into(rgb, width, height, &options, &mut file).unwrap();
+                assert!(file == encode(&image, &options), "{mode}, {threads}");
+
+                let mut writer =
+                    RowWriter::new(width, height, EncodeInput::Rgb8, &options, vec![7]).unwrap();
+                for rows in rgb.chunks(5 * row) {
+                    writer.push_rows(rows).unwrap();
+                }
+                let written = writer.finish().unwrap();
+                assert!(written[0] == 7 && written[1..] == file, "{mode}, {threads}");
+            }
+
+            let rgba: Vec<u8> = rgb.chunks(3).flat_map(|p| [p[0], p[1], p[2], 9]).collect();
+            let mut file = Vec::new();
+            encode_rgba8_into(&rgba, width, height, &options, &mut file).unwrap();
+            assert!(file == encode(&image, &options), "{mode}");
+
+            let gray = &rgb[..image.width * image.height];
+            file.clear();
+            encode_gray8_into(gray, width, height, &options, &mut file).unwrap();
+            assert!(file == encode_gray8(gray, width, height, &options).unwrap());
+
+            let planes = [InputPlane::new(rgb, image.width); 3];
+            let planes = PlanarImage::new(width, height, Layout::I420, &planes);
+            file.clear();
+            encode_planes_into(&planes, &options, &mut file).unwrap();
+            assert!(file == encode_planes(&planes, &options).unwrap(), "{mode}");
+        }
+    }
+}
+
+/// Takes some bytes and then no more.
+struct Full(usize);
+
+impl io::Write for Full {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.0 == 0 {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        let taken = bytes.len().min(self.0);
+        self.0 -= taken;
+        Ok(taken)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_writer_that_fails_ends_the_encode() {
+    let image = noise(200, 200);
+    let error = EncodeError::Write(io::ErrorKind::StorageFull);
+    for (mode, options) in modes(90) {
+        let whole = encode(&image, &options).len();
+        for room in [0, 10, 5000, whole - 1] {
+            for threads in [1, 3] {
+                let options = options.with_threads(threads);
+                let result = encode_rgb8_into(&image.pixels, 200, 200, &options, Full(room));
+                assert_eq!(result, Err(error), "{mode}, {room}");
+            }
+            let mut writer =
+                RowWriter::new(200, 200, EncodeInput::Rgb8, &options, Full(room)).unwrap();
+            // Once it failed it takes no more.
+            let mut failed = false;
+            for rows in image.pixels.chunks(20 * 600) {
+                match writer.push_rows(rows) {
+                    Ok(()) => assert!(!failed, "{mode}, {room}"),
+                    Err(result) => {
+                        assert_eq!(result, error);
+                        failed = true;
+                    }
+                }
+            }
+            assert_eq!(writer.finish().err(), Some(error), "{mode}, {room}");
+        }
+        let result = encode_rgb8_into(&image.pixels, 200, 200, &options, Full(whole));
+        assert_eq!(result, Ok(()), "{mode}");
+    }
+    assert!(error.to_string().contains("writing"), "{error}");
 }
 
 #[test]

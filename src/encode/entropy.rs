@@ -33,12 +33,14 @@
 // them. Blocks are in zigzag order. Which coefficients matter is found with
 // masks, and the correction bits of a block are held as one number. A scan that
 // refines goes from one new coefficient to the next. Each kind of scan is compiled
-// by itself.
+// by itself. Scans that do not refine take the coefficients that are not zero, and
+// a mask of where they are, so that levels can be coded as they are held.
 
 use super::{
     Block,
     bits::{AC, DC, Sink},
     masks::{Refined, Vectors},
+    store::Sparse,
 };
 
 /// The longest run of blocks without coefficients that one symbol can say.
@@ -169,14 +171,50 @@ impl Coder {
         state: &mut S::State,
     ) {
         match KIND {
-            DC_ALONE => self.dc(component, block, sink, state),
+            DC_ALONE => self.dc(component, block[0], sink, state),
             SEQUENTIAL => {
-                self.dc(component, block, sink, state);
-                sequential_ac(vectors, AC + usize::from(component > 0), block, sink, state);
+                self.dc(component, block[0], sink, state);
+                let present = vectors.nonzero(block) & !1;
+                let level = |at: u32| block[at as usize & 63];
+                sequential_ac(present, component, level, sink, state);
             }
-            FIRST_AC => self.first_ac(vectors, block, sink, state),
+            FIRST_AC => {
+                let present = vectors.present(block, self.scan.low) & self.range;
+                self.first_ac(present, |at| block[at as usize & 63], sink, state);
+            }
             _ => self.refine_ac(vectors, block, sink, state),
         }
+    }
+
+    /// The next block, whose AC levels are held in few bytes, for any scan but
+    /// one of DC coefficients alone.
+    #[inline(always)]
+    pub(super) fn sparse<const KIND: u8, S: Sink>(
+        &mut self,
+        vectors: impl Vectors,
+        component: usize,
+        dc: i16,
+        sparse: &Sparse<'_>,
+        sink: &mut S,
+        state: &mut S::State,
+    ) {
+        if (KIND == SEQUENTIAL || KIND == FIRST_AC)
+            && let Some((present, levels)) = sparse.narrow(self.scan.low, &mut [0; 64])
+        {
+            let before = present & !(!0 << self.scan.from);
+            let mut levels = levels[before.count_ones() as usize..].iter();
+            let level = |_| levels.next().map_or(0, |&level| i16::from(level as i8));
+            if KIND == SEQUENTIAL {
+                self.dc(component, dc, sink, state);
+                sequential_ac(present, component, level, sink, state);
+            } else {
+                self.first_ac(present & self.range, level, sink, state);
+            }
+            return;
+        }
+        let mut block = sparse.block();
+        block[0] = dc;
+        self.block::<KIND, S>(vectors, component, &block, sink, state);
     }
 
     /// Ends the scan.
@@ -200,9 +238,16 @@ impl Coder {
         }
     }
 
+    /// The DC level of a block.
     #[inline(always)]
-    fn dc<S: Sink>(&mut self, component: usize, block: &Block, sink: &mut S, state: &mut S::State) {
-        let value = i32::from(block[0]);
+    pub(super) fn dc<S: Sink>(
+        &mut self,
+        component: usize,
+        level: i16,
+        sink: &mut S,
+        state: &mut S::State,
+    ) {
+        let value = i32::from(level);
         let difference = value - self.before[component];
         self.before[component] = value;
         let bits = category(difference);
@@ -210,18 +255,17 @@ impl Coder {
         sink.symbol(state, table, bits as u8, suffix(difference), bits);
     }
 
-    /// A first scan of AC coefficients.
+    /// A first scan of AC coefficients. `present` are those that matter, and
+    /// `level` gives them one after the other.
     #[inline(always)]
     fn first_ac<S: Sink>(
         &mut self,
-        vectors: impl Vectors,
-        block: &Block,
+        mut present: u64,
+        mut level: impl FnMut(u32) -> i16,
         sink: &mut S,
         state: &mut S::State,
     ) {
         let Scan { from, to, low, .. } = self.scan;
-        // Towards zero, unlike the DC coefficient.
-        let mut present = vectors.present(block, low) & self.range;
         if present != 0 {
             self.finish(sink, state);
         }
@@ -229,7 +273,9 @@ impl Coder {
         while present != 0 {
             let at = present.trailing_zeros() & 63;
             present &= present - 1;
-            let value = i32::from(block[at as usize]);
+            // The low bits are cut off towards zero, unlike those of DC
+            // coefficients.
+            let value = i32::from(level(at));
             sink.coefficient(state, self.ac_table, at - next, value, low);
             next = at + 1;
         }
@@ -310,21 +356,22 @@ fn corrections<S: Sink>(vectors: impl Vectors, refined: &Refined, of: u64) -> (u
     (bits, of.count_ones())
 }
 
-/// The AC coefficients of a block in a sequential scan.
+/// The AC coefficients of a block in a sequential scan. `level` gives those that
+/// are `present` one after the other.
 #[inline(always)]
 fn sequential_ac<S: Sink>(
-    vectors: impl Vectors,
-    table: usize,
-    block: &Block,
+    mut present: u64,
+    component: usize,
+    mut level: impl FnMut(u32) -> i16,
     sink: &mut S,
     state: &mut S::State,
 ) {
-    let mut present = vectors.nonzero(block) & !1;
+    let table = AC + usize::from(component > 0);
     let mut next = 1;
     while present != 0 {
         let at = present.trailing_zeros() & 63;
         present &= present - 1;
-        sink.coefficient(state, table, at - next, i32::from(block[at as usize]), 0);
+        sink.coefficient(state, table, at - next, i32::from(level(at)), 0);
         next = at + 1;
     }
     if next < 64 {

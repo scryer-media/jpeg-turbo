@@ -166,11 +166,19 @@ fn again(file: &[u8], quality: u8) -> Result<Vec<u8>, Box<dyn std::error::Error>
 }
 ```
 
-`RowEncoder` does not keep the samples, but the coefficients: 3 bytes per pixel in 4:2:0, 4
-in 4:2:2 and 6 in 4:4:4. With `Effort::Fastest` it holds a few rows and the file,
-whatever the height. `EncodeOptions::memory_estimate` gives the most an encode may
-take, and `EncodeOptions::with_max_memory` refuses one that may take more, before
-memory is taken for it.
+`encode_rgb8_into` and the functions like it, and `RowWriter`, write the file to
+any `std::io::Write` as it is made, and do not hold it. With `Effort::Fastest`
+all that is held then is a few rows of the picture and some tables, whatever the
+height.
+
+The other efforts hold the quantized coefficients, packed: 0.2 to 0.6 bytes per
+pixel of a photograph in 4:2:0 at quality 80. `Effort::Best` and
+`Effort::Balanced` go over the picture twice, so `RowEncoder` and `RowWriter` keep
+its samples for them: 1.5 bytes per pixel in 4:2:0, 2 in 4:2:2 and 3 in 4:4:4.
+`EncodeOptions::memory_estimate` gives the most an encode may take, for a picture
+of noise, and `EncodeOptions::with_max_memory` refuses one that may take more,
+before memory is taken for it. `EncodeOptions::memory_estimate_into` is the
+estimate for a file that is written out.
 
 JPEG has no alpha. `encode_rgba8` ignores it.
 

@@ -155,5 +155,13 @@ The first version of the fork.
 - `EncodeOptions::memory_estimate` gives the most bytes an encode from RGB, RGBA,
   grey or planes holds, and `EncodeOptions::with_max_memory` refuses one that may
   take more before memory is taken for it.
+- `encode_rgb8_into`, `encode_rgba8_into`, `encode_gray8_into`,
+  `encode_planes_into` and `RowWriter` write the file to a `std::io::Write` as it
+  is made instead of holding it. `EncodeOptions::memory_estimate_into` is the
+  estimate for these, and an error of the writer is `EncodeError::Write`.
+- The encoder holds quantized coefficients in as few bytes as they fit in: 0.2 to
+  0.6 per pixel of a photograph at quality 80 in 4:2:0, where two bytes for each
+  took 3. The trellis reads a picture that is given whole a second time, and
+  `RowEncoder` keeps the samples for it.
 - The encoder uses NEON, SSE2 and, where the processor has them, AVX2 and the
   parts of AVX-512 that Ice Lake and Zen 4 brought.

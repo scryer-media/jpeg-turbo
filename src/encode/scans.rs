@@ -29,14 +29,15 @@
 //
 // Changed here: written in Rust. Luma and chroma are searched by one function,
 // a scan is only coded when its symbols alone do not say that another way is
-// smaller, and the scans of chroma DC coefficients that mozjpeg codes and never
-// uses are not coded. There is a script without refinements.
+// smaller, and then only its size is kept. The scans of chroma DC coefficients
+// that mozjpeg codes and never uses are not coded. There is a script without
+// refinements.
 
 //! DC coefficients are one scan of all components. For the AC coefficients of
 //! luma, and for those of chroma, two things are searched: how many low bits
 //! are left for later scans, and where the coefficients are divided in two.
 
-use super::{entropy::Scan, huffman::Codes};
+use super::{entropy::Scan, huffman::Codes, output::Kept};
 
 /// Where the coefficients may be divided: the last one of the first scan.
 const SPLITS: [usize; 5] = [2, 8, 5, 12, 18];
@@ -61,40 +62,30 @@ const fn ac(component: usize, from: usize, to: usize, high: u32, low: u32) -> Sc
     }
 }
 
-/// The scans that are used without a search and have the low bits of luma by
-/// themselves.
+/// The scans of AC coefficients that are used without a search and have the low
+/// bits of luma by themselves.
 pub(super) fn refined(components: usize) -> Vec<Scan> {
+    let luma = [
+        ac(0, 1, 8, 0, 2),
+        ac(0, 9, 63, 0, 2),
+        ac(0, 1, 63, 2, 1),
+        ac(0, 1, 63, 1, 0),
+    ];
     if components == 1 {
-        vec![
-            dc(1),
-            ac(0, 1, 8, 0, 2),
-            ac(0, 9, 63, 0, 2),
-            ac(0, 1, 63, 2, 1),
-            ac(0, 1, 63, 1, 0),
-        ]
-    } else {
-        vec![
-            dc(components),
-            ac(0, 1, 8, 0, 2),
-            ac(1, 1, 8, 0, 0),
-            ac(2, 1, 8, 0, 0),
-            ac(0, 9, 63, 0, 2),
-            ac(0, 1, 63, 2, 1),
-            ac(0, 1, 63, 1, 0),
-            ac(1, 9, 63, 0, 0),
-            ac(2, 9, 63, 0, 0),
-        ]
+        return luma.to_vec();
     }
+    let [first, luma @ ..] = luma;
+    let mut scans = vec![first, ac(1, 1, 8, 0, 0), ac(2, 1, 8, 0, 0)];
+    scans.extend(luma);
+    scans.extend([ac(1, 9, 63, 0, 0), ac(2, 9, 63, 0, 0)]);
+    scans
 }
 
-/// The scans that are used without a search and have all bits at once.
+/// The scans of AC coefficients that are used without a search and have all bits
+/// at once.
 pub(super) fn simple(components: usize) -> Vec<Scan> {
-    let mut scans = vec![dc(components)];
-    for component in 0..components {
-        scans.push(ac(component, 1, 8, 0, 0));
-        scans.push(ac(component, 9, 63, 0, 0));
-    }
-    scans
+    let both = |component| [ac(component, 1, 8, 0, 0), ac(component, 9, 63, 0, 0)];
+    (0..components).flat_map(both).collect()
 }
 
 /// The scan of DC coefficients, which comes first.
@@ -111,11 +102,14 @@ pub(super) struct Candidate {
     /// The bytes it takes with the header, as long as none is all ones. Each
     /// that is takes one more, and restarts take some.
     pub(super) least: usize,
-    /// With the header, once it was coded.
-    pub(super) coded: Option<Vec<u8>>,
+    /// The bytes it takes with the header, once that is known.
+    pub(super) size: Option<usize>,
+    /// The scan itself with its header, if there was room for it when it was
+    /// measured.
+    pub(super) coded: Option<Kept>,
 }
 
-/// The scans found for the AC coefficients of some components, coded.
+/// The scans found for the AC coefficients of some components.
 #[derive(Default)]
 pub(super) struct Found {
     /// The scans that leave out as many low bits as there are `refinements`.
@@ -124,46 +118,46 @@ pub(super) struct Found {
     refinements: Vec<Vec<Candidate>>,
 }
 
-/// What makes candidates of scans, and codes them.
+/// What makes candidates of scans, and finds their sizes.
 pub(super) trait Make {
     fn count(&mut self, scans: &[Scan]) -> Vec<Candidate>;
 
-    /// How many scans are best coded at once.
+    /// How many scans are best measured at once.
     fn at_once(&self) -> usize;
 
-    /// Codes those that are not coded yet.
-    fn code(&self, candidates: &mut [Candidate]);
+    /// Finds the sizes that are not known yet, by coding the scans.
+    fn measure(&self, candidates: &mut [Candidate]);
 }
 
-/// Whether the scans `new` are smaller than the scans `old`. Codes none of them
+/// Whether the scans `new` are smaller than the scans `old`. Measures none of them
 /// that it does not take to know.
 fn smaller(new: &mut [Candidate], old: &mut [Candidate], make: &impl Make) -> bool {
     // The least size, and whether it is the size.
     let state = |scans: &[Candidate]| {
-        let size = |scan: &Candidate| scan.coded.as_ref().map_or(scan.least, Vec::len);
+        let size = |scan: &Candidate| scan.size.unwrap_or(scan.least);
         let size: usize = scans.iter().map(size).sum();
-        (size, scans.iter().all(|scan| scan.coded.is_some()))
+        (size, scans.iter().all(|scan| scan.size.is_some()))
     };
     loop {
-        let (new_size, new_is_coded) = state(new);
-        let (old_size, old_is_coded) = state(old);
+        let (new_size, new_is_known) = state(new);
+        let (old_size, old_is_known) = state(old);
         let smaller = new_size < old_size;
-        // The one that seems smaller is coded first.
-        match (new_is_coded, old_is_coded) {
+        // The one that seems smaller is measured first.
+        match (new_is_known, old_is_known) {
             (true, _) if smaller => return true,
             (_, true) if !smaller => return false,
             _ => {
                 let scans = if smaller { &mut *new } else { &mut *old };
-                let is_left = |scan: &Candidate| scan.coded.is_none();
+                let is_left = |scan: &Candidate| scan.size.is_none();
                 let from = scans.iter().position(is_left).unwrap_or(0);
                 let to = scans.len().min(from + make.at_once());
-                make.code(&mut scans[from..to]);
+                make.measure(&mut scans[from..to]);
             }
         }
     }
 }
 
-/// Codes the AC coefficients of `components` in different ways and gives the
+/// Tries different ways to code the AC coefficients of `components` and gives the
 /// smallest. `most_low` is the largest number of low bits left for later.
 pub(super) fn search(components: &[usize], most_low: u32, make: &mut impl Make) -> Found {
     let divided = |split, low| -> Vec<Scan> {
@@ -209,38 +203,23 @@ pub(super) fn search(components: &[usize], most_low: u32, make: &mut impl Make) 
             break;
         }
     }
-    // The refinements that were chosen have been compared, and so has one way
-    // to code the first scans, but not always this one.
-    refinements.iter_mut().for_each(|scans| make.code(scans));
-    make.code(&mut first);
     Found { first, refinements }
 }
 
 /// Puts the scans found in the order they have in the file. Refinements that
 /// luma and chroma both have come last, so that both get better together.
-pub(super) fn arrange(mut luma: Found, mut chroma: Found, out: &mut Vec<u8>) {
+pub(super) fn arrange(mut luma: Found, mut chroma: Found) -> Vec<Candidate> {
     let both = luma.refinements.len().min(chroma.refinements.len());
-    let all = [&luma, &chroma].map(|found| found.refinements.iter().flatten().chain(&found.first));
-    let coded = all
-        .into_iter()
-        .flatten()
-        .filter_map(|scan| scan.coded.as_ref());
-    out.reserve_exact(coded.map(Vec::len).sum::<usize>() + super::markers::END.len());
-    let mut put = |scans: Vec<Candidate>| {
-        for coded in scans.into_iter().filter_map(|scan| scan.coded) {
-            out.extend_from_slice(&coded);
-        }
-    };
+    let mut scans = Vec::new();
     for found in [&mut luma, &mut chroma] {
-        put(std::mem::take(&mut found.first));
-        for scans in found.refinements.drain(both..).rev() {
-            put(scans);
-        }
+        scans.append(&mut found.first);
+        scans.extend(found.refinements.drain(both..).rev().flatten());
     }
     for (luma, chroma) in luma.refinements.into_iter().zip(chroma.refinements).rev() {
-        put(luma);
-        put(chroma);
+        scans.extend(luma);
+        scans.extend(chroma);
     }
+    scans
 }
 
 #[cfg(test)]
@@ -248,7 +227,7 @@ mod tests {
     use super::*;
 
     /// Makes scans of the sizes that `cost` says, all of which are `more`
-    /// larger than what is known before a scan is coded.
+    /// larger than what is known before a scan is measured.
     struct Sizes<F> {
         cost: F,
         more: usize,
@@ -266,6 +245,7 @@ mod tests {
                     length: [0; 256],
                 },
                 least: (self.cost)(&scan) - self.more,
+                size: None,
                 coded: None,
             };
             scans.iter().copied().map(candidate).collect()
@@ -275,29 +255,30 @@ mod tests {
             1
         }
 
-        fn code(&self, candidates: &mut [Candidate]) {
+        fn measure(&self, candidates: &mut [Candidate]) {
             for candidate in candidates {
-                candidate.coded = Some(vec![0; (self.cost)(&candidate.scan)]);
+                candidate.size = Some((self.cost)(&candidate.scan));
             }
         }
     }
 
-    /// Searches, and gives the scans that were counted.
+    /// Searches, and gives the scans that were counted. Those found first are
+    /// measured.
     fn sizes(cost: impl Fn(&Scan) -> usize, more: usize) -> (Found, Vec<Scan>) {
         let mut make = Sizes {
             cost,
             more,
             counted: Vec::new(),
         };
-        let found = search(&[0], 3, &mut make);
+        let mut found = search(&[0], 3, &mut make);
+        make.measure(&mut found.first);
         (found, make.counted)
     }
 
     fn size(scans: &[Candidate]) -> usize {
         scans
             .iter()
-            .flat_map(|scan| &scan.coded)
-            .map(Vec::len)
+            .map(|scan| scan.size.unwrap_or(scan.least))
             .sum()
     }
 
@@ -311,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn codes_only_what_may_be_smaller() {
+    fn measures_only_what_may_be_smaller() {
         let mut make = Sizes {
             cost: |scan: &Scan| 100 * scan.to,
             more: 5,
@@ -321,11 +302,11 @@ mod tests {
         let mut many = make.count(&[ac(0, 1, 3, 0, 0)]);
         assert!(!smaller(&mut many, &mut few, &make));
         assert!(smaller(&mut few, &mut many, &make));
-        assert!(few[0].coded.is_some() && many[0].coded.is_none());
+        assert!(few[0].size.is_some() && many[0].size.is_none());
         // The same size is not smaller, and takes both to know.
         let mut same = make.count(&[ac(0, 1, 2, 0, 0)]);
         assert!(!smaller(&mut same, &mut few, &make));
-        assert!(same[0].coded.is_some());
+        assert!(same[0].size.is_some());
     }
 
     #[test]

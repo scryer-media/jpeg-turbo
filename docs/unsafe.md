@@ -15,9 +15,9 @@ every architecture included. "Blocks" are `unsafe {` and "functions" are
 | AArch64 kernels (`idct/{neon,neon_islow}.rs`, `color_convert/{neon64,neon_ycc}.rs`, `upsampler/neon.rs`, `unsafe_utils_neon.rs`, `nonzero.rs`) | 59 | 41 |
 | Choice of a kernel (`idct.rs`, `color_convert.rs`, `upsampler.rs`, `mcu.rs`) | 76 | 0 |
 | Encoder kernels (`encode/kernels/{neon,x86,avx2,avx512}.rs`, `encode/masks.rs`) | 41 | 0 |
-| Choice of an encoder kernel (`encode/{fdct,picture,quant,samples,tally,trellis}.rs`, `encode/picture/speed.rs`) | 21 | 0 |
+| Choice of an encoder kernel (`encode/{coding,fdct,picture,quant,samples,tally,trellis}.rs`, `encode/picture/speed.rs`) | 20 | 0 |
 | Adaptive quantization (`encode/adaptive.rs`) | 3 | 0 |
-| **All** | **276** | **65** |
+| **All** | **275** | **65** |
 
 ## What kinds, and what checks each
 

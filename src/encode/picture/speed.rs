@@ -10,7 +10,17 @@
 
 use std::{hint::black_box, time::Instant};
 
-use super::{super::kernels::each_level, *};
+use super::{
+    super::{
+        bits::Sink,
+        coding::{code_all, write_with},
+        kernels::each_level,
+        output::Held,
+        store::{Packed, packed},
+        tally::{self, Tally},
+    },
+    *,
+};
 use crate::Effort;
 
 /// Times `run`, which goes over `units` of something, with each level.
@@ -82,16 +92,25 @@ fn picture(width: usize, height: usize, detail: f32) -> Vec<u8> {
     out
 }
 
-/// The picture before its coefficients are coded.
+/// The picture before its levels are coded.
 fn transformed<'a>(options: &EncodeOptions<'a>, pixels: &[u8], width: usize) -> Picture<'a> {
     let height = pixels.len() / width / 3;
     let subsampling = Some(Subsampling::I444);
     let size = [width, height].map(|side| u16::try_from(side).expect("a small picture"));
-    let mut picture = Picture::new(options, size[0], size[1], subsampling).expect("it fits");
+    let picture = Picture::new(options, size[0], size[1], subsampling, false);
+    let mut picture = picture.expect("it fits");
     for row in pixels.chunks_exact(width * 3) {
-        picture.push_pixels(row, Pixels::Rgb);
+        let result = picture.push_pixels(row, Pixels::Rgb, &mut Held::new());
+        result.expect("it fits");
     }
     picture
+}
+
+/// Codes a scan into nothing.
+fn run<S: Sink>(scan: &Scan, planes: &[Plane], mut sink: S) -> S {
+    let result = code_all(scan, planes, 0, &mut sink, |_| Ok::<_, ()>(()));
+    result.expect("nothing fails");
+    sink
 }
 
 /// Blocks of which each has `count` coefficients with small values, the most of
@@ -145,15 +164,14 @@ fn speed_of_kernels() {
     let options = EncodeOptions::new(80).with_trellis(false);
     let mut held = transformed(&options, &pixels, width);
     let quantizer = &held.levels[0].quantizer;
-    let luma = &mut held.components[0];
+    let luma = &mut held.units.components[0];
     for (what, plain, deringing) in [
         ("transform", false, false),
         ("transform, looking for white", false, true),
         ("transform and quantizer", true, true),
     ] {
         time(what, "block", width / 8, 3000, || {
-            (luma.filled, luma.blocks_high) = (8, 0);
-            luma.blocks.clear();
+            luma.filled = 8;
             luma.transform(quantizer, plain, deringing);
             black_box(&luma.blocks);
         });
@@ -164,6 +182,7 @@ fn speed_of_kernels() {
 
     for count in [1, 2, 3, 5, 8, 16, 40] {
         let blocks = blocks_with(count);
+        let bytes = packed(&blocks);
         for (what, divisions) in [
             ("all divisions", 0..tally::DIVISIONS.len()),
             ("one division", tally::USUAL),
@@ -171,11 +190,11 @@ fn speed_of_kernels() {
             let mut tally = Tally::new(0, 0, divisions);
             let what = format!("tally, {count} coefficients, {what}");
             time(&what, "block", blocks.len(), 300, || {
-                tally.blocks(black_box(&blocks));
+                tally.blocks(black_box(Packed::of(&bytes)));
             });
         }
         #[cfg(target_arch = "x86_64")]
-        tried::tallies(&blocks);
+        tried::tallies(Packed::of(&bytes));
     }
 }
 
@@ -186,7 +205,7 @@ mod tried {
     use super::{
         super::super::{
             kernels::{Avx2, Avx512, x86},
-            masks::{Refined, Symbols},
+            masks::{Refined, Symbols, Vectors},
         },
         *,
     };
@@ -264,8 +283,8 @@ mod tried {
     }
 
     /// From how many coefficients on all symbols of a block are found at once.
-    pub(super) fn tallies(blocks: &[Block]) {
-        fn run<const MANY: u32>((widest, wide): (Avx512, Avx2), blocks: &[Block]) {
+    pub(super) fn tallies(blocks: Packed<'_>) {
+        fn run<const MANY: u32>((widest, wide): (Avx512, Avx2), blocks: Packed<'_>) {
             let mut tally = Tally::new(0, 0, tally::USUAL);
             let vectors = Tried::<MANY, true, true>(widest, wide);
             // SAFETY: the CPU has the features, or there were no `widest`.
@@ -276,7 +295,7 @@ mod tried {
             return;
         };
         turns(
-            blocks.len(),
+            blocks.count(),
             300,
             [
                 ("at once from 3 on", &mut || run::<3>(has, blocks)),
@@ -291,8 +310,7 @@ mod tried {
     /// The masks and the correction bits of a scan.
     pub(super) fn scans<const KIND: u8, S: Sink>(
         scan: &Scan,
-        components: &[Component],
-        blocks: usize,
+        blocks: &[Block],
         sink: impl Fn() -> S,
     ) {
         #[target_feature(
@@ -301,10 +319,11 @@ mod tried {
         fn widest<const KIND: u8, S: Sink>(
             vectors: impl Vectors,
             scan: &Scan,
-            components: &[Component],
+            blocks: &[Block],
             sink: &mut S,
         ) {
-            code_with::<KIND, S>(vectors, scan, components, &mut Coder::new(*scan, 0), sink);
+            let blocks = Blocks::Alone(blocks);
+            coding::code_with::<KIND, S>(vectors, scan, blocks, &mut Coder::new(*scan, 0), sink);
         }
         let Some((a, b)) = both() else {
             return;
@@ -312,26 +331,26 @@ mod tried {
         let mut sinks = [sink(), sink(), sink()];
         let [first, second, third] = &mut sinks;
         turns(
-            blocks,
+            blocks.len(),
             15,
             [
                 ("masks of 512 bits, pext", &mut || {
                     *first = sink();
                     let vectors = Tried::<3, true, true>(a, b);
                     // SAFETY: the CPU has the features, or there were no `a`.
-                    unsafe { widest::<KIND, S>(vectors, scan, components, first) };
+                    unsafe { widest::<KIND, S>(vectors, scan, blocks, first) };
                 }),
                 ("masks of 256 bits, pext", &mut || {
                     *second = sink();
                     let vectors = Tried::<3, true, false>(a, b);
                     // SAFETY: as above.
-                    unsafe { widest::<KIND, S>(vectors, scan, components, second) };
+                    unsafe { widest::<KIND, S>(vectors, scan, blocks, second) };
                 }),
                 ("masks of 512 bits, no pext", &mut || {
                     *third = sink();
                     let vectors = Tried::<3, false, true>(a, b);
                     // SAFETY: as above.
-                    unsafe { widest::<KIND, S>(vectors, scan, components, third) };
+                    unsafe { widest::<KIND, S>(vectors, scan, blocks, third) };
                 }),
             ],
         );
@@ -360,8 +379,7 @@ mod tried {
         let luma = std::cell::RefCell::new(luma);
         let run = |way: &dyn Fn(&mut Component)| {
             let luma = &mut **luma.borrow_mut();
-            (luma.filled, luma.blocks_high) = (8, 0);
-            luma.blocks.clear();
+            luma.filled = 8;
             way(luma);
             black_box(&luma.blocks);
         };
@@ -394,8 +412,12 @@ fn speed_of_scans() {
         let pixels = picture(width, height, detail);
         let options = EncodeOptions::new(80).with_trellis(false);
         let held = transformed(&options, &pixels, width);
-        let components = &held.components[..];
-        let luma = &components[0].blocks;
+        let Stage::Kept(planes) = &held.stage else {
+            panic!("the levels are kept");
+        };
+        let blocks = planes[0].rows().flatten().map(|sparse| sparse.block());
+        let luma = &blocks.collect::<Vec<Block>>()[..];
+        let bytes = packed(luma);
         for (what, divisions) in [
             ("all divisions", 0..tally::DIVISIONS.len()),
             ("one division", tally::USUAL),
@@ -403,11 +425,11 @@ fn speed_of_scans() {
             let mut tally = Tally::new(0, 0, divisions);
             let what = format!("tally, {what}, {kind}");
             time(&what, "block", luma.len(), 30, || {
-                tally.blocks(black_box(luma));
+                tally.blocks(black_box(Packed::of(&bytes)));
             });
         }
         #[cfg(target_arch = "x86_64")]
-        tried::tallies(luma);
+        tried::tallies(Packed::of(&bytes));
         let first = Scan {
             first: 0,
             components: 1,
@@ -426,24 +448,23 @@ fn speed_of_scans() {
             ("first", first),
             ("refining", refining),
         ] {
-            let components = &components[..scan.components];
-            let blocks = components
+            let blocks = planes[..scan.components]
                 .iter()
-                .map(|component| component.blocks.len())
+                .map(|plane| plane.shape().blocks())
                 .sum();
-            let mut counts = code_all(&scan, components, 0, Counter::new()).counts;
+            let mut counts = run(&scan, planes, Counter::new()).counts;
             time(
                 &format!("count, {what}, {kind}"),
                 "block",
                 blocks,
                 15,
                 || {
-                    counts = code_all(&scan, components, 0, Counter::new()).counts;
+                    counts = run(&scan, planes, Counter::new()).counts;
                 },
             );
             let tables = tables_of(&scan, |number, _| Table::optimal(&counts[number]));
             let codes = codes_of(&tables);
-            let mut out = Vec::new();
+            let mut out: Vec<u8> = Vec::new();
             time(
                 &format!("write, {what}, {kind}"),
                 "block",
@@ -451,17 +472,17 @@ fn speed_of_scans() {
                 15,
                 || {
                     out.clear();
-                    write_with(&scan, components, 0, &codes, &mut out);
+                    write_with(&scan, planes, 0, &codes, &mut out).expect("it fits");
                 },
             );
             #[cfg(target_arch = "x86_64")]
-            if scan.kind() == entropy::REFINED_AC {
-                const KIND: u8 = entropy::REFINED_AC;
+            if scan.kind() == super::super::entropy::REFINED_AC {
+                const KIND: u8 = super::super::entropy::REFINED_AC;
                 println!("  count");
-                tried::scans::<KIND, _>(&scan, components, blocks, Counter::new);
+                tried::scans::<KIND, _>(&scan, luma, Counter::new);
                 println!("  write");
                 let writer = || Writer::new(&codes, scan.low, Vec::new());
-                tried::scans::<KIND, _>(&scan, components, blocks, writer);
+                tried::scans::<KIND, _>(&scan, luma, writer);
             }
         }
     }

@@ -1,6 +1,6 @@
 //! Why a picture was not encoded.
 
-use std::{error::Error, fmt};
+use std::{error::Error, fmt, io};
 
 use super::EncodeInput;
 use crate::{Channel, Layout};
@@ -142,6 +142,8 @@ pub enum EncodeError {
     },
     /// There is no memory for the picture.
     OutOfMemory,
+    /// The writer that the file goes to failed.
+    Write(io::ErrorKind),
 }
 
 impl fmt::Display for EncodeError {
@@ -239,6 +241,7 @@ impl fmt::Display for EncodeError {
                 "encoding the JPEG picture may take {estimate} bytes, over the limit of {limit}"
             ),
             Self::OutOfMemory => f.write_str("out of memory while encoding JPEG"),
+            Self::Write(kind) => write!(f, "writing the JPEG file failed: {kind}"),
         }
     }
 }

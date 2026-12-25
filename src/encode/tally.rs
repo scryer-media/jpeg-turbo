@@ -10,10 +10,10 @@
 use std::ops::Range;
 
 use super::{
-    Block,
     entropy::{MAX_RUN, Scan, category},
     huffman::Counts,
     masks::{Base, Symbols, Vectors},
+    store::{Packed, Sparse},
 };
 
 /// Where the coefficients may be divided: the last one of the first scan.
@@ -114,7 +114,8 @@ impl Tally {
         }
     }
 
-    pub(super) fn blocks(&mut self, blocks: &[Block]) {
+    /// Counts what the next blocks have.
+    pub(super) fn blocks(&mut self, blocks: Packed<'_>) {
         #[cfg(target_arch = "x86_64")]
         if let Some(vectors) = super::kernels::Avx512::get() {
             // SAFETY: the CPU has these features.
@@ -123,7 +124,7 @@ impl Tally {
         #[cfg(target_arch = "x86_64")]
         if let Some(vectors) = super::kernels::Avx2::get() {
             #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
-            fn wide(this: &mut Tally, vectors: super::kernels::Avx2, blocks: &[Block]) {
+            fn wide(this: &mut Tally, vectors: super::kernels::Avx2, blocks: Packed<'_>) {
                 this.blocks_with(vectors, blocks);
             }
             // SAFETY: the CPU has these features.
@@ -133,7 +134,7 @@ impl Tally {
     }
 
     #[inline(always)]
-    fn blocks_with(&mut self, vectors: impl Vectors, blocks: &[Block]) {
+    fn blocks_with(&mut self, vectors: impl Vectors, blocks: Packed<'_>) {
         let mut symbols = Symbols::NONE;
         for block in blocks {
             if self.interval > 0 {
@@ -143,7 +144,7 @@ impl Tally {
                 }
                 self.left -= 1;
             }
-            self.block(vectors, block, &mut symbols);
+            self.block(vectors, &block, &mut symbols);
         }
     }
 
@@ -161,46 +162,77 @@ impl Tally {
 
     /// `symbols` is room for those of a block.
     #[inline(always)]
-    fn block<V: Vectors>(&mut self, vectors: V, block: &Block, symbols: &mut Symbols) {
-        let all = vectors.present(block, self.low) & !1;
+    fn block<V: Vectors>(&mut self, vectors: V, sparse: &Sparse<'_>, symbols: &mut Symbols) {
+        let low = self.low;
+        if let Some((all, levels)) = sparse.narrow(low, &mut [0; 64])
+            && all.count_ones() < V::MANY
+        {
+            let bits = |level: Option<&u8>| {
+                let level = level.map_or(0, |&level| (level as i8).unsigned_abs());
+                category(i32::from(level >> low))
+            };
+            let bits_of = |at: usize| {
+                let before = all & !(!0 << at);
+                bits(levels.get(before.count_ones() as usize))
+            };
+            let mut next = levels.iter();
+            return self.few(all, |_| bits(next.next()), bits_of);
+        }
+        let block = &sparse.block();
+        let all = vectors.present(block, low);
+        let bits_of = |at: usize| category(i32::from(block[at].unsigned_abs() >> low));
+        if all.count_ones() < V::MANY {
+            return self.few(all, bits_of, bits_of);
+        }
+        self.add_empty();
+        let mut long = vectors.symbols(block, all, low, &PART, symbols);
+        let parts = self.parts.as_flattened_mut();
+        for &index in &symbols.index[..all.count_ones() as usize] {
+            parts[usize::from(index)] += 1;
+        }
+        while long != 0 {
+            let at = long.trailing_zeros() as usize & 63;
+            long &= long - 1;
+            let index = symbols.index[at] | 0xFF;
+            parts[usize::from(index) - 0x0F] += u32::from(symbols.zeros[at] / 16);
+        }
+        self.ends(all, bits_of);
+    }
+
+    /// Counts a block one coefficient after the other. `all` are those there are,
+    /// `next` gives the bits of each in turn and `bits_of` those of any.
+    #[inline(always)]
+    fn few(
+        &mut self,
+        all: u64,
+        mut next: impl FnMut(usize) -> u32,
+        bits_of: impl Fn(usize) -> u32,
+    ) {
         if all == 0 {
             self.empty += 1;
             return;
         }
         self.add_empty();
-
-        // The symbols in the scan of all coefficients.
-        let bits_of = |at: usize| category(i32::from(block[at].unsigned_abs() >> self.low));
-        let number = all.count_ones();
-        if number >= V::MANY {
-            let mut long = vectors.symbols(block, all, self.low, &PART, symbols);
-            let parts = self.parts.as_flattened_mut();
-            for &index in &symbols.index[..number as usize] {
-                parts[usize::from(index)] += 1;
-            }
-            while long != 0 {
-                let at = long.trailing_zeros() as usize & 63;
-                long &= long - 1;
-                let index = symbols.index[at] | 0xFF;
-                parts[usize::from(index) - 0x0F] += u32::from(symbols.zeros[at] / 16);
-            }
-        } else {
-            let mut left = all;
-            let mut next = 1;
-            while left != 0 {
-                let at = left.trailing_zeros() as usize & 63;
-                left &= left - 1;
-                let zeros = at - next;
-                next = at + 1;
-                let symbol = (zeros % 16 * 16) as u8 | bits_of(at) as u8;
-                let part = &mut self.parts[usize::from(PART[at]) % PARTS];
-                part[usize::from(symbol)] += 1;
-                if zeros > 15 {
-                    part[0xF0] += zeros as u32 / 16;
-                }
+        let mut left = all;
+        let mut from = 1;
+        while left != 0 {
+            let at = left.trailing_zeros() as usize & 63;
+            left &= left - 1;
+            let zeros = at - from;
+            from = at + 1;
+            let symbol = (zeros % 16 * 16) as u8 | next(at) as u8;
+            let part = &mut self.parts[usize::from(PART[at]) % PARTS];
+            part[usize::from(symbol)] += 1;
+            if zeros > 15 {
+                part[0xF0] += zeros as u32 / 16;
             }
         }
+        self.ends(all, bits_of);
+    }
 
+    /// Counts what each division changes, and where each scan ends in a block.
+    #[inline(always)]
+    fn ends(&mut self, all: u64, bits_of: impl Fn(usize) -> u32) {
         let last = 63 - all.leading_zeros() as usize;
         for number in self.divisions.clone() {
             let division = DIVISIONS[number];
@@ -291,7 +323,7 @@ impl Tally {
 #[target_feature(
     enable = "avx2,bmi1,bmi2,lzcnt,popcnt,avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2"
 )]
-pub(super) fn widest(tally: &mut Tally, vectors: impl Vectors, blocks: &[Block]) {
+pub(super) fn widest(tally: &mut Tally, vectors: impl Vectors, blocks: Packed<'_>) {
     tally.blocks_with(vectors, blocks);
 }
 
@@ -299,8 +331,10 @@ pub(super) fn widest(tally: &mut Tally, vectors: impl Vectors, blocks: &[Block])
 mod tests {
     use super::{
         super::{
+            Block,
             bits::{AC, Counter, Sink},
             entropy::Coder,
+            store::packed,
         },
         *,
     };
@@ -328,6 +362,7 @@ mod tests {
         blocks.resize(blocks.len() + 40_000, [0; 64]);
         blocks.extend_from_within(..500);
         blocks.resize(blocks.len() + 2 * MAX_RUN as usize - 7, [0; 64]);
+        let bytes = packed(&blocks);
         let all = 0..DIVISIONS.len();
         for (interval, divisions) in [
             (0, all.clone()),
@@ -338,7 +373,7 @@ mod tests {
         ] {
             for low in 0..4 {
                 let mut tally = Tally::new(low, interval, divisions.clone());
-                tally.blocks(&blocks);
+                tally.blocks(Packed::of(&bytes));
                 tally.finish();
                 for (from, to) in RANGES {
                     let scan = Scan {

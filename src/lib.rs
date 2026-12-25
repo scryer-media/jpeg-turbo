@@ -63,6 +63,10 @@
 //! the most memory an encode may take, and [`EncodeOptions::with_max_memory`]
 //! refuses one that may take more.
 //!
+//! [`encode_rgb8_into`] and the functions like it, and [`RowWriter`], write the
+//! file to an [`std::io::Write`] as it is made instead of holding it. With
+//! [`Effort::Fastest`] the memory then depends on the width alone.
+//!
 //! # Untrusted files
 //!
 //! [`DecodeLimits`] bound the pixels, the width, the height, the scans and the
@@ -117,8 +121,9 @@ pub use decoder::{
 };
 pub use encode::{
     Effort, EncodeError, EncodeInput, EncodeOptions, InputPlane, MetadataKind, PlanarFormat,
-    PlanarImage, QuantTables, RowEncoder, Scans, encode_gray8, encode_planes, encode_rgb8,
-    encode_rgba8,
+    PlanarImage, QuantTables, RowEncoder, RowWriter, Scans, encode_gray8, encode_gray8_into,
+    encode_planes, encode_planes_into, encode_rgb8, encode_rgb8_into, encode_rgba8,
+    encode_rgba8_into,
 };
 pub use errors::{DecodeErrors, UnsupportedSchemes};
 pub use marker::Marker;

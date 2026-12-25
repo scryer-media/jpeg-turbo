@@ -3,6 +3,7 @@
 
 use std::{
     alloc::{GlobalAlloc, Layout as Block, System},
+    io,
     sync::{
         Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering::SeqCst},
@@ -10,9 +11,10 @@ use std::{
 };
 
 use jpeg_turbo::{
-    CodedRows, DecodeError, DecodeLimits, Effort, EncodeError, EncodeInput, EncodeOptions,
-    InputPlane, Layout, MetadataKind, PlanarFormat, PlanarImage, RowEncoder, Scans, Still,
-    encode_gray8, encode_planes, encode_rgb8, encode_rgba8, read,
+    Channel, CodedRows, DecodeError, DecodeLimits, Effort, EncodeError, EncodeInput, EncodeOptions,
+    InputPlane, Layout, MetadataKind, PlanarFormat, PlanarImage, PlaneRows, RowEncoder, RowWriter,
+    Scans, Still, encode_gray8, encode_gray8_into, encode_planes, encode_planes_into, encode_rgb8,
+    encode_rgb8_into, encode_rgba8, encode_rgba8_into, read,
 };
 
 /// The system's allocator, and how much of it is in use.
@@ -61,21 +63,12 @@ unsafe impl GlobalAlloc for Counted {
 #[global_allocator]
 static ALLOCATOR: Counted = Counted;
 
-/// What an estimate may be over three times what was measured.
-const SLACK: u64 = 1 << 19;
-
 /// What `run` gives, and the most bytes that were allocated.
 fn most<T>(run: impl FnOnce() -> T) -> (T, u64) {
     let before = USED.load(SeqCst);
     MOST.store(before, SeqCst);
     let result = run();
     (result, (MOST.load(SeqCst) - before) as u64)
-}
-
-/// The size of the file, and the most bytes that were allocated.
-fn measure(pixels: &[u8], w: u32, h: u32, options: &EncodeOptions<'_>) -> (u64, u64) {
-    let (file, taken) = most(|| encode_rgb8(pixels, w, h, options).unwrap());
-    (file.len() as u64, taken)
 }
 
 /// A smooth picture, one of noise, and one of noise that is black or white.
@@ -96,22 +89,16 @@ fn pictures(w: u32, h: u32) -> [Vec<u8>; 3] {
     })
 }
 
-/// Calls `check` with options, and whether they keep the whole picture.
-fn each_mode(mut check: impl FnMut(&EncodeOptions<'_>, bool)) {
+/// Calls `check` with options.
+fn each_mode(mut check: impl FnMut(&EncodeOptions<'_>)) {
     // Each is with trellis, adaptive or neither.
     let quantizers = [(true, false), (false, true), (false, false)];
     for quality in [1, 80, 100] {
         for subsampling in [Layout::I420, Layout::I444] {
-            for effort in [
-                Effort::Best,
-                Effort::Balanced,
-                Effort::Fast,
-                Effort::Fastest,
-            ] {
+            for effort in EFFORTS {
                 let options = EncodeOptions::new(quality).with_subsampling(subsampling);
                 for threads in [1, 8] {
-                    let options = options.with_effort(effort).with_threads(threads);
-                    check(&options, effort != Effort::Fastest);
+                    check(&options.with_effort(effort).with_threads(threads));
                 }
             }
             for mode in 0..5 {
@@ -128,7 +115,6 @@ fn each_mode(mut check: impl FnMut(&EncodeOptions<'_>, bool)) {
                                 .with_optimized_huffman(mode < 4)
                                 .with_trellis(trellis)
                                 .with_adaptive_quantization(adaptive),
-                            mode < 4,
                         );
                     }
                 }
@@ -137,23 +123,60 @@ fn each_mode(mut check: impl FnMut(&EncodeOptions<'_>, bool)) {
     }
 }
 
+const EFFORTS: [Effort; 4] = [
+    Effort::Best,
+    Effort::Balanced,
+    Effort::Fast,
+    Effort::Fastest,
+];
+
+/// The ways to encode a picture, by what is held besides the picture's levels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Way {
+    /// Whole, the file held or written.
+    Whole,
+    WholeInto,
+    /// In rows.
+    Rows,
+    RowsInto,
+}
+
+const WAYS: [Way; 4] = [Way::Whole, Way::WholeInto, Way::Rows, Way::RowsInto];
+
+/// The most bytes that an encode allocated, and its estimate.
+fn measure(
+    samples: &[u8],
+    size: (u32, u32),
+    input: EncodeInput,
+    options: &EncodeOptions<'_>,
+    way: Way,
+) -> (u64, u64) {
+    let (w, h) = size;
+    let estimate = match way {
+        Way::Whole | Way::Rows => options.memory_estimate(w, h, input),
+        Way::WholeInto | Way::RowsInto => options.memory_estimate_into(w, h, input),
+    };
+    let (result, taken) = most(|| match way {
+        Way::Whole => encode(samples, size, input, options).map(|_| ()),
+        Way::WholeInto => encode_into(samples, size, input, options, io::sink()),
+        Way::Rows | Way::RowsInto => encode_rows(samples, size, input, options, way),
+    });
+    result.unwrap();
+    (taken, estimate.unwrap())
+}
+
 #[test]
 fn an_encode_takes_at_most_the_estimate() {
     let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
-    let (w, h) = (500, 400);
+    let (w, h) = (300, 200);
     for (number, pixels) in pictures(w, h).iter().enumerate() {
-        each_mode(|options, is_kept| {
-            let (_, taken) = measure(pixels, w, h, options);
-            let estimate = options.memory_estimate(w, h, EncodeInput::Rgb8).unwrap();
-            assert!(
-                taken <= estimate,
-                "picture {number}, {options:?}: took {taken}, estimated {estimate}"
-            );
-            // What is written as the rows come is little but the file.
-            if is_kept {
+        each_mode(|options| {
+            for way in WAYS {
+                let input = EncodeInput::Rgb8;
+                let (taken, estimate) = measure(pixels, (w, h), input, options, way);
                 assert!(
-                    estimate <= 3 * taken + SLACK,
-                    "picture {number}, {options:?}: took {taken}, estimated {estimate}"
+                    taken <= estimate,
+                    "picture {number}, {options:?}, {way:?}: took {taken}, estimated {estimate}"
                 );
             }
         });
@@ -166,33 +189,152 @@ fn a_small_picture_takes_at_most_the_estimate() {
     for (w, h) in [(1, 1), (17, 9), (200, 3), (3, 200)] {
         let metadata = vec![7; 30_000];
         for pixels in pictures(w, h) {
-            each_mode(|options, is_kept| {
+            each_mode(|options| {
                 let options = options.with_icc_profile(&metadata).with_exif(&metadata);
-                let (_, taken) = measure(&pixels, w, h, &options);
-                let estimate = options.memory_estimate(w, h, EncodeInput::Rgb8).unwrap();
-                assert!(
-                    taken <= estimate,
-                    "{w}x{h}: took {taken}, estimated {estimate}"
-                );
-                assert!(!is_kept || estimate <= 3 * taken + SLACK);
+                for way in WAYS {
+                    let input = EncodeInput::Rgb8;
+                    let (taken, estimate) = measure(&pixels, (w, h), input, &options, way);
+                    assert!(
+                        taken <= estimate,
+                        "{w}x{h}, {options:?}, {way:?}: took {taken}, estimated {estimate}"
+                    );
+                }
             });
         }
     }
 }
 
+/// The quantization table of luma, zigzag.
+fn table(file: &[u8]) -> [f64; 64] {
+    let at = file.windows(2).position(|bytes| bytes == [0xff, 0xdb]);
+    std::array::from_fn(|entry| file[at.unwrap() + 5 + entry].into())
+}
+
+/// Planes of blocks in which every coefficient has a level that is not zero, as
+/// near to `level` as the range of samples lets it. The signs are random.
+fn full_blocks(table: &[f64; 64], level: f64, w: usize, h: usize) -> Vec<u8> {
+    let mut zigzag: Vec<usize> = (0..64).collect();
+    zigzag.sort_by_key(|at| {
+        let (y, x) = (at / 8, at % 8);
+        (x + y, if (x + y) % 2 == 0 { x } else { y })
+    });
+    let wave = |frequency: usize, at: usize| {
+        let scale = if frequency == 0 {
+            0.125_f64.sqrt()
+        } else {
+            0.5
+        };
+        scale * (((2 * at + 1) * frequency) as f64 * std::f64::consts::PI / 16.0).cos()
+    };
+    let mut state = 1_u32;
+    let blocks: Vec<[u8; 64]> = (0..61)
+        .map(|_| {
+            let mut samples = [128.0; 64];
+            for (&place, entry) in zigzag.iter().zip(table).skip(1) {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let sign = if state & 1024 == 0 { 1.0 } else { -1.0 };
+                for (at, sample) in samples.iter_mut().enumerate() {
+                    let waves = wave(place / 8, at / 8) * wave(place % 8, at % 8);
+                    *sample += sign * level * entry * waves;
+                }
+            }
+            samples.map(|sample| sample.round() as u8)
+        })
+        .collect();
+    let mut samples = Vec::with_capacity(w * h);
+    for at in 0..w * h {
+        let (y, x) = (at / w, at % w);
+        let block = &blocks[(y / 8 * w.div_ceil(8) + x / 8) % blocks.len()];
+        samples.push(block[y % 8 * 8 + x % 8]);
+    }
+    samples
+}
+
+/// The estimate is for the picture that takes the most, and these are near it:
+/// noise of black and white, and blocks in which no level is zero. All planes
+/// are the same.
 #[test]
-fn rows_are_not_kept_for_a_file_that_is_written_at_once() {
+fn an_estimate_is_near_what_noise_takes() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    for (w, h) in [(70, 100), (500, 750), (1920, 80)] {
+        let [.., strong] = pictures(w, h);
+        for layout in [Layout::I400, Layout::I420, Layout::I444] {
+            for quality in [50, 80, 95] {
+                let input = EncodeInput::Planes(layout);
+                let file = encode(&strong, (w, h), input, &EncodeOptions::new(quality)).unwrap();
+                let table = table(&file);
+                let full =
+                    [1.0, 3.0].map(|level| full_blocks(&table, level, w as usize, h as usize));
+                for effort in EFFORTS {
+                    let options = EncodeOptions::new(quality).with_effort(effort);
+                    let taken = |way| {
+                        let samples = full.iter().chain([&strong]);
+                        let all =
+                            samples.map(|samples| measure(samples, (w, h), input, &options, way));
+                        all.max().unwrap()
+                    };
+                    for (held, rows) in [(Way::Whole, Way::Rows), (Way::WholeInto, Way::RowsInto)] {
+                        let ((whole, estimate), (rows, _)) = (taken(held), taken(rows));
+                        let taken = whole.max(rows);
+                        // A small constant for tables and rows. The levels and the
+                        // file of a block are each the most there can be, so what
+                        // holds both is thought to take more than any block does.
+                        let tenths = if held == Way::Whole { 17 } else { 13 };
+                        let near = taken * tenths / 10 + (1 << 18);
+                        assert!(
+                            taken <= estimate && estimate <= near,
+                            "{w}x{h} {layout:?}, {options:?}, {held:?}: \
+                             took {taken}, estimated {estimate}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What a photograph takes has little to do with the estimate: nothing of it is
+/// taken before it is needed.
+#[test]
+fn a_smooth_picture_takes_few_bytes_a_pixel() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let (w, h) = (1000, 1500);
+    let pixels = &pictures(w, h)[0];
+    for effort in EFFORTS {
+        let options = EncodeOptions::new(80)
+            .with_effort(effort)
+            .with_subsampling(Layout::I420);
+        let input = EncodeInput::Rgb8;
+        let ways: &[Way] = if matches!(effort, Effort::Fast | Effort::Fastest) {
+            &WAYS
+        } else {
+            // In rows the trellis needs the samples kept.
+            &[Way::Whole, Way::WholeInto]
+        };
+        for &way in ways {
+            let (taken, _) = measure(pixels, (w, h), input, &options, way);
+            assert!(taken < u64::from(w * h / 4), "{effort:?}, {way:?}: {taken}");
+        }
+    }
+}
+
+#[test]
+fn only_a_row_of_units_is_held_of_a_file_that_is_written_at_once() {
     let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
     let options = EncodeOptions::new(80)
         .with_progressive(false)
         .with_optimized_huffman(false);
-    let (w, h) = (640, 3000);
-    let pixels = &pictures(w, h)[1];
     let adaptive = options.with_trellis(false).with_adaptive_quantization(true);
+    let input = EncodeInput::Rgb8;
     for options in [options, adaptive] {
-        let (file, taken) = measure(pixels, w, h, &options);
-        // The file may be there twice while it grows, and half as much again.
-        assert!(taken <= 3 * file + 200_000, "took {taken} for {file}");
+        for way in [Way::WholeInto, Way::RowsInto] {
+            let taken = |h| measure(&pictures(640, h)[1], (640, h), input, &options, way);
+            let (short, tall) = (taken(200), taken(2000));
+            assert_eq!(short, tall, "{way:?}");
+            assert!(tall.0 <= 250_000 && tall.1 <= 500_000, "{tall:?}");
+        }
     }
 }
 
@@ -229,6 +371,98 @@ fn encode(
     }
 }
 
+/// The same, written to `out`.
+fn encode_into(
+    samples: &[u8],
+    (w, h): (u32, u32),
+    input: EncodeInput,
+    options: &EncodeOptions<'_>,
+    out: impl io::Write,
+) -> Result<(), EncodeError> {
+    let size = (w * h) as usize;
+    match input {
+        EncodeInput::Rgb8 => encode_rgb8_into(&samples[..size * 3], w, h, options, out),
+        EncodeInput::Rgba8 => encode_rgba8_into(&samples[..size * 4], w, h, options, out),
+        EncodeInput::Gray8 => encode_gray8_into(&samples[..size], w, h, options, out),
+        EncodeInput::Planes(layout) => {
+            let planes = [InputPlane::new(samples, w as usize); 3];
+            let count = if layout == Layout::I400 { 1 } else { 3 };
+            let image = PlanarImage::new(w, h, layout, &planes[..count]);
+            encode_planes_into(&image, options, out)
+        }
+        other => panic!("{other:?} is not measured"),
+    }
+}
+
+/// The same, 16 rows at a time.
+fn encode_rows(
+    samples: &[u8],
+    (w, h): (u32, u32),
+    input: EncodeInput,
+    options: &EncodeOptions<'_>,
+    way: Way,
+) -> Result<(), EncodeError> {
+    enum Encoder<'a> {
+        Held(RowEncoder<'a>),
+        Written(RowWriter<'a, io::Sink>),
+    }
+    let mut encoder = if way == Way::RowsInto {
+        Encoder::Written(RowWriter::new(w, h, input, options, io::sink())?)
+    } else {
+        Encoder::Held(match input {
+            EncodeInput::Rgb8 => RowEncoder::rgb8(w, h, options)?,
+            EncodeInput::Rgba8 => RowEncoder::rgba8(w, h, options)?,
+            EncodeInput::Gray8 => RowEncoder::gray8(w, h, options)?,
+            EncodeInput::Planes(layout) => {
+                RowEncoder::planes(&PlanarFormat::new(w, h, layout), options)?
+            }
+            other => panic!("{other:?} is not measured"),
+        })
+    };
+    for y in (0..h).step_by(16) {
+        let end = h.min(y + 16);
+        let EncodeInput::Planes(layout) = input else {
+            let samples_in = match input {
+                EncodeInput::Rgb8 => 3,
+                EncodeInput::Rgba8 => 4,
+                _ => 1,
+            };
+            let row = samples_in * w as usize;
+            let rows = &samples[y as usize * row..end as usize * row];
+            match &mut encoder {
+                Encoder::Held(encoder) => encoder.push_rows(rows)?,
+                Encoder::Written(encoder) => encoder.push_rows(rows)?,
+            }
+            continue;
+        };
+        let (across, down) = match layout {
+            Layout::I420 => (2, 2),
+            Layout::I422 => (2, 1),
+            _ => (1, 1),
+        };
+        let row = |(channel, across, down): (Channel, u32, u32)| {
+            let rows = y / down..end.div_ceil(down);
+            let samples = &samples[(rows.start * w) as usize..];
+            PlaneRows::new(channel, w.div_ceil(across), rows, w as usize, samples)
+        };
+        let rows = [
+            (Channel::Luma, 1, 1),
+            (Channel::Cb, across, down),
+            (Channel::Cr, across, down),
+        ]
+        .map(row);
+        let rows = &rows[..if layout == Layout::I400 { 1 } else { 3 }];
+        match &mut encoder {
+            Encoder::Held(encoder) => encoder.push_plane_rows(rows)?,
+            Encoder::Written(encoder) => encoder.push_plane_rows(rows)?,
+        }
+    }
+    match encoder {
+        Encoder::Held(encoder) => encoder.finish().map(|_| ()),
+        Encoder::Written(encoder) => encoder.finish().map(|_| ()),
+    }
+}
+
 /// Noise for each of [`INPUTS`].
 fn noise(w: u32, h: u32) -> Vec<u8> {
     let [_, noise, _] = pictures(w, h.div_ceil(3) * 4);
@@ -238,21 +472,17 @@ fn noise(w: u32, h: u32) -> Vec<u8> {
 #[test]
 fn every_input_takes_at_most_its_estimate() {
     let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
-    for (w, h) in [(300, 200), (17, 9)] {
+    for (w, h) in [(120, 90), (17, 9)] {
         let samples = noise(w, h);
         for input in INPUTS {
-            each_mode(|options, is_kept| {
-                let estimate = options.memory_estimate(w, h, input).unwrap();
-                let (file, taken) = most(|| encode(&samples, (w, h), input, options));
-                file.unwrap();
-                assert!(
-                    taken <= estimate,
-                    "{input:?}, {options:?}: took {taken}, estimated {estimate}"
-                );
-                assert!(
-                    !is_kept || estimate <= 3 * taken + SLACK,
-                    "{input:?}, {options:?}: took {taken}, estimated {estimate}"
-                );
+            each_mode(|options| {
+                for way in WAYS {
+                    let (taken, estimate) = measure(&samples, (w, h), input, options, way);
+                    assert!(
+                        taken <= estimate,
+                        "{input:?}, {options:?}, {way:?}: took {taken}, estimated {estimate}"
+                    );
+                }
             });
         }
     }
@@ -379,9 +609,12 @@ fn a_file_encoded_again_by_rows_takes_a_band_and_what_the_encoder_keeps() {
                 let (expected, encoder) = most(|| encode_planes(&image, &options).unwrap());
                 let (file, taken) = most(|| again(&still, &options));
                 assert!(file == expected, "{context}");
+                // In rows the trellis needs the samples kept.
+                let samples = if effort == Effort::Best { whole } else { 0 };
+                let kept = encoder + samples as u64;
                 assert!(
-                    taken <= decoder + encoder,
-                    "{context}: took {taken}, the decoder alone {decoder} and the encoder {encoder}"
+                    taken <= decoder + kept,
+                    "{context}: took {taken}, the decoder alone {decoder} and the encoder {kept}"
                 );
                 let estimate = options.memory_estimate(w, h, EncodeInput::Planes(layout));
                 assert!(encoder <= estimate.unwrap(), "{context}: {encoder}");

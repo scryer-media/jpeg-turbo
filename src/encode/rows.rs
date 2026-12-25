@@ -1,9 +1,10 @@
 //! Encoding a picture that comes a few rows at a time.
 
-use std::fmt;
+use std::{fmt, io};
 
 use super::{
     EncodeError, EncodeInput, EncodeOptions,
+    output::{Held, Output, Written},
     picture::{Picture, Pixels},
     planar::{self, PlanarFormat},
 };
@@ -29,9 +30,8 @@ use crate::PlaneRows;
 /// ```
 #[must_use = "`finish` makes the file"]
 pub struct RowEncoder<'a> {
-    picture: Picture<'a>,
-    input: EncodeInput,
-    height: u32,
+    rows: Rows<'a>,
+    file: Held,
 }
 
 impl<'a> RowEncoder<'a> {
@@ -93,22 +93,143 @@ impl<'a> RowEncoder<'a> {
         Self::new(format.width(), format.height(), options, format.input())
     }
 
-    pub(super) fn new(
+    fn new(
         width: u32,
         height: u32,
         options: &EncodeOptions<'a>,
         input: EncodeInput,
     ) -> Result<Self, EncodeError> {
-        Ok(Self {
-            picture: options.picture(width, height, input)?,
-            input,
-            height,
-        })
+        let mut file = Held::new();
+        let rows = Rows::new(width, height, options, input, &mut file)?;
+        Ok(Self { rows, file })
     }
 
     /// Takes the next rows of pixels, any whole number of them. When this gives an
-    /// error none of them was taken.
+    /// error other than [`EncodeError::OutOfMemory`] none of them was taken.
     pub fn push_rows(&mut self, rows: &[u8]) -> Result<(), EncodeError> {
+        self.rows.push(rows, &mut self.file)
+    }
+
+    /// Takes the next rows of every plane, for an encoder made with
+    /// [`planes`](Self::planes): those of the luma, and in colour then those of the
+    /// blue and of the red colour difference that belong to them. When this gives
+    /// an error other than [`EncodeError::OutOfMemory`] none of them was taken.
+    ///
+    /// Any number of rows may come at a time that does not divide a row of
+    /// chroma: in 4:2:0 an even number of rows of luma, except at the end of a
+    /// picture whose height is odd.
+    pub fn push_plane_rows(&mut self, planes: &[PlaneRows<'_>]) -> Result<(), EncodeError> {
+        self.rows.push_planes(planes, &mut self.file)
+    }
+
+    /// Ends the picture and gives the file. All rows must have been pushed.
+    pub fn finish(mut self) -> Result<Vec<u8>, EncodeError> {
+        self.rows.finish(&mut self.file)?;
+        self.file.file()
+    }
+}
+
+impl fmt::Debug for RowEncoder<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.rows.debug("RowEncoder", f)
+    }
+}
+
+/// Encodes as [`RowEncoder`] does, and writes the file to `W` instead of holding
+/// it. [`EncodeOptions::memory_estimate_into`] says what is held besides.
+///
+/// A baseline file with the
+/// [standard Huffman tables](EncodeOptions::with_optimized_huffman), as
+/// [`Effort::Fastest`](crate::Effort::Fastest) has them, is written as the rows
+/// come, some ten thousand bytes at a time. Any other is written by
+/// [`finish`](Self::finish), scan after scan.
+///
+/// ```
+/// use jpeg_turbo::{EncodeInput, EncodeOptions, RowWriter};
+///
+/// let options = EncodeOptions::new(80);
+/// let file = Vec::new(); // or a `File`, or any other writer
+/// let mut encoder = RowWriter::new(320, 200, EncodeInput::Rgb8, &options, file)?;
+/// for y in 0..200 {
+///     encoder.push_rows(&[y; 320 * 3])?;
+/// }
+/// let file = encoder.finish()?;
+/// # assert!(file.starts_with(&[0xFF, 0xD8]) && file.ends_with(&[0xFF, 0xD9]));
+/// # Ok::<(), jpeg_turbo::EncodeError>(())
+/// ```
+#[must_use = "`finish` ends the file"]
+pub struct RowWriter<'a, W> {
+    rows: Rows<'a>,
+    out: Written<W>,
+}
+
+impl<'a, W: io::Write> RowWriter<'a, W> {
+    /// For a picture that comes as `input`. Nothing is written yet.
+    pub fn new(
+        width: u32,
+        height: u32,
+        input: EncodeInput,
+        options: &EncodeOptions<'a>,
+        out: W,
+    ) -> Result<Self, EncodeError> {
+        let mut out = Written(out);
+        let rows = Rows::new(width, height, options, input, &mut out)?;
+        Ok(Self { rows, out })
+    }
+
+    /// Takes rows as [`RowEncoder::push_rows`] does. After an
+    /// [`EncodeError::Write`] every call gives that error again.
+    pub fn push_rows(&mut self, rows: &[u8]) -> Result<(), EncodeError> {
+        self.rows.push(rows, &mut self.out)
+    }
+
+    /// Takes rows as [`RowEncoder::push_plane_rows`] does. After an
+    /// [`EncodeError::Write`] every call gives that error again.
+    pub fn push_plane_rows(&mut self, planes: &[PlaneRows<'_>]) -> Result<(), EncodeError> {
+        self.rows.push_planes(planes, &mut self.out)
+    }
+
+    /// Ends the picture, writes the rest of the file and gives back the writer,
+    /// which is not flushed. All rows must have been pushed.
+    pub fn finish(mut self) -> Result<W, EncodeError> {
+        self.rows.finish(&mut self.out)?;
+        Ok(self.out.0)
+    }
+}
+
+impl<W> fmt::Debug for RowWriter<'_, W> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.rows.debug("RowWriter", f)
+    }
+}
+
+/// What both have in common.
+struct Rows<'a> {
+    picture: Picture<'a>,
+    input: EncodeInput,
+    height: u32,
+    /// Why the file cannot be ended any more.
+    failed: Option<EncodeError>,
+}
+
+impl<'a> Rows<'a> {
+    fn new(
+        width: u32,
+        height: u32,
+        options: &EncodeOptions<'a>,
+        input: EncodeInput,
+        out: &mut dyn Output,
+    ) -> Result<Self, EncodeError> {
+        Ok(Self {
+            picture: options.picture(width, height, input, false, out)?,
+            input,
+            height,
+            failed: None,
+        })
+    }
+
+    fn push(&mut self, rows: &[u8], out: &mut dyn Output) -> Result<(), EncodeError> {
+        self.failed.map_or(Ok(()), Err)?;
         let Some(pixels) = Pixels::of(self.input) else {
             return Err(EncodeError::Input(self.input));
         };
@@ -128,28 +249,33 @@ impl<'a> RowEncoder<'a> {
             });
         }
         for row in rows.chunks_exact(row) {
-            self.picture.push_pixels(row, pixels);
+            self.picture
+                .push_pixels(row, pixels, out)
+                .inspect_err(|&error| self.failed = Some(error))?;
         }
         Ok(())
     }
 
-    /// Takes the next rows of every plane, for an encoder made with
-    /// [`planes`](Self::planes): those of the luma, and in colour then those of the
-    /// blue and of the red colour difference that belong to them. When this gives
-    /// an error none of them was taken.
-    ///
-    /// Any number of rows may come at a time that does not divide a row of
-    /// chroma: in 4:2:0 an even number of rows of luma, except at the end of a
-    /// picture whose height is odd.
-    pub fn push_plane_rows(&mut self, planes: &[PlaneRows<'_>]) -> Result<(), EncodeError> {
+    fn push_planes(
+        &mut self,
+        planes: &[PlaneRows<'_>],
+        out: &mut dyn Output,
+    ) -> Result<(), EncodeError> {
+        self.failed.map_or(Ok(()), Err)?;
         if !matches!(self.input, EncodeInput::Planes(_)) {
             return Err(EncodeError::Input(self.input));
         }
-        planar::push_rows(&mut self.picture, planes)
+        let taken = self.picture.rows();
+        let result = planar::push_rows(&mut self.picture, planes, out);
+        // Rows that are refused are not taken.
+        if self.picture.rows() > taken {
+            self.failed = result.err();
+        }
+        result
     }
 
-    /// Ends the picture and gives the file. All rows must have been pushed.
-    pub fn finish(self) -> Result<Vec<u8>, EncodeError> {
+    fn finish(self, out: &mut dyn Output) -> Result<(), EncodeError> {
+        self.failed.map_or(Ok(()), Err)?;
         let rows = self.picture.rows() as u64;
         if rows != u64::from(self.height) {
             return Err(EncodeError::RowCount {
@@ -157,13 +283,11 @@ impl<'a> RowEncoder<'a> {
                 actual: rows,
             });
         }
-        Ok(self.picture.finish())
+        self.picture.finish(None, out)
     }
-}
 
-impl fmt::Debug for RowEncoder<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RowEncoder")
+    fn debug(&self, name: &str, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct(name)
             .field("input", &self.input)
             .field("height", &self.height)
             .field("rows_taken", &self.picture.rows())

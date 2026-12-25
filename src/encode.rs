@@ -23,6 +23,7 @@
 #[allow(clippy::excessive_precision, clippy::approx_constant)]
 mod adaptive;
 mod bits;
+mod coding;
 mod deringing;
 mod entropy;
 mod error;
@@ -35,6 +36,7 @@ mod kernels;
 mod markers;
 mod masks;
 mod memory;
+mod output;
 mod parallel;
 mod picture;
 mod planar;
@@ -42,16 +44,24 @@ mod quant;
 mod rows;
 mod samples;
 mod scans;
+mod store;
 mod tables;
 mod tally;
 mod trellis;
 
 pub(crate) use self::kernels::HAS_KERNELS;
-use self::picture::{Picture, Pixels};
+
+use std::io;
+
 pub use self::{
     error::{EncodeError, MetadataKind},
     planar::{InputPlane, PlanarFormat, PlanarImage},
-    rows::RowEncoder,
+    rows::{RowEncoder, RowWriter},
+};
+use self::{
+    memory::Estimate,
+    output::{Held, Output, Written},
+    picture::{Picture, Pixels, Whole},
 };
 use crate::Layout;
 
@@ -158,16 +168,22 @@ impl EncodeInput {
 /// quality 80, and the size of the files that look the same to SSIMULACRA 2.
 ///
 /// The time and the file size at equal SSIMULACRA 2, both next to those of
-/// [`Self::Best`], and the memory while encoding, in bytes for each pixel in
-/// 4:2:0 and in 4:4:4. Film and series artwork, 500 to 3840 pixels wide, on one
-/// thread:
+/// [`Self::Best`], and the memory while encoding a whole picture, in bytes for
+/// each pixel in 4:2:0 and in 4:4:4, without the caller's own. Film and series
+/// artwork, on one thread, 500 to 3840 pixels wide, and from 2000 wide for the
+/// memory:
 ///
 /// | | Time | Size | Memory |
 /// | --- | --: | --: | --: |
-/// | `Best` | 1 | 100 % | 3.3, 6.4 |
-/// | `Balanced` | 0.63 to 0.74 | 101 to 102 % | 3.3, 6.4 |
-/// | `Fast` | 0.23 to 0.30 | 103 to 109 % | 3.3, 6.4 |
-/// | `Fastest` | 0.12 to 0.17 | 110 to 121 % | 0.5 |
+/// | `Best` | 1 | 100 % | 0.3 to 0.7, 0.4 to 0.8 |
+/// | `Balanced` | 0.63 to 0.74 | 101 to 102 % | 0.2 to 0.5, 0.3 to 0.7 |
+/// | `Fast` | 0.23 to 0.30 | 103 to 109 % | 0.2 to 0.6, 0.3 to 0.7 |
+/// | `Fastest` | 0.12 to 0.17 | 110 to 121 % | 0.1 to 0.4, 0.2 to 0.5 |
+///
+/// Some of that is the file. Written out as it is made, by [`encode_rgb8_into`]
+/// and the like, `Fastest` holds rows alone, 0.05 bytes for each pixel at these
+/// sizes. A [`RowEncoder`] and a [`RowWriter`] keep the samples of the picture for
+/// the trellis, so with `Best` and `Balanced` they take 1.6 and 3.2.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Effort {
@@ -318,9 +334,8 @@ impl<'a> EncodeOptions<'a> {
     /// is a gain over plain rounding at a lower quality still; at high ones, and
     /// in small pictures in 4:2:0, it is a loss.
     ///
-    /// It takes about 33 bytes per pixel of the width, and 4 for each block of 8
-    /// by 8 pixels of a file that is not written as the rows come. One that is
-    /// still holds one row of units, which is written when the next is there.
+    /// It takes about 33 bytes per pixel of the width. A row of units is held
+    /// until the next is there.
     pub const fn with_adaptive_quantization(mut self, adaptive: bool) -> Self {
         self.adaptive = adaptive;
         self
@@ -390,10 +405,12 @@ impl<'a> EncodeOptions<'a> {
         self
     }
 
-    /// Sets the most bytes an encode may allocate, held against
-    /// [`memory_estimate`](Self::memory_estimate) before memory is taken for the
-    /// picture. An encode that may take more is refused with
-    /// [`EncodeError::TooMuchMemory`]. `u64::MAX` is no limit, and the default.
+    /// Sets the most bytes an encode may allocate. An encode whose
+    /// [`memory_estimate`](Self::memory_estimate) is over it is refused with
+    /// [`EncodeError::TooMuchMemory`], before memory is taken for the picture.
+    /// For a file that is written out the estimate is
+    /// [`memory_estimate_into`](Self::memory_estimate_into). `u64::MAX` is no
+    /// limit, and the default.
     pub const fn with_max_memory(mut self, max_memory: u64) -> Self {
         self.max_memory = max_memory;
         self
@@ -403,27 +420,25 @@ impl<'a> EncodeOptions<'a> {
     /// allocated at one time, the file among them. It leaves out the caller's
     /// own buffers and the stack.
     ///
-    /// The coefficients of the picture take two bytes for each sample: per
-    /// pixel 6 bytes in 4:4:4, 4 in 4:2:2 and 3 in 4:2:0. A baseline file with
-    /// the standard Huffman tables needs only those of one row of minimum coded
-    /// units. [`EncodeOptions::with_adaptive_quantization`] adds about 33 bytes
-    /// per pixel of the width and, unless the file is written as the rows come,
-    /// a sixteenth of a byte per pixel. To this comes what is coded: the file,
-    /// and up to one and a half times as much again for the scans that are
-    /// tried. How large that is depends on the picture, and is counted here for
-    /// one of noise, which takes the most.
+    /// It is what a picture of the strongest noise may take, by the
+    /// quantization tables in use. How long the file gets is the larger part of
+    /// it, and the file is there twice in the end if it is baseline with the
+    /// standard Huffman tables. Photographs take far less, most of them less than
+    /// a fifth, unless a [`RowEncoder`] keeps their samples for the trellis. [`memory_estimate_into`](Self::memory_estimate_into)
+    /// is for a file that is not held.
     ///
-    /// So a picture takes at most this, and a smooth one takes less: at quality
-    /// 100 little more than a third of it. With a baseline file of the standard
-    /// tables a picture takes little more than its file does. A grey picture
-    /// has 2 bytes of coefficients per pixel.
+    /// A picture made for it can give a file a little longer than is thought
+    /// here, one that has more bytes of ones than chance gives. With a
+    /// [limit](Self::with_max_memory) such a file ends in
+    /// [`EncodeError::OutOfMemory`] instead of taking more.
     ///
     /// # Errors
     ///
     /// Those an encode with these options and this size gives before it looks at
     /// the picture: [`EncodeError::Dimensions`], [`EncodeError::Quality`],
-    /// [`EncodeError::Layout`] and [`EncodeError::MetadataLength`], and [`EncodeError::OutOfMemory`] for more
-    /// bytes than an address of this processor can tell apart.
+    /// [`EncodeError::Layout`] and [`EncodeError::MetadataLength`], and
+    /// [`EncodeError::OutOfMemory`] for more bytes than an address of this
+    /// processor can tell apart.
     /// [`with_max_memory`](Self::with_max_memory) is not looked at.
     pub fn memory_estimate(
         &self,
@@ -432,7 +447,25 @@ impl<'a> EncodeOptions<'a> {
         input: EncodeInput,
     ) -> Result<u64, EncodeError> {
         let (width, height) = self.check(width, height)?;
-        self.estimate(width, height, input.subsampling(self)?)
+        self.estimate(width, height, input.subsampling(self)?, true)
+            .map(|estimate| estimate.most)
+    }
+
+    /// The same for a file that is not held but written out, by
+    /// [`encode_rgb8_into`] and the functions like it or a [`RowWriter`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`memory_estimate`](Self::memory_estimate).
+    pub fn memory_estimate_into(
+        &self,
+        width: u32,
+        height: u32,
+        input: EncodeInput,
+    ) -> Result<u64, EncodeError> {
+        let (width, height) = self.check(width, height)?;
+        self.estimate(width, height, input.subsampling(self)?, false)
+            .map(|estimate| estimate.most)
     }
 
     fn estimate(
@@ -440,8 +473,9 @@ impl<'a> EncodeOptions<'a> {
         width: u16,
         height: u16,
         subsampling: Option<Subsampling>,
-    ) -> Result<u64, EncodeError> {
-        memory::estimate(self, width.into(), height.into(), subsampling)
+        is_held: bool,
+    ) -> Result<Estimate, EncodeError> {
+        memory::estimate(self, width.into(), height.into(), subsampling, is_held)
             .ok_or(EncodeError::OutOfMemory)
     }
 
@@ -477,17 +511,23 @@ impl<'a> EncodeOptions<'a> {
     }
 
     /// Checks everything but the pixels, holds the encode to the limit, and
-    /// takes the memory for it.
+    /// takes the memory for it. `is_whole` says that the picture stays there.
+    /// The file goes to `out`.
     fn picture(
         &self,
         width: u32,
         height: u32,
         input: EncodeInput,
+        is_whole: bool,
+        out: &mut dyn Output,
     ) -> Result<Picture<'a>, EncodeError> {
         let (width, height) = self.check(width, height)?;
         let subsampling = input.subsampling(self)?;
         if self.max_memory != u64::MAX {
-            let estimate = self.estimate(width, height, subsampling)?;
+            let is_held = out.is_held();
+            let Estimate { most, file } = self.estimate(width, height, subsampling, is_held)?;
+            out.limit(file);
+            let estimate = most;
             if estimate > self.max_memory {
                 return Err(EncodeError::TooMuchMemory {
                     estimate,
@@ -495,7 +535,7 @@ impl<'a> EncodeOptions<'a> {
                 });
             }
         }
-        Picture::new(self, width, height, subsampling)
+        Picture::new(self, width, height, subsampling, is_whole)
     }
 }
 
@@ -538,6 +578,61 @@ pub fn encode_gray8(
     encode(pixels, width, height, options, EncodeInput::Gray8)
 }
 
+/// Encodes as [`encode_rgb8`] does, and writes the file to `out`.
+///
+/// Scans are written as they are made, and a baseline file with the
+/// [standard Huffman tables](EncodeOptions::with_optimized_huffman) as the rows
+/// are coded, some ten thousand bytes at a time. So the memory for the file is
+/// saved: [`EncodeOptions::memory_estimate_into`] says how much is left. After an
+/// error a part of the file may have been written. `out` is not flushed.
+///
+/// ```
+/// use jpeg_turbo::{Effort, EncodeOptions, encode_rgb8_into};
+///
+/// let pixels = [200, 120, 40].repeat(64 * 48);
+/// let options = EncodeOptions::new(80).with_effort(Effort::Fastest);
+/// let mut file = Vec::new(); // or a `File`, or any other writer
+/// encode_rgb8_into(&pixels, 64, 48, &options, &mut file)?;
+/// # assert_eq!(file, jpeg_turbo::encode_rgb8(&pixels, 64, 48, &options)?);
+/// # Ok::<(), jpeg_turbo::EncodeError>(())
+/// ```
+pub fn encode_rgb8_into(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    options: &EncodeOptions<'_>,
+    out: impl io::Write,
+) -> Result<(), EncodeError> {
+    let out = &mut Written(out);
+    encode_to(pixels, width, height, options, EncodeInput::Rgb8, out)
+}
+
+/// Encodes as [`encode_rgba8`] does, and writes the file to `out`.
+/// [`encode_rgb8_into`] says more.
+pub fn encode_rgba8_into(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    options: &EncodeOptions<'_>,
+    out: impl io::Write,
+) -> Result<(), EncodeError> {
+    let out = &mut Written(out);
+    encode_to(pixels, width, height, options, EncodeInput::Rgba8, out)
+}
+
+/// Encodes as [`encode_gray8`] does, and writes the file to `out`.
+/// [`encode_rgb8_into`] says more.
+pub fn encode_gray8_into(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    options: &EncodeOptions<'_>,
+    out: impl io::Write,
+) -> Result<(), EncodeError> {
+    let out = &mut Written(out);
+    encode_to(pixels, width, height, options, EncodeInput::Gray8, out)
+}
+
 fn encode(
     pixels: &[u8],
     width: u32,
@@ -545,6 +640,19 @@ fn encode(
     options: &EncodeOptions<'_>,
     input: EncodeInput,
 ) -> Result<Vec<u8>, EncodeError> {
+    let mut file = Held::new();
+    encode_to(pixels, width, height, options, input, &mut file)?;
+    file.file()
+}
+
+fn encode_to(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    options: &EncodeOptions<'_>,
+    input: EncodeInput,
+    out: &mut dyn Output,
+) -> Result<(), EncodeError> {
     options.check(width, height)?;
     let expected = (width as usize)
         .checked_mul(height as usize)
@@ -556,9 +664,11 @@ fn encode(
             actual: pixels.len(),
         });
     }
-    let mut encoder = RowEncoder::new(width, height, options, input)?;
-    encoder.push_rows(pixels)?;
-    encoder.finish()
+    let of = Pixels::of(input).ok_or(EncodeError::Input(input))?;
+    let mut picture = options.picture(width, height, input, true, out)?;
+    let whole = Whole::Pixels(pixels, of);
+    picture.push_whole(whole, out)?;
+    picture.finish(Some(whole), out)
 }
 
 /// Encodes planes as they are, without converting or scaling them, as a file
@@ -585,11 +695,32 @@ pub fn encode_planes(
     image: &PlanarImage<'_>,
     options: &EncodeOptions<'_>,
 ) -> Result<Vec<u8>, EncodeError> {
+    let mut file = Held::new();
+    encode_planes_to(image, options, &mut file)?;
+    file.file()
+}
+
+/// Encodes as [`encode_planes`] does, and writes the file to `out`.
+/// [`encode_rgb8_into`] says more.
+pub fn encode_planes_into(
+    image: &PlanarImage<'_>,
+    options: &EncodeOptions<'_>,
+    out: impl io::Write,
+) -> Result<(), EncodeError> {
+    encode_planes_to(image, options, &mut Written(out))
+}
+
+fn encode_planes_to(
+    image: &PlanarImage<'_>,
+    options: &EncodeOptions<'_>,
+    out: &mut dyn Output,
+) -> Result<(), EncodeError> {
     let format = image.format();
     let (width, height, input) = (format.width(), format.height(), format.input());
     options.check(width, height)?;
     image.check(input.subsampling(options)?)?;
-    let mut picture = options.picture(width, height, input)?;
-    image.push_to(&mut picture);
-    Ok(picture.finish())
+    let mut picture = options.picture(width, height, input, true, out)?;
+    let whole = Whole::Planes(image);
+    picture.push_whole(whole, out)?;
+    picture.finish(Some(whole), out)
 }
