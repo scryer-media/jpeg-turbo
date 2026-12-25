@@ -4,7 +4,8 @@
 [![crates.io](https://img.shields.io/crates/v/jpeg-turbo.svg)](https://crates.io/crates/jpeg-turbo)
 [![docs.rs](https://docs.rs/jpeg-turbo/badge.svg)](https://docs.rs/jpeg-turbo)
 
-JPEG images for Rust: a decoder with no dependencies and no C in the build.
+JPEG images for Rust: a decoder and an encoder with no dependencies and no C in
+the build.
 
 - Reads baseline and progressive JPEG files with 8 bits per sample.
 - Decodes to RGB, RGBA, BGR, BGRA or grey, a whole picture at once or a row at
@@ -12,11 +13,14 @@ JPEG images for Rust: a decoder with no dependencies and no C in the build.
 - Can refuse a picture whose data ends early, instead of filling the part that
   is missing.
 - Reads ICC profiles, Exif, XMP and IPTC data.
+- Writes progressive and baseline files as small as mozjpeg's, from RGB, RGBA,
+  grey or YCbCr planes, a whole picture at once or some rows at a time.
 
-It does not write JPEG files. Lossless and arithmetic-coded files are refused
+Lossless and arithmetic-coded files are refused
 with an error that says so.
 
 The crate is a fork of `zune-jpeg` and is not related to libjpeg-turbo.
+Parts of the encoder are ported from libjpeg-turbo and mozjpeg.
 
 ## Use
 
@@ -61,6 +65,48 @@ With `set_refuse_truncated` a file whose data ends early gives
 `DecodeErrors::Truncated`. Without it, the rows that are missing are grey. With
 it, `decode_rows` also decodes a large progressive picture in bands, which takes
 less memory and more time; `set_progressive_bands(false)` turns that off.
+
+## Encoding
+
+```rust
+use jpeg_turbo::{EncodeError, EncodeOptions, encode_rgb8};
+
+fn save(pixels: &[u8], width: u32, height: u32, icc: &[u8]) -> Result<Vec<u8>, EncodeError> {
+    let options = EncodeOptions::new(80).with_icc_profile(icc);
+    encode_rgb8(pixels, width, height, &options)
+}
+```
+
+The quality goes from 1 to 100, on the scale of libjpeg and mozjpeg. The
+defaults make the smallest file: progressive, with the scans, the Huffman tables
+and the levels of each block chosen for the picture. `EncodeOptions` turns each
+of them off, for speed or for a baseline file. Chroma is 4:2:0 below quality 80,
+4:2:2 from 80 and 4:4:4 from 90, unless `with_subsampling` says otherwise.
+
+`RowEncoder` takes a picture some rows at a time and gives the same file:
+
+```rust
+use jpeg_turbo::{EncodeError, EncodeOptions, RowEncoder};
+
+fn save_rows<'a>(
+    rows: impl Iterator<Item = &'a [u8]>,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, EncodeError> {
+    let mut encoder = RowEncoder::rgb8(width, height, &EncodeOptions::new(80))?;
+    for row in rows {
+        encoder.push_rows(row)?;
+    }
+    encoder.finish()
+}
+```
+
+It does not keep the pixels, but the coefficients: 3 bytes per pixel in 4:2:0, 4
+in 4:2:2 and 6 in 4:4:4. With `with_progressive(false)` and
+`with_optimized_huffman(false)` it holds a few rows and the file, whatever the
+height.
+
+JPEG has no alpha. `encode_rgba8` ignores it.
 
 ## Untrusted files
 
@@ -109,3 +155,11 @@ The [changelog](CHANGELOG.md) lists what is different.
 The code comes from [zune-image](https://github.com/etemesi254/zune-image) by
 Caleb Etemesi and contributors. [CONTRIBUTORS.md](CONTRIBUTORS.md) names the
 people whose work this is.
+
+Parts of the encoder come from
+[libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo) and
+[mozjpeg](https://github.com/mozilla/mozjpeg), under the licence of the
+Independent JPEG Group, which is in [README.ijg](README.ijg) and applies along
+with one of the three above. Each file with such code says what it is and what
+was changed. This software is based in part on the work of the Independent JPEG
+Group.

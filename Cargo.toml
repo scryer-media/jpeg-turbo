@@ -2,13 +2,13 @@
 name = "jpeg-turbo"
 version = "0.1.0"
 edition = "2024"
-license = "MIT OR Apache-2.0 OR Zlib"
+license = "(MIT OR Apache-2.0 OR Zlib) AND IJG"
 rust-version = "1.94"
 
-description = "JPEG decoding in Rust, whole or a few rows at a time; a fork of zune-jpeg"
+description = "JPEG decoding and encoding in Rust, whole or a few rows at a time; a fork of zune-jpeg"
 repository = "https://github.com/scryer-media/jpeg-turbo"
 readme = "README.md"
-keywords = ["jpeg", "jpg", "image", "decoder"]
+keywords = ["jpeg", "jpg", "image", "decoder", "encoder"]
 categories = ["multimedia::images"]
 
 include = [
@@ -16,6 +16,7 @@ include = [
     "/LICENSE-APACHE",
     "/LICENSE-MIT",
     "/LICENSE-ZLIB",
+    "/README.ijg",
     "/README.md",
     "/CHANGELOG.md",
     "/CONTRIBUTORS.md",
