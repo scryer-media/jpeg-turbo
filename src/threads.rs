@@ -598,6 +598,8 @@ enum Out<'a, 's> {
 struct Caller<'t, 'a, 's> {
     shared: &'t Shared<'a>,
     renderer: Renderer,
+    /// Slots go to the workers and come back boxed, so they stay boxed here.
+    #[allow(clippy::vec_box)]
     free: Vec<Box<Slot>>,
     /// Jobs that were begun, and taken back.
     begun: usize,
