@@ -32,7 +32,7 @@ pub enum ColorSpace {
     ///
     /// The decoder uses it for frames whose component count matches no
     /// other colorspace, such as two components.
-    MultiBand(core::num::NonZeroU32)
+    MultiBand(core::num::NonZeroU32),
 }
 
 impl ColorSpace {
@@ -44,7 +44,7 @@ impl ColorSpace {
             Self::RGB | Self::YCbCr | Self::BGR => 3,
             Self::RGBA | Self::YCCK | Self::CMYK | Self::BGRA => 4,
             Self::Luma => 1,
-            Self::MultiBand(n) => n.get() as usize
+            Self::MultiBand(n) => n.get() as usize,
         }
     }
 
@@ -60,7 +60,7 @@ impl ColorSpace {
     pub const fn alpha_position(&self) -> Option<usize> {
         match self {
             Self::RGBA | Self::BGRA => Some(3),
-            _ => None
+            _ => None,
         }
     }
 }

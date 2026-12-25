@@ -39,8 +39,8 @@ use crate::options::DecoderOptions;
 use crate::decoder::IDCTPtr;
 use crate::idct::scalar::{idct_int, idct_int_1x1};
 pub mod avx2;
-pub mod sse2;
 pub mod neon;
+pub mod sse2;
 
 pub mod scalar;
 
@@ -53,7 +53,7 @@ pub fn choose_idct_func(options: &DecoderOptions) -> IDCTPtr {
             debug!("Using vector integer IDCT");
             return |a: &mut [i32; 64], b: &mut [i16], c: usize| {
                 // SAFETY: `options.use_avx2()` only returns true if avx2 is supported.
-                unsafe { avx2::idct_avx2(a,b,c) }
+                unsafe { avx2::idct_avx2(a, b, c) }
             };
         }
     }
@@ -78,7 +78,7 @@ pub fn choose_idct_func(options: &DecoderOptions) -> IDCTPtr {
             debug!("Using vector integer IDCT");
             return |a: &mut [i32; 64], b: &mut [i16], c: usize| {
                 // SAFETY: `options.use_neon()` only returns true if neon is supported.
-                unsafe { neon::idct_neon::<i16>(a,b,c) }
+                unsafe { neon::idct_neon::<i16>(a, b, c) }
             };
         }
     }
@@ -100,7 +100,7 @@ pub fn choose_idct_4x4_func(_options: &DecoderOptions) -> IDCTPtr {
             debug!("Using vector integer IDCT");
             return |a: &mut [i32; 64], b: &mut [i16], c: usize| {
                 // SAFETY: `options.use_avx2()` only returns true if avx2 is supported.
-                unsafe { avx2::idct_avx2_4x4(a,b,c) }
+                unsafe { avx2::idct_avx2_4x4(a, b, c) }
             };
         }
     }
@@ -135,7 +135,9 @@ pub fn choose_idct_4x4_func(_options: &DecoderOptions) -> IDCTPtr {
 /// `idct_int_1x1` into any sample type.
 #[allow(dead_code, clippy::cast_possible_truncation)]
 pub(crate) fn idct_1x1_any<T: crate::sample::Sample>(
-    in_vector: &mut [i32; 64], out_vector: &mut [T], stride: usize
+    in_vector: &mut [i32; 64],
+    out_vector: &mut [T],
+    stride: usize,
 ) {
     let v = (in_vector[0].wrapping_add(4).wrapping_add(1024) >> 3).clamp(0, 255) as i16;
     let coeff = T::from_clamped(v);
@@ -156,7 +158,11 @@ pub(crate) fn idct_1x1_any<T: crate::sample::Sample>(
 #[allow(unused_variables)]
 #[inline(always)]
 pub(crate) unsafe fn idct_u8(
-    simd: u8, four: bool, in_vector: &mut [i32; 64], out: &mut [u8], stride: usize
+    simd: u8,
+    four: bool,
+    in_vector: &mut [i32; 64],
+    out: &mut [u8],
+    stride: usize,
 ) {
     use crate::sample::simd;
     unsafe {
@@ -172,8 +178,12 @@ pub(crate) unsafe fn idct_u8(
         // The AVX2 tier uses the SSE4.1 transforms (every AVX2 CPU has
         // SSE4.1): an AVX2 `u8` transform measured no faster.
         match (simd, four) {
-            (simd::AVX2 | simd::SSE41, false) => return sse2::idct_sse41::<u8>(in_vector, out, stride),
-            (simd::AVX2 | simd::SSE41, true) => return sse2::idct_sse41_4x4::<u8>(in_vector, out, stride),
+            (simd::AVX2 | simd::SSE41, false) => {
+                return sse2::idct_sse41::<u8>(in_vector, out, stride);
+            }
+            (simd::AVX2 | simd::SSE41, true) => {
+                return sse2::idct_sse41_4x4::<u8>(in_vector, out, stride);
+            }
             (simd::SSE2, false) => return sse2::idct_sse2::<u8>(in_vector, out, stride),
             (simd::SSE2, true) => return sse2::idct_sse2_4x4::<u8>(in_vector, out, stride),
             _ => {}
@@ -263,12 +273,7 @@ mod tests {
             choose_idct_func(&DecoderOptions::default()),
             choose_idct_4x4_func(&DecoderOptions::default()),
         ];
-        let dct_names = vec![
-            "safe idct",
-            "safe idct 4x4",
-            "fast idct",
-            "fast idct 4x4",
-        ];
+        let dct_names = vec!["safe idct", "safe idct 4x4", "fast idct", "fast idct 4x4"];
 
         let mut color = vec![];
 

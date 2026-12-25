@@ -42,7 +42,10 @@ unsafe fn mul<const S41: bool>(a: __m128i, c: i32) -> __m128i {
     } else {
         let e = _mm_mul_epu32(a, b);
         let o = _mm_mul_epu32(_mm_srli_epi64::<32>(a), b);
-        _mm_unpacklo_epi32(_mm_shuffle_epi32::<0b1000>(e), _mm_shuffle_epi32::<0b1000>(o))
+        _mm_unpacklo_epi32(
+            _mm_shuffle_epi32::<0b1000>(e),
+            _mm_shuffle_epi32::<0b1000>(o),
+        )
     }
 }
 
@@ -58,7 +61,10 @@ unsafe fn sub(a: __m128i, b: __m128i) -> __m128i {
 
 #[inline(always)]
 unsafe fn transpose4(
-    a: __m128i, b: __m128i, c: __m128i, d: __m128i
+    a: __m128i,
+    b: __m128i,
+    c: __m128i,
+    d: __m128i,
 ) -> (__m128i, __m128i, __m128i, __m128i) {
     let t0 = _mm_unpacklo_epi32(a, b);
     let t1 = _mm_unpackhi_epi32(a, b);
@@ -68,7 +74,7 @@ unsafe fn transpose4(
         _mm_unpacklo_epi64(t0, t2),
         _mm_unpackhi_epi64(t0, t2),
         _mm_unpacklo_epi64(t1, t3),
-        _mm_unpackhi_epi64(t1, t3)
+        _mm_unpackhi_epi64(t1, t3),
     )
 }
 
@@ -78,7 +84,12 @@ unsafe fn store_row<T: Sample>(lo: __m128i, hi: __m128i, out: &mut [T], pos: usi
     let v = _mm_packs_epi32(lo, hi);
     let v = _mm_min_epi16(_mm_max_epi16(v, _mm_setzero_si128()), _mm_set1_epi16(255));
     let mut tmp = [T::default(); 8];
-    unsafe { T::st8(out.get_mut(pos..pos + 8).unwrap_or(&mut tmp).as_mut_ptr(), v) };
+    unsafe {
+        T::st8(
+            out.get_mut(pos..pos + 8).unwrap_or(&mut tmp).as_mut_ptr(),
+            v,
+        )
+    };
 }
 
 /// One 1-D pass of `idct_int` over four lanes of eight rows.
@@ -136,7 +147,9 @@ unsafe fn transpose8(l: &mut [__m128i; 8], h: &mut [__m128i; 8]) {
 
 #[inline(always)]
 unsafe fn idct8<T: Sample, const S41: bool>(
-    in_vector: &mut [i32; 64], out_vector: &mut [T], stride: usize
+    in_vector: &mut [i32; 64],
+    out_vector: &mut [T],
+    stride: usize,
 ) {
     let p = in_vector.as_ptr();
     let mut l = [_mm_setzero_si128(); 8];
@@ -156,7 +169,15 @@ unsafe fn idct8<T: Sample, const S41: bool>(
         for k in 0..8 {
             let mut tmp = [T::default(); 8];
             let pos = k * stride;
-            unsafe { T::st8(out_vector.get_mut(pos..pos + 8).unwrap_or(&mut tmp).as_mut_ptr(), v) };
+            unsafe {
+                T::st8(
+                    out_vector
+                        .get_mut(pos..pos + 8)
+                        .unwrap_or(&mut tmp)
+                        .as_mut_ptr(),
+                    v,
+                )
+            };
         }
         return;
     }
@@ -174,7 +195,11 @@ unsafe fn idct8<T: Sample, const S41: bool>(
 /// The 1-D pass of `idct4x4` over four lanes: rows 0..4 in, eight rows out.
 #[inline(always)]
 unsafe fn pass4<const S41: bool, const SHIFT: i32>(
-    r0: __m128i, r1: __m128i, r2: __m128i, r3: __m128i, bias: i32
+    r0: __m128i,
+    r1: __m128i,
+    r2: __m128i,
+    r3: __m128i,
+    bias: i32,
 ) -> [__m128i; 8] {
     let i0 = add(_mm_slli_epi32::<12>(r0), _mm_set1_epi32(bias));
     let p1 = mul::<S41>(r2, 2217);
@@ -198,7 +223,7 @@ unsafe fn pass4<const S41: bool, const SHIFT: i32>(
         _mm_srai_epi32::<SHIFT>(sub(x3, t0)),
         _mm_srai_epi32::<SHIFT>(sub(x2, t1)),
         _mm_srai_epi32::<SHIFT>(sub(x1, t2)),
-        _mm_srai_epi32::<SHIFT>(sub(x0, t3))
+        _mm_srai_epi32::<SHIFT>(sub(x0, t3)),
     ]
 }
 
@@ -206,7 +231,9 @@ unsafe fn pass4<const S41: bool, const SHIFT: i32>(
 /// only those are read, and the input is never written.
 #[inline(always)]
 unsafe fn idct4<T: Sample, const S41: bool>(
-    in_vector: &mut [i32; 64], out_vector: &mut [T], stride: usize
+    in_vector: &mut [i32; 64],
+    out_vector: &mut [T],
+    stride: usize,
 ) {
     let p = in_vector.as_ptr();
     let ld = |k: usize| unsafe { _mm_loadu_si128(p.add(8 * k).cast()) };
@@ -214,8 +241,12 @@ unsafe fn idct4<T: Sample, const S41: bool>(
     let o = pass4::<S41, 10>(ld(0), ld(1), ld(2), ld(3), 512);
     for half in 0..2 {
         // horizontal pass for four rows, one lane per row
-        let (c0, c1, c2, c3) =
-            transpose4(o[4 * half], o[4 * half + 1], o[4 * half + 2], o[4 * half + 3]);
+        let (c0, c1, c2, c3) = transpose4(
+            o[4 * half],
+            o[4 * half + 1],
+            o[4 * half + 2],
+            o[4 * half + 3],
+        );
         let e = pass4::<S41, 17>(c0, c1, c2, c3, SCALE_BITS);
         let a = transpose4(e[0], e[1], e[2], e[3]);
         let b = transpose4(e[4], e[5], e[6], e[7]);
@@ -232,21 +263,27 @@ pub unsafe fn idct_sse2<T: Sample>(in_vector: &mut [i32; 64], out_vector: &mut [
 }
 
 pub unsafe fn idct_sse2_4x4<T: Sample>(
-    in_vector: &mut [i32; 64], out_vector: &mut [T], stride: usize
+    in_vector: &mut [i32; 64],
+    out_vector: &mut [T],
+    stride: usize,
 ) {
     unsafe { idct4::<T, false>(in_vector, out_vector, stride) }
 }
 
 #[target_feature(enable = "sse4.1")]
 pub unsafe fn idct_sse41<T: Sample>(
-    in_vector: &mut [i32; 64], out_vector: &mut [T], stride: usize
+    in_vector: &mut [i32; 64],
+    out_vector: &mut [T],
+    stride: usize,
 ) {
     unsafe { idct8::<T, true>(in_vector, out_vector, stride) }
 }
 
 #[target_feature(enable = "sse4.1")]
 pub unsafe fn idct_sse41_4x4<T: Sample>(
-    in_vector: &mut [i32; 64], out_vector: &mut [T], stride: usize
+    in_vector: &mut [i32; 64],
+    out_vector: &mut [T],
+    stride: usize,
 ) {
     unsafe { idct4::<T, true>(in_vector, out_vector, stride) }
 }

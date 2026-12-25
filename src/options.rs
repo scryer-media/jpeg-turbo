@@ -14,18 +14,18 @@ use crate::colorspace::ColorSpace;
 #[derive(Debug, Copy, Clone)]
 pub struct DecoderOptions {
     /// Images wider than this are refused. Default: 16384
-    max_width:      usize,
+    max_width: usize,
     /// Images taller than this are refused. Default: 16384
-    max_height:     usize,
+    max_height: usize,
     /// Output colorspace. Default: `ColorSpace::RGB`
     out_colorspace: ColorSpace,
     /// Maximum number of scans allowed for progressive images. Default: 100
-    max_scans:      usize,
+    max_scans: usize,
     /// Whether to error out on image non-conformance. Default: false
-    strict_mode:    bool,
+    strict_mode: bool,
     /// Whether the decoder may use the vector code paths and direct-window
     /// entropy decoding. Default: true
-    use_unsafe:     bool
+    use_unsafe: bool,
 }
 
 /// Initializers
@@ -225,11 +225,11 @@ impl Default for DecoderOptions {
     fn default() -> Self {
         Self {
             out_colorspace: ColorSpace::RGB,
-            max_width:      1 << 14,
-            max_height:     1 << 14,
-            max_scans:      100,
-            strict_mode:    false,
-            use_unsafe:     true
+            max_width: 1 << 14,
+            max_height: 1 << 14,
+            max_scans: 100,
+            strict_mode: false,
+            use_unsafe: true,
         }
     }
 }

@@ -1,16 +1,16 @@
 use crate::bytestream::ZByteIoError;
 /// Wraps an in memory buffer, making it a reader the decoder accepts
 pub struct ZCursor<T> {
-    pub(crate) stream:   T,
-    pub(crate) position: usize
+    pub(crate) stream: T,
+    pub(crate) position: usize,
 }
 
 impl<T: AsRef<[u8]>> ZCursor<T> {
     /// A cursor at the start of `buffer`
     pub fn new(buffer: T) -> ZCursor<T> {
         ZCursor {
-            stream:   buffer,
-            position: 0
+            stream: buffer,
+            position: 0,
         }
     }
 }
@@ -45,7 +45,7 @@ impl<T: AsRef<[u8]>> ZCursor<T> {
     }
 }
 
-impl<T: AsRef<[u8]>>  ZCursor<T> {
+impl<T: AsRef<[u8]>> ZCursor<T> {
     #[inline(always)]
     pub(crate) fn read_bytes_impl(&mut self, buf: &mut [u8]) -> Result<usize, ZByteIoError> {
         let len = self.peek_bytes_impl(buf)?;

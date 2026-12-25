@@ -1,12 +1,11 @@
 //! Where decoded pixels go: one whole-image buffer, or a callback that
 //! receives each output row as soon as it is colour converted.
 
-
-use crate::components::SampleRatios;
-use crate::errors::DecodeErrors;
 use crate::JpegDecoder;
 use crate::bytestream::ZByteReaderTrait;
 use crate::colorspace::ColorSpace;
+use crate::components::SampleRatios;
+use crate::errors::DecodeErrors;
 
 pub(crate) enum Sink<'a> {
     Whole(WholeSink<'a>),
@@ -18,7 +17,7 @@ pub(crate) enum Sink<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct Fill {
     px: [u8; 4],
-    n:  usize,
+    n: usize,
 }
 
 impl Fill {
@@ -42,7 +41,7 @@ impl Fill {
 }
 
 pub(crate) struct WholeSink<'a> {
-    pub(crate) buf:  &'a mut [u8],
+    pub(crate) buf: &'a mut [u8],
     /// Bytes from the start of `buf` that hold decoded (or filled) output.
     pub(crate) done: usize,
     pub(crate) fill: Fill,
@@ -144,8 +143,14 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// the one-MCU-row window, whose rows then go to the callback.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn post_process_into(
-        &mut self, sink: &mut Sink<'_>, i: usize, mcu_height: usize, width: usize,
-        padded_width: usize, pixels_written: &mut usize, upsampler_scratch_space: &mut crate::worker::Scratch
+        &mut self,
+        sink: &mut Sink<'_>,
+        i: usize,
+        mcu_height: usize,
+        width: usize,
+        padded_width: usize,
+        pixels_written: &mut usize,
+        upsampler_scratch_space: &mut crate::worker::Scratch,
     ) -> Result<(), DecodeErrors> {
         match sink {
             Sink::Whole(w) => {
@@ -157,7 +162,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     padded_width,
                     pixels_written,
                     upsampler_scratch_space,
-                    None
+                    None,
                 );
                 w.done = w.done.max(*pixels_written).min(w.buf.len());
                 r
@@ -168,7 +173,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 r.release();
                 let v = match self.info.sample_ratio {
                     SampleRatios::Generic(_, v) => v.max(self.v_max),
-                    _ => self.v_max
+                    _ => self.v_max,
                 };
                 // One MCU row, plus the row(s) a vertically upsampled
                 // image holds back from the previous MCU row and emits
@@ -204,7 +209,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         padded_width,
                         &mut written,
                         upsampler_scratch_space,
-                        Some((to, rows_left))
+                        Some((to, rows_left)),
                     )?;
                     r.rows_left -= written / r.row_bytes;
                     *pixels_written += written;
@@ -223,7 +228,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     padded_width,
                     &mut written,
                     upsampler_scratch_space,
-                    None
+                    None,
                 )?;
                 let window = core::mem::take(&mut r.window);
                 for row in window[..written].chunks_exact(r.row_bytes) {

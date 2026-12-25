@@ -5,17 +5,19 @@
 //!
 //! The fixtures are synthetic (`tests/truncation/make.bash`).
 
-
 use crate::bytestream::ZCursor;
 use crate::colorspace::ColorSpace;
 use crate::options::DecoderOptions;
 
-use crate::errors::DecodeErrors;
 use crate::JpegDecoder;
+use crate::errors::DecodeErrors;
 
 macro_rules! fixture {
     ($name:literal) => {
-        ($name, include_bytes!(concat!("../tests/truncation/", $name, ".jpg")).as_slice())
+        (
+            $name,
+            include_bytes!(concat!("../tests/truncation/", $name, ".jpg")).as_slice(),
+        )
     };
 }
 
@@ -38,11 +40,19 @@ const PROGRESSIVE: &[(&str, &[u8])] = &[
 ];
 /// 48x40 sequential with one scan per component.
 const MULTISCAN: (&str, &[u8]) = fixture!("c420_multiscan");
-const RESTART: &[(&str, &[u8])] = &[fixture!("grey_rst"), fixture!("c420_rst"), fixture!("c420_prog_rst")];
+const RESTART: &[(&str, &[u8])] = &[
+    fixture!("grey_rst"),
+    fixture!("c420_rst"),
+    fixture!("c420_prog_rst"),
+];
 /// 64x48 4:2:0 baseline: three MCU rows of 16.
 const C420_64X48: (&str, &[u8]) = fixture!("c420_64x48");
 /// 8x8 frames: one MCU of data.
-const ONE_MCU: &[(&str, &[u8])] = &[fixture!("grey_8x8"), fixture!("c420_8x8"), fixture!("c420_prog_8x8")];
+const ONE_MCU: &[(&str, &[u8])] = &[
+    fixture!("grey_8x8"),
+    fixture!("c420_8x8"),
+    fixture!("c420_prog_8x8"),
+];
 
 fn all_48x40() -> Vec<(&'static str, &'static [u8])> {
     let mut v: Vec<_> = BASELINE.iter().chain(PROGRESSIVE).copied().collect();
@@ -56,14 +66,22 @@ fn ways() -> Vec<DecoderOptions> {
     let mut v = Vec::new();
     for unsafe_on in [true, false] {
         for cs in [ColorSpace::Luma, ColorSpace::RGB, ColorSpace::RGBA] {
-            v.push(DecoderOptions::default().set_use_unsafe(unsafe_on).jpeg_set_out_colorspace(cs));
+            v.push(
+                DecoderOptions::default()
+                    .set_use_unsafe(unsafe_on)
+                    .jpeg_set_out_colorspace(cs),
+            );
         }
     }
     v
 }
 
 fn label(name: &str, how: &str, o: DecoderOptions) -> String {
-    format!("{name} {how} ({:?}, use_unsafe {})", o.jpeg_get_out_colorspace(), o.use_unsafe())
+    format!(
+        "{name} {how} ({:?}, use_unsafe {})",
+        o.jpeg_get_out_colorspace(),
+        o.use_unsafe()
+    )
 }
 
 fn into(b: &[u8], o: DecoderOptions, refuse: bool) -> Result<Vec<u8>, DecodeErrors> {
@@ -91,7 +109,11 @@ fn rows(b: &[u8], o: DecoderOptions, refuse: bool) -> (Vec<u8>, Result<(), Decod
     let (band, band_r, used) = run(Some(true));
     if used {
         assert_eq!(band, out, "band rows differ from whole-plane rows");
-        assert_eq!(format!("{band_r:?}"), format!("{r:?}"), "band result differs from whole-plane result");
+        assert_eq!(
+            format!("{band_r:?}"),
+            format!("{r:?}"),
+            "band result differs from whole-plane result"
+        );
     }
     (out, r)
 }
@@ -145,13 +167,23 @@ fn assert_refused(name: &str, how: &str, b: &[u8], full: Option<&[u8]>) {
     for o in ways() {
         let what = label(name, how, o);
         let r = into(b, o, true).err();
-        assert!(matches!(r, Some(DecodeErrors::Truncated)), "{what}: decode_into gave {r:?}");
+        assert!(
+            matches!(r, Some(DecodeErrors::Truncated)),
+            "{what}: decode_into gave {r:?}"
+        );
         let (got, r) = rows(b, o, true);
-        assert!(matches!(r, Err(DecodeErrors::Truncated)), "{what}: decode_rows gave {r:?}");
+        assert!(
+            matches!(r, Err(DecodeErrors::Truncated)),
+            "{what}: decode_rows gave {r:?}"
+        );
         if let Some(full) = full {
             let want = into(full, o, false).unwrap();
             assert!(got.len() < want.len(), "{what}: every row handed over");
-            assert_eq!(got, want[..got.len()], "{what}: a handed-over row differs from the complete image");
+            assert_eq!(
+                got,
+                want[..got.len()],
+                "{what}: a handed-over row differs from the complete image"
+            );
         }
     }
 }
@@ -179,11 +211,28 @@ fn complete_images_are_accepted_unchanged() {
         assert_accepted(name, "complete", b);
     }
     assert_accepted("SMALL_420", "complete", crate::rows_tests::SMALL_420);
-    assert_accepted("PROG_1X1_2X2_1X1", "complete", crate::rows_tests::PROG_1X1_2X2_1X1);
+    assert_accepted(
+        "PROG_1X1_2X2_1X1",
+        "complete",
+        crate::rows_tests::PROG_1X1_2X2_1X1,
+    );
     // Four components have no grey output.
-    let colour: Vec<_> = ways().into_iter().filter(|o| o.jpeg_get_out_colorspace() != ColorSpace::Luma).collect();
-    assert_accepted_in("CMYK_ADOBE", "complete", crate::rows_tests::CMYK_ADOBE, &colour);
-    assert_accepted_in("YCCK_ADOBE", "complete", crate::rows_tests::YCCK_ADOBE, &colour);
+    let colour: Vec<_> = ways()
+        .into_iter()
+        .filter(|o| o.jpeg_get_out_colorspace() != ColorSpace::Luma)
+        .collect();
+    assert_accepted_in(
+        "CMYK_ADOBE",
+        "complete",
+        crate::rows_tests::CMYK_ADOBE,
+        &colour,
+    );
+    assert_accepted_in(
+        "YCCK_ADOBE",
+        "complete",
+        crate::rows_tests::YCCK_ADOBE,
+        &colour,
+    );
 }
 
 #[test]
@@ -198,7 +247,12 @@ fn entropy_data_cut_at_any_point_is_refused() {
             // A cut between scans with EOI after it is a complete image with
             // fewer scans; `progressive_cut_between_scans` covers that.
             if s.iter().any(|&(_, d, e)| (d..e).contains(&cut)) {
-                assert_refused(name, &format!("{how}, then EOI"), &with_eoi(&b[..cut]), Some(b));
+                assert_refused(
+                    name,
+                    &format!("{how}, then EOI"),
+                    &with_eoi(&b[..cut]),
+                    Some(b),
+                );
             }
         }
     }
@@ -213,7 +267,12 @@ fn a_last_mcu_row_cut_mid_row_is_refused() {
         for cut in [end - (end - start) / 12, end - 4, end - 1] {
             let how = format!("cut {} bytes before the end", end - cut);
             assert_refused(name, &format!("{how}, no EOI"), &b[..cut], Some(b));
-            assert_refused(name, &format!("{how}, then EOI"), &with_eoi(&b[..cut]), Some(b));
+            assert_refused(
+                name,
+                &format!("{how}, then EOI"),
+                &with_eoi(&b[..cut]),
+                Some(b),
+            );
         }
     }
 }
@@ -221,7 +280,9 @@ fn a_last_mcu_row_cut_mid_row_is_refused() {
 #[test]
 fn a_frame_claiming_more_rows_than_the_scan_holds_is_refused() {
     for &(name, b) in ONE_MCU {
-        let sof = (2..b.len() - 1).find(|&i| b[i] == 0xFF && matches!(b[i + 1], 0xC0 | 0xC2)).unwrap();
+        let sof = (2..b.len() - 1)
+            .find(|&i| b[i] == 0xFF && matches!(b[i + 1], 0xC0 | 0xC2))
+            .unwrap();
         for (w, h) in [(100_u16, 100_u16), (4000, 4000), (8, 100), (100, 8)] {
             let mut v = b.to_vec();
             v[sof + 5..sof + 7].copy_from_slice(&h.to_be_bytes());
@@ -239,7 +300,9 @@ fn restart_interval_cut_inside_an_interval_is_refused() {
         // Restart markers, by scan.
         let mut pairs = Vec::new();
         for (_, d, e) in scans(b) {
-            let rst: Vec<usize> = (d..e - 1).filter(|&i| b[i] == 0xFF && (0xD0..=0xD7).contains(&b[i + 1])).collect();
+            let rst: Vec<usize> = (d..e - 1)
+                .filter(|&i| b[i] == 0xFF && (0xD0..=0xD7).contains(&b[i + 1]))
+                .collect();
             pairs.extend(rst.windows(2).map(|w| (w[0] + 2, w[1])));
             if let (Some(&f), Some(&l)) = (rst.first(), rst.last()) {
                 pairs.push((d, f));
@@ -251,7 +314,12 @@ fn restart_interval_cut_inside_an_interval_is_refused() {
             let cut = (from + to) / 2;
             let how = format!("cut at {cut} inside the interval {from}..{to}");
             assert_refused(name, &format!("{how}, no EOI"), &b[..cut], Some(b));
-            assert_refused(name, &format!("{how}, then EOI"), &with_eoi(&b[..cut]), Some(b));
+            assert_refused(
+                name,
+                &format!("{how}, then EOI"),
+                &with_eoi(&b[..cut]),
+                Some(b),
+            );
         }
     }
 }
@@ -279,7 +347,12 @@ fn progressive_cut_between_scans() {
         let cut = s[k - 1].2;
         let how = format!("cut after scan {k} of 3");
         assert_refused(name, &format!("{how}, no EOI"), &b[..cut], None);
-        assert_refused(name, &format!("{how}, then EOI"), &with_eoi(&b[..cut]), None);
+        assert_refused(
+            name,
+            &format!("{how}, then EOI"),
+            &with_eoi(&b[..cut]),
+            None,
+        );
     }
 }
 
@@ -290,7 +363,12 @@ fn progressive_cut_inside_a_scan_is_refused() {
             for cut in [d + (e - d) / 2, e - 1] {
                 let how = format!("cut at {cut} inside scan {k} ({d}..{e})");
                 assert_refused(name, &format!("{how}, no EOI"), &b[..cut], None);
-                assert_refused(name, &format!("{how}, then EOI"), &with_eoi(&b[..cut]), None);
+                assert_refused(
+                    name,
+                    &format!("{how}, then EOI"),
+                    &with_eoi(&b[..cut]),
+                    None,
+                );
             }
         }
     }
@@ -311,7 +389,6 @@ fn without_refusal_cut_images_still_fill() {
     }
 }
 
-
 /// Cut at every byte of the data, `decode_rows` hands over only rows that
 /// match the complete image: an MCU row's lower rows are upsampled with the
 /// next MCU row's chroma, so they wait until that row decodes.
@@ -324,7 +401,12 @@ fn rows_handed_over_before_any_cut_are_the_complete_images_rows() {
     for cut in start..end {
         let how = format!("cut at {cut} of {start}..{end}");
         assert_refused(name, &format!("{how}, no EOI"), &b[..cut], Some(b));
-        assert_refused(name, &format!("{how}, then EOI"), &with_eoi(&b[..cut]), Some(b));
+        assert_refused(
+            name,
+            &format!("{how}, then EOI"),
+            &with_eoi(&b[..cut]),
+            Some(b),
+        );
     }
 }
 
@@ -339,7 +421,11 @@ fn progressive_rows_take_the_band_path() {
             let mut d = JpegDecoder::new_with_options(ZCursor::new(b), o);
             d.set_refuse_truncated(true);
             d.decode_rows(&mut |_| {}).unwrap();
-            assert!(!d.band_used, "{}: band path by default", label(name, "complete", o));
+            assert!(
+                !d.band_used,
+                "{}: band path by default",
+                label(name, "complete", o)
+            );
         }
     }
     for (name, b) in [("PROG_1X1_2X2_1X1", crate::rows_tests::PROG_1X1_2X2_1X1)] {
@@ -374,8 +460,16 @@ fn progressive_bands_off_never_takes_the_band_path() {
                 let b = &b[..cut];
                 let (on, on_r, on_used) = run(b, o, true);
                 let (off, off_r, off_used) = run(b, o, false);
-                assert!(!off_used, "{}: band path with bands off", label(name, what, o));
-                assert!(on_used || what == "cut", "{}: band path not taken", label(name, what, o));
+                assert!(
+                    !off_used,
+                    "{}: band path with bands off",
+                    label(name, what, o)
+                );
+                assert!(
+                    on_used || what == "cut",
+                    "{}: band path not taken",
+                    label(name, what, o)
+                );
                 assert_eq!(off, on, "{}: rows differ", label(name, what, o));
                 assert_eq!(off_r, on_r, "{}: result differs", label(name, what, o));
             }
@@ -397,7 +491,12 @@ fn progressive_cut_at_every_byte_is_refused() {
             assert_refused(name, &format!("{how}, no EOI"), &b[..cut], Some(b));
             // A cut between scans with EOI after it is a coarser image.
             if s.iter().any(|&(_, d, e)| (d..e).contains(&cut)) {
-                assert_refused(name, &format!("{how}, then EOI"), &with_eoi(&b[..cut]), Some(b));
+                assert_refused(
+                    name,
+                    &format!("{how}, then EOI"),
+                    &with_eoi(&b[..cut]),
+                    Some(b),
+                );
             }
         }
     }
@@ -414,7 +513,12 @@ fn a_stream_missing_only_eoi_hands_over_no_last_mcu_row() {
     for o in ways() {
         let (got, _) = rows(cut, o, true);
         let row_bytes = 64 * o.jpeg_get_out_colorspace().num_components();
-        assert!(got.len() <= 32 * row_bytes, "{}: {} rows handed over", label(name, "no EOI", o), got.len() / row_bytes);
+        assert!(
+            got.len() <= 32 * row_bytes,
+            "{}: {} rows handed over",
+            label(name, "no EOI", o),
+            got.len() / row_bytes
+        );
     }
     assert_accepted(name, "complete", b);
 }

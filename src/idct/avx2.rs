@@ -38,7 +38,7 @@ use core::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
-use crate::unsafe_utils::{transpose, YmmRegister};
+use crate::unsafe_utils::{YmmRegister, transpose};
 
 const SCALE_BITS: i32 = 512 + 65536 + (128 << 17);
 
@@ -52,7 +52,7 @@ macro_rules! permute_store {
 
         // Clamp the values after packing, we can clamp more values at once
         let b = clamp_avx(a);
-        let mut tmp = [0;8];
+        let mut tmp = [0; 8];
         // /Undo shuffling
         let c = _mm256_permute4x64_epi64(b, shuffle(3, 1, 2, 0));
 
@@ -88,9 +88,7 @@ macro_rules! permute_store {
     unused_assignments,
     clippy::zero_prefixed_literal
 )]
-pub unsafe fn idct_avx2(
-    in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize,
-) {
+pub unsafe fn idct_avx2(in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize) {
     let mut pos = 0;
 
     // load into registers
@@ -250,7 +248,6 @@ pub unsafe fn idct_avx2(
     permute_store!((row6.mm256), (row7.mm256), pos, out_vector, stride);
 }
 
-
 #[target_feature(enable = "avx2")]
 #[allow(
     clippy::too_many_lines,
@@ -260,9 +257,7 @@ pub unsafe fn idct_avx2(
     unused_assignments,
     clippy::zero_prefixed_literal
 )]
-pub unsafe fn idct_avx2_4x4(
-    in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize,
-) {
+pub unsafe fn idct_avx2_4x4(in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize) {
     let rw0 = _mm256_loadu_si256(in_vector[00..].as_ptr().cast());
     let rw1 = _mm256_loadu_si256(in_vector[08..].as_ptr().cast());
     let rw2 = _mm256_loadu_si256(in_vector[16..].as_ptr().cast());

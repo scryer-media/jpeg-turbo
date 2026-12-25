@@ -47,9 +47,9 @@
 //!
 //! Therefore if your looking to optimize some routines, probably start there.
 
-pub use scalar::ycbcr_to_grayscale;
 use crate::colorspace::ColorSpace;
 use crate::options::DecoderOptions;
+pub use scalar::ycbcr_to_grayscale;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub use crate::color_convert::avx::{ycbcr_to_rgb_avx2, ycbcr_to_rgba_avx2};
@@ -62,7 +62,8 @@ pub(crate) mod x86;
 
 #[allow(unused_variables)]
 pub fn choose_ycbcr_to_rgb_convert_func(
-    type_need: ColorSpace, options: &DecoderOptions
+    type_need: ColorSpace,
+    options: &DecoderOptions,
 ) -> Option<ColorConvert16Ptr> {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
@@ -75,7 +76,7 @@ pub fn choose_ycbcr_to_rgb_convert_func(
             match type_need {
                 ColorSpace::RGB => return Some(ycbcr_to_rgb_avx2),
                 ColorSpace::RGBA => return Some(ycbcr_to_rgba_avx2),
-                _ => () // fall through to scalar, which has more types
+                _ => (), // fall through to scalar, which has more types
             };
         }
     }
@@ -86,7 +87,7 @@ pub fn choose_ycbcr_to_rgb_convert_func(
             match type_need {
                 ColorSpace::RGB => return Some(ycbcr_to_rgb_sse2),
                 ColorSpace::RGBA => return Some(ycbcr_to_rgba_sse2),
-                _ => ()
+                _ => (),
             };
         }
     }
@@ -97,7 +98,7 @@ pub fn choose_ycbcr_to_rgb_convert_func(
             match type_need {
                 ColorSpace::RGB => return Some(ycbcr_to_rgb_neon),
                 ColorSpace::RGBA => return Some(ycbcr_to_rgba_neon),
-                _ => () // fall through to scalar, which has more types
+                _ => (), // fall through to scalar, which has more types
             };
         }
     }
@@ -107,7 +108,7 @@ pub fn choose_ycbcr_to_rgb_convert_func(
         ColorSpace::RGBA => Some(scalar::ycbcr_to_rgba_inner_16_scalar::<false>),
         ColorSpace::BGRA => Some(scalar::ycbcr_to_rgba_inner_16_scalar::<true>),
         ColorSpace::BGR => Some(scalar::ycbcr_to_rgb_inner_16_scalar::<true>),
-        _ => None
+        _ => None,
     };
 }
 
@@ -117,10 +118,7 @@ pub(crate) type H2v1Row<S> = unsafe fn(&[S], &[S], &[S], &mut [u8], usize);
 pub(crate) type H2v2Row<S> = unsafe fn(&[S], &[S], &[S], &[S], &[S], &mut [u8], usize);
 
 /// The h2v1 row kernel for tier `simd` and `nc` output bytes per pixel.
-#[cfg(any(
-    target_arch = "aarch64",
-    target_arch = "x86_64"
-))]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) fn h2v1_row_fn<S: crate::sample::Sample>(simd: u8, nc: usize) -> H2v1Row<S> {
     use crate::sample::simd as t;
     #[cfg(target_arch = "aarch64")]
@@ -143,10 +141,7 @@ pub(crate) fn h2v1_row_fn<S: crate::sample::Sample>(simd: u8, nc: usize) -> H2v1
 }
 
 /// The h2v2 row kernel for tier `simd` and `nc` output bytes per pixel.
-#[cfg(any(
-    target_arch = "aarch64",
-    target_arch = "x86_64"
-))]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) fn h2v2_row_fn<S: crate::sample::Sample>(simd: u8, nc: usize) -> H2v2Row<S> {
     use crate::sample::simd as t;
     #[cfg(target_arch = "aarch64")]

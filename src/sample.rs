@@ -2,7 +2,6 @@
 //! paths keep `i16` samples; the fused NEON and x86-64 row paths keep `u8`, as the
 //! IDCT output is already clamped to 0..=255, which halves those buffers.
 
-
 use crate::components::Components;
 #[cfg(target_arch = "x86")]
 use core::arch::x86 as xa;
@@ -25,7 +24,7 @@ pub(crate) struct Bufs<'a, T> {
     pub raw: &'a mut Vec<T>,
     pub row: &'a mut Vec<T>,
     pub row_up: &'a mut Vec<T>,
-    pub first: &'a mut Vec<T>
+    pub first: &'a mut Vec<T>,
 }
 
 pub(crate) trait Sample: Copy + Default + 'static {
@@ -52,7 +51,7 @@ impl Sample for i16 {
             raw: &mut c.raw_coeff,
             row: &mut c.row,
             row_up: &mut c.row_up,
-            first: &mut c.first_row_upsample_dest
+            first: &mut c.first_row_upsample_dest,
         }
     }
     #[inline(always)]
@@ -91,7 +90,7 @@ impl Sample for u8 {
             raw: &mut c.raw_u8,
             row: &mut c.row_u8,
             row_up: &mut c.row_up_u8,
-            first: &mut c.first_u8
+            first: &mut c.first_u8,
         }
     }
     #[inline(always)]

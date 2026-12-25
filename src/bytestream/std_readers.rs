@@ -1,4 +1,3 @@
-
 use std::io;
 use std::io::SeekFrom;
 
@@ -32,7 +31,7 @@ impl<T: io::BufRead + io::Seek> ZByteReaderTrait for T {
                 Ok(bytes) => {
                     bytes_read += bytes;
                 }
-                Err(e) => return Err(ZByteIoError::from(e))
+                Err(e) => return Err(ZByteIoError::from(e)),
             }
         }
 
@@ -43,7 +42,6 @@ impl<T: io::BufRead + io::Seek> ZByteReaderTrait for T {
     fn read_bytes(&mut self, buf: &mut [u8]) -> Result<usize, ZByteIoError> {
         self.read(buf).map_err(ZByteIoError::from)
     }
-
 
     #[inline(always)]
     fn peek_exact_bytes(&mut self, buf: &mut [u8]) -> Result<(), ZByteIoError> {
@@ -72,7 +70,6 @@ impl<T: io::BufRead + io::Seek> ZByteReaderTrait for T {
     fn z_position(&mut self) -> Result<u64, ZByteIoError> {
         self.stream_position().map_err(ZByteIoError::from)
     }
-
 
     #[inline(always)]
     fn peek_window(&mut self) -> &[u8] {
@@ -105,16 +102,14 @@ impl<T: AsRef<[u8]>> std::io::Seek for ZCursor<T> {
                 return Ok(n);
             }
             std::io::SeekFrom::End(n) => (self.stream.as_ref().len(), n as isize),
-            std::io::SeekFrom::Current(n) => (self.position, n as isize)
+            std::io::SeekFrom::Current(n) => (self.position, n as isize),
         };
         match base_pos.checked_add_signed(offset) {
             Some(n) => {
                 self.position = n;
                 Ok(self.position as u64)
             }
-            None => Err(std::io::Error::other(
-                "Negative seek"
-            ))
+            None => Err(std::io::Error::other("Negative seek")),
         }
     }
 }

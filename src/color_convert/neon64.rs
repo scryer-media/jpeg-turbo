@@ -13,7 +13,7 @@
 use crate::sample::Sample;
 use core::arch::aarch64::*;
 
-use crate::color_convert::scalar::{CB_CF, CR_CF, C_G_CB_COEF_2, C_G_CR_COEF_1, YUV_RND, Y_CF};
+use crate::color_convert::scalar::{C_G_CB_COEF_2, C_G_CR_COEF_1, CB_CF, CR_CF, Y_CF, YUV_RND};
 
 const C_1: u64 = u64::from_ne_bytes([
     Y_CF.to_ne_bytes()[0],
@@ -23,7 +23,7 @@ const C_1: u64 = u64::from_ne_bytes([
     CB_CF.to_ne_bytes()[0],
     CB_CF.to_ne_bytes()[1],
     C_G_CR_COEF_1.to_ne_bytes()[0],
-    C_G_CR_COEF_1.to_ne_bytes()[1]
+    C_G_CR_COEF_1.to_ne_bytes()[1],
 ]);
 const C_2: u64 = u64::from_ne_bytes([
     C_G_CB_COEF_2.to_ne_bytes()[0],
@@ -33,12 +33,14 @@ const C_2: u64 = u64::from_ne_bytes([
     0,
     0,
     0,
-    0
+    0,
 ]);
 
 #[inline(always)]
 unsafe fn ycbcr_to_rgb_baseline_no_clamp(
-    y: &[i16; 16], cb: &[i16; 16], cr: &[i16; 16]
+    y: &[i16; 16],
+    cb: &[i16; 16],
+    cr: &[i16; 16],
 ) -> (uint8x16_t, uint8x16_t, uint8x16_t) {
     unsafe {
         // NEON has 32 registers, so it is good idea to utilize a lot of variables at once
@@ -63,8 +65,12 @@ unsafe fn ycbcr_to_rgb_baseline_no_clamp(
 /// The body of `ycbcr_to_rgb_baseline_no_clamp` over registers.
 #[inline(always)]
 unsafe fn ycc_core(
-    y0: int16x8_t, y1: int16x8_t, mut cb0: int16x8_t, mut cb1: int16x8_t, mut cr0: int16x8_t,
-    mut cr1: int16x8_t
+    y0: int16x8_t,
+    y1: int16x8_t,
+    mut cb0: int16x8_t,
+    mut cb1: int16x8_t,
+    mut cr0: int16x8_t,
+    mut cr1: int16x8_t,
 ) -> (uint8x16_t, uint8x16_t, uint8x16_t) {
     unsafe {
         let cb_cr_bias = vdupq_n_s16(128);
@@ -131,14 +137,18 @@ unsafe fn ycc_core(
         (
             vcombine_u8(r0, r1),
             vcombine_u8(g0, g1),
-            vcombine_u8(b0, b1)
+            vcombine_u8(b0, b1),
         )
     }
 }
 
 #[inline(always)]
 pub fn ycbcr_to_rgb_neon(
-    y: &[i16; 16], cb: &[i16; 16], cr: &[i16; 16], out: &mut [u8], offset: &mut usize
+    y: &[i16; 16],
+    cb: &[i16; 16],
+    cr: &[i16; 16],
+    out: &mut [u8],
+    offset: &mut usize,
 ) {
     // call this in another function to tell RUST to vectorize this
     // storing
@@ -183,8 +193,14 @@ unsafe fn horiz(prev: int16x8_t, cur: int16x8_t, next: int16x8_t) -> (int16x8_t,
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn h2_row<const NC: usize, T: Sample>(
-    y: &[T], out: &mut [u8], width: usize, cw: usize, vb: impl Fn(usize) -> int16x8_t,
-    sb: impl Fn(usize) -> i16, vr: impl Fn(usize) -> int16x8_t, sr: impl Fn(usize) -> i16
+    y: &[T],
+    out: &mut [u8],
+    width: usize,
+    cw: usize,
+    vb: impl Fn(usize) -> int16x8_t,
+    sb: impl Fn(usize) -> i16,
+    vr: impl Fn(usize) -> int16x8_t,
+    sr: impl Fn(usize) -> i16,
 ) {
     assert!(cw >= 16 && width >= 16 && width <= 2 * cw);
     assert!(y.len() >= width && out.len() >= width * NC);
@@ -200,7 +216,7 @@ unsafe fn h2_row<const NC: usize, T: Sample>(
                     let (b, r) = (vb(0), vr(0));
                     [vdupq_laneq_s16::<0>(b), b, vdupq_laneq_s16::<0>(r), r]
                 }
-                _ => [vb(m0 - 8), vb(m0), vr(m0 - 8), vr(m0)]
+                _ => [vb(m0 - 8), vb(m0), vr(m0 - 8), vr(m0)],
             };
             let (ncb, ncr) = if m0 + 16 <= cw {
                 (vb(m0 + 8), vr(m0 + 8))
@@ -260,7 +276,11 @@ unsafe fn h2_row<const NC: usize, T: Sample>(
 /// by `ycbcr_to_rgb(a)_neon` over the row.
 #[target_feature(enable = "neon")]
 pub unsafe fn ycbcr_h2v1_row_neon<const NC: usize, T: Sample>(
-    y: &[T], cb: &[T], cr: &[T], out: &mut [u8], width: usize
+    y: &[T],
+    cb: &[T],
+    cr: &[T],
+    out: &mut [u8],
+    width: usize,
 ) {
     let cw = cb.len();
     assert!(cr.len() == cw);
@@ -274,7 +294,7 @@ pub unsafe fn ycbcr_h2v1_row_neon<const NC: usize, T: Sample>(
             |o| T::ld8(cb[o..o + 8].as_ptr()),
             |m| cb[m].get(),
             |o| T::ld8(cr[o..o + 8].as_ptr()),
-            |m| cr[m].get()
+            |m| cr[m].get(),
         );
     }
 }
@@ -286,8 +306,13 @@ pub unsafe fn ycbcr_h2v1_row_neon<const NC: usize, T: Sample>(
 #[target_feature(enable = "neon")]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn ycbcr_h2v2_row_neon<const NC: usize, T: Sample>(
-    y: &[T], cb: &[T], cb_near: &[T], cr: &[T], cr_near: &[T], out: &mut [u8],
-    width: usize
+    y: &[T],
+    cb: &[T],
+    cb_near: &[T],
+    cr: &[T],
+    cr_near: &[T],
+    out: &mut [u8],
+    width: usize,
 ) {
     let cw = cb.len();
     assert!(cr.len() == cw && cb_near.len() == cw && cr_near.len() == cw);
@@ -296,7 +321,10 @@ pub unsafe fn ycbcr_h2v2_row_neon<const NC: usize, T: Sample>(
         unsafe {
             let a = T::ld8(c[o..o + 8].as_ptr());
             let b = T::ld8(near[o..o + 8].as_ptr());
-            vshrq_n_s16::<2>(vaddq_s16(vaddq_s16(vmulq_s16(a, vdupq_n_s16(3)), vdupq_n_s16(2)), b))
+            vshrq_n_s16::<2>(vaddq_s16(
+                vaddq_s16(vmulq_s16(a, vdupq_n_s16(3)), vdupq_n_s16(2)),
+                b,
+            ))
         }
     };
     // `upsample_vertical_neon` for one sample.
@@ -311,14 +339,18 @@ pub unsafe fn ycbcr_h2v2_row_neon<const NC: usize, T: Sample>(
             |o| vv(cb, cb_near, o),
             |m| sv(cb, cb_near, m),
             |o| vv(cr, cr_near, o),
-            |m| sv(cr, cr_near, m)
+            |m| sv(cr, cr_near, m),
         );
     }
 }
 
 #[inline(always)]
 pub fn ycbcr_to_rgba_neon(
-    y: &[i16; 16], cb: &[i16; 16], cr: &[i16; 16], out: &mut [u8], offset: &mut usize
+    y: &[i16; 16],
+    cb: &[i16; 16],
+    cr: &[i16; 16],
+    out: &mut [u8],
+    offset: &mut usize,
 ) {
     unsafe {
         let (r, g, b) = ycbcr_to_rgb_baseline_no_clamp(y, cb, cr);

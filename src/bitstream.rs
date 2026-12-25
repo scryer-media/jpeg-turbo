@@ -52,7 +52,7 @@ use core::cmp::min;
 use crate::bytestream::{ZByteReaderTrait, ZReader};
 
 use crate::errors::DecodeErrors;
-use crate::huffman::{HuffmanTable, HUFF_LOOKAHEAD};
+use crate::huffman::{HUFF_LOOKAHEAD, HuffmanTable};
 use crate::marker::Marker;
 use crate::mcu::DCT_BLOCK;
 use crate::misc::UN_ZIGZAG;
@@ -172,13 +172,13 @@ fn win_of<'a>(p: *const u8, len: usize) -> &'a [u8] {
 /// and `d / 8` data bytes further back in the input (`fast_end`).
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Fast {
-    acc:   u64,
-    nb:    u32,
-    p:     usize,
-    d:     u32,
+    acc: u64,
+    nb: u32,
+    p: usize,
+    d: u32,
     e_buf: u64,
-    e_al:  u64,
-    e_bl:  u8,
+    e_al: u64,
+    e_bl: u8,
 }
 
 #[inline(always)]
@@ -192,7 +192,9 @@ impl Fast {
     /// window is too short or a marker is in reach.
     #[inline(always)]
     fn load(&mut self, win: &[u8]) -> bool {
-        let Some(b8) = win.get(self.p..self.p + 8) else { return false };
+        let Some(b8) = win.get(self.p..self.p + 8) else {
+            return false;
+        };
         let w = u64::from_be_bytes(b8.try_into().unwrap());
         if has_ff64(w) {
             while self.nb < 56 {
@@ -270,7 +272,8 @@ macro_rules! fhuff {
             }
             $symbol >>= 16 - code_length;
             ($symbol) = i32::from(
-                ($table).values[(($symbol + ($table).offset[code_length as usize]) & 0xFF) as usize]
+                ($table).values
+                    [(($symbol + ($table).offset[code_length as usize]) & 0xFF) as usize],
             );
         }
         $f.drop(code_length as u32);
@@ -341,7 +344,7 @@ impl BitStream {
     #[inline(always)] // to many call sites? ( perf improvement by 4%)
     pub fn refill<T>(&mut self, reader: &mut ZReader<T>) -> Result<bool, DecodeErrors>
     where
-        T: ZByteReaderTrait
+        T: ZByteReaderTrait,
     {
         /// Macro version of a single byte refill.
         /// Arguments
@@ -387,8 +390,10 @@ impl BitStream {
                             let marker = Marker::from_u8(next_byte as u8);
                             self.marker = marker;
 
-                            if let Some(Marker::UNKNOWN(_)) = marker{
-                                return Err(DecodeErrors::Format("Unknown marker in bit stream".to_string()));
+                            if let Some(Marker::UNKNOWN(_)) = marker {
+                                return Err(DecodeErrors::Format(
+                                    "Unknown marker in bit stream".to_string(),
+                                ));
                             }
                             if next_byte == 0xD9 {
                                 // special handling for eoi, fill some bytes,even if its zero,
@@ -478,10 +483,13 @@ impl BitStream {
     )]
     #[inline(always)]
     fn decode_dc<T>(
-        &mut self, reader: &mut ZReader<T>, dc_table: &HuffmanTable, dc_prediction: &mut i32
+        &mut self,
+        reader: &mut ZReader<T>,
+        dc_table: &HuffmanTable,
+        dc_prediction: &mut i32,
     ) -> Result<bool, DecodeErrors>
     where
-        T: ZByteReaderTrait
+        T: ZByteReaderTrait,
     {
         let (mut symbol, r);
 
@@ -507,10 +515,12 @@ impl BitStream {
     /// Like `decode_dc` but we do not need the result of the component, we only want to remove it
     /// from the bitstream of the MCU.
     fn discard_dc<T>(
-        &mut self, reader: &mut ZReader<T>, dc_table: &HuffmanTable
+        &mut self,
+        reader: &mut ZReader<T>,
+        dc_table: &HuffmanTable,
     ) -> Result<bool, DecodeErrors>
     where
-        T: ZByteReaderTrait
+        T: ZByteReaderTrait,
     {
         let mut symbol;
 
@@ -546,11 +556,16 @@ impl BitStream {
     )]
     #[inline(never)]
     pub fn decode_mcu_block<T>(
-        &mut self, reader: &mut ZReader<T>, dc_table: &HuffmanTable, ac_table: &HuffmanTable,
-        qt_table: &[i32; DCT_BLOCK], block: &mut [i32; 64], dc_prediction: &mut i32
+        &mut self,
+        reader: &mut ZReader<T>,
+        dc_table: &HuffmanTable,
+        ac_table: &HuffmanTable,
+        qt_table: &[i32; DCT_BLOCK],
+        block: &mut [i32; 64],
+        dc_prediction: &mut i32,
     ) -> Result<u16, DecodeErrors>
     where
-        T: ZByteReaderTrait
+        T: ZByteReaderTrait,
     {
         // Get fast AC table as a reference before we enter the hot path
         let ac_lookup = ac_table.ac_lookup.as_ref().unwrap();
@@ -558,9 +573,9 @@ impl BitStream {
         let (mut symbol, mut r, mut fast_ac);
         // Decode AC coefficients
         let mut pos: usize = 1;
-        if  self.bits_left < 1 && self.marker.is_some() {
+        if self.bits_left < 1 && self.marker.is_some() {
             return Err(DecodeErrors::Format(
-                "No more bytes left in stream before marker".to_string()
+                "No more bytes left in stream before marker".to_string(),
             ));
         }
         // decode DC, dc prediction will contain the value
@@ -614,10 +629,13 @@ impl BitStream {
     /// This updates DC prediction but we never dequantize and we never do any Zig-Zag translation
     /// either. Still returns the index of the last component read.
     pub fn discard_mcu_block<T>(
-        &mut self, reader: &mut ZReader<T>, dc_table: &HuffmanTable, ac_table: &HuffmanTable
+        &mut self,
+        reader: &mut ZReader<T>,
+        dc_table: &HuffmanTable,
+        ac_table: &HuffmanTable,
     ) -> Result<u16, DecodeErrors>
     where
-        T: ZByteReaderTrait
+        T: ZByteReaderTrait,
     {
         // Get fast AC table as a reference before we enter the hot path
         let ac_lookup = ac_table.ac_lookup.as_ref().unwrap();
@@ -697,11 +715,14 @@ impl BitStream {
     #[allow(clippy::cast_possible_truncation)]
     #[inline]
     pub(crate) fn decode_prog_dc_first<T>(
-        &mut self, reader: &mut ZReader<T>, dc_table: &HuffmanTable, block: &mut i16,
-        dc_prediction: &mut i32
+        &mut self,
+        reader: &mut ZReader<T>,
+        dc_table: &HuffmanTable,
+        block: &mut i16,
+        dc_prediction: &mut i32,
     ) -> Result<(), DecodeErrors>
     where
-        T: ZByteReaderTrait
+        T: ZByteReaderTrait,
     {
         self.decode_dc(reader, dc_table, dc_prediction)?;
         *block = (*dc_prediction as i16).wrapping_mul(self.successive_low_mask);
@@ -709,10 +730,12 @@ impl BitStream {
     }
     #[inline]
     pub(crate) fn decode_prog_dc_refine<T>(
-        &mut self, reader: &mut ZReader<T>, block: &mut i16
+        &mut self,
+        reader: &mut ZReader<T>,
+        block: &mut i16,
     ) -> Result<(), DecodeErrors>
     where
-        T: ZByteReaderTrait
+        T: ZByteReaderTrait,
     {
         // refinement scan
         if self.bits_left < 1 {
@@ -721,7 +744,7 @@ impl BitStream {
             // So let's confirm again that refill worked
             if self.bits_left < 1 {
                 return Err(DecodeErrors::Format(
-                    "Marker found where not expected in refine bit".to_string()
+                    "Marker found where not expected in refine bit".to_string(),
                 ));
             }
         }
@@ -741,10 +764,13 @@ impl BitStream {
         return k;
     }
     pub(crate) fn decode_mcu_ac_first<T>(
-        &mut self, reader: &mut ZReader<T>, ac_table: &HuffmanTable, block: &mut [i16; 64]
+        &mut self,
+        reader: &mut ZReader<T>,
+        ac_table: &HuffmanTable,
+        block: &mut [i16; 64],
     ) -> Result<bool, DecodeErrors>
     where
-        T: ZByteReaderTrait
+        T: ZByteReaderTrait,
     {
         let fast_ac = ac_table.ac_lookup.as_ref().unwrap();
         let bit = self.successive_low_mask;
@@ -801,10 +827,13 @@ impl BitStream {
     }
     #[allow(clippy::too_many_lines, clippy::op_ref)]
     fn ac_refine_scalar<T>(
-        &mut self, reader: &mut ZReader<T>, table: &HuffmanTable, block: &mut [i16; 64]
+        &mut self,
+        reader: &mut ZReader<T>,
+        table: &HuffmanTable,
+        block: &mut [i16; 64],
     ) -> Result<bool, DecodeErrors>
     where
-        T: ZByteReaderTrait
+        T: ZByteReaderTrait,
     {
         let bit = self.successive_low_mask;
 
@@ -860,7 +889,7 @@ impl BitStream {
                                 self.refill(reader)?;
                                 if self.bits_left < 1 && self.marker.is_some() {
                                     return Err(DecodeErrors::Format(
-                                        "Marker found where not expected in refine bit".to_string()
+                                        "Marker found where not expected in refine bit".to_string(),
                                     ));
                                 }
                             }
@@ -928,11 +957,14 @@ impl BitStream {
     /// on entry, read only by the direct-window path.
     #[allow(clippy::too_many_lines)]
     pub(crate) fn decode_mcu_ac_refine<T>(
-        &mut self, reader: &mut ZReader<T>, table: &HuffmanTable, block: &mut [i16; 64],
-        nz: &mut u64
+        &mut self,
+        reader: &mut ZReader<T>,
+        table: &HuffmanTable,
+        block: &mut [i16; 64],
+        nz: &mut u64,
     ) -> Result<bool, DecodeErrors>
     where
-        T: ZByteReaderTrait
+        T: ZByteReaderTrait,
     {
         if !self.fwin.is_null() {
             if self.spec_start != 0
@@ -952,7 +984,7 @@ impl BitStream {
                     self.successive_low_mask,
                     self.spec_start,
                     self.spec_end,
-                    &mut eob
+                    &mut eob,
                 );
                 // On an error the stored reader stays at the block start.
                 r?;
@@ -990,7 +1022,11 @@ impl BitStream {
                     if symbol != 1 {
                         warn!("Bad Huffman code, corrupt JPEG?");
                     }
-                    symbol = if self.get_bit() == 1 { i32::from(bit) } else { i32::from(-bit) };
+                    symbol = if self.get_bit() == 1 {
+                        i32::from(bit)
+                    } else {
+                        i32::from(-bit)
+                    };
                 }
                 if !built {
                     map = build_nz(block, start, end);
@@ -999,7 +1035,11 @@ impl BitStream {
                 // The walk stops on the (r+1)th zero from k, or at the band end.
                 let range = band & (!0_u64 << k);
                 let zeros = !map & range;
-                let p = if zeros.count_ones() > r as u32 { nth_set(zeros, r as u32) } else { u32::from(end) };
+                let p = if zeros.count_ones() > r as u32 {
+                    nth_set(zeros, r as u32)
+                } else {
+                    u32::from(end)
+                };
                 let mut s = map & range & upto(p);
                 while s != 0 {
                     let q = s.trailing_zeros();
@@ -1008,7 +1048,7 @@ impl BitStream {
                         self.refill(reader)?;
                         if self.bits_left < 1 && self.marker.is_some() {
                             return Err(DecodeErrors::Format(
-                                "Marker found where not expected in refine bit".to_string()
+                                "Marker found where not expected in refine bit".to_string(),
                             ));
                         }
                     }
@@ -1060,10 +1100,13 @@ impl BitStream {
     /// The original EOB-run correction loop from `k`, for states the bitmap
     /// path does not cover (an empty bit buffer, a marker or end of data).
     fn eob_tail_scalar<T>(
-        &mut self, reader: &mut ZReader<T>, block: &mut [i16; 64], mut k: u8
+        &mut self,
+        reader: &mut ZReader<T>,
+        block: &mut [i16; 64],
+        mut k: u8,
     ) -> Result<(), DecodeErrors>
     where
-        T: ZByteReaderTrait
+        T: ZByteReaderTrait,
     {
         let bit = self.successive_low_mask;
         while k <= self.spec_end {
@@ -1094,7 +1137,11 @@ impl BitStream {
 
     /// `fast_begin` for progressive first-pass and DC refinement blocks.
     #[inline(always)]
-    pub(crate) fn fast_begin_prog<T: ZByteReaderTrait>(&mut self, reader: &mut ZReader<T>, refine: bool) {
+    pub(crate) fn fast_begin_prog<T: ZByteReaderTrait>(
+        &mut self,
+        reader: &mut ZReader<T>,
+        refine: bool,
+    ) {
         if self.fwin.is_null() {
             self.fast_begin_if(reader, refine);
         }
@@ -1130,17 +1177,17 @@ impl BitStream {
                     self.fmark = p + m;
                     m
                 }
-                None => marker_at(w)
+                None => marker_at(w),
             };
         }
         self.f = Fast {
-            acc:   self.aligned_buffer & upto_top(self.bits_left),
-            nb:    u32::from(self.bits_left),
-            p:     0,
-            d:     0,
+            acc: self.aligned_buffer & upto_top(self.bits_left),
+            nb: u32::from(self.bits_left),
+            p: 0,
+            d: 0,
             e_buf: self.buffer,
-            e_al:  self.aligned_buffer,
-            e_bl:  self.bits_left,
+            e_al: self.aligned_buffer,
+            e_bl: self.bits_left,
         };
     }
 
@@ -1174,7 +1221,11 @@ impl BitStream {
         }
         self.bits_left = bl as u8;
         self.aligned_buffer = f.acc & upto_top(self.bits_left);
-        self.buffer = if bl == 0 { 0 } else { self.aligned_buffer >> (64 - bl) };
+        self.buffer = if bl == 0 {
+            0
+        } else {
+            self.aligned_buffer >> (64 - bl)
+        };
         let _ = reader.skip(p);
     }
 
@@ -1183,17 +1234,23 @@ impl BitStream {
     /// bad code) goes back to the byte-at-a-time reader for the whole block.
     #[inline(always)]
     pub fn decode_mcu_block_any<T>(
-        &mut self, reader: &mut ZReader<T>, dc_table: &HuffmanTable, ac_table: &HuffmanTable,
-        qt_table: &[i32; DCT_BLOCK], block: &mut [i32; 64], dc_prediction: &mut i32
+        &mut self,
+        reader: &mut ZReader<T>,
+        dc_table: &HuffmanTable,
+        ac_table: &HuffmanTable,
+        qt_table: &[i32; DCT_BLOCK],
+        block: &mut [i32; 64],
+        dc_prediction: &mut i32,
     ) -> Result<u16, DecodeErrors>
     where
-        T: ZByteReaderTrait
+        T: ZByteReaderTrait,
     {
         if !self.fwin.is_null() {
             let win = win_of(self.fwin, self.fwin_len);
             let mut f = self.f;
             let mut dc = *dc_prediction;
-            if let Some(len) = fast_block(&mut f, win, dc_table, ac_table, qt_table, block, &mut dc) {
+            if let Some(len) = fast_block(&mut f, win, dc_table, ac_table, qt_table, block, &mut dc)
+            {
                 self.f = f;
                 *dc_prediction = dc;
                 return Ok(len);
@@ -1207,8 +1264,11 @@ impl BitStream {
     /// `decode_prog_dc_first` from the input window when it is open.
     #[inline(always)]
     pub(crate) fn decode_prog_dc_first_any<T: ZByteReaderTrait>(
-        &mut self, reader: &mut ZReader<T>, dc_table: &HuffmanTable, block: &mut i16,
-        dc_prediction: &mut i32
+        &mut self,
+        reader: &mut ZReader<T>,
+        dc_table: &HuffmanTable,
+        block: &mut i16,
+        dc_prediction: &mut i32,
     ) -> Result<(), DecodeErrors> {
         if !self.fwin.is_null() {
             let win = win_of(self.fwin, self.fwin_len);
@@ -1228,7 +1288,9 @@ impl BitStream {
     /// `decode_prog_dc_refine` from the input window when it is open.
     #[inline(always)]
     pub(crate) fn decode_prog_dc_refine_any<T: ZByteReaderTrait>(
-        &mut self, reader: &mut ZReader<T>, block: &mut i16
+        &mut self,
+        reader: &mut ZReader<T>,
+        block: &mut i16,
     ) -> Result<(), DecodeErrors> {
         if !self.fwin.is_null() {
             let win = win_of(self.fwin, self.fwin_len);
@@ -1250,7 +1312,10 @@ impl BitStream {
     /// stores of the same values, so the second pass leaves what one would.
     #[inline(always)]
     pub(crate) fn decode_mcu_ac_first_any<T: ZByteReaderTrait>(
-        &mut self, reader: &mut ZReader<T>, ac_table: &HuffmanTable, block: &mut [i16; 64]
+        &mut self,
+        reader: &mut ZReader<T>,
+        ac_table: &HuffmanTable,
+        block: &mut [i16; 64],
     ) -> Result<bool, DecodeErrors> {
         if !self.fwin.is_null() {
             let win = win_of(self.fwin, self.fwin_len);
@@ -1262,7 +1327,7 @@ impl BitStream {
                 block,
                 self.successive_low_mask,
                 self.spec_start,
-                self.spec_end
+                self.spec_end,
             ) {
                 self.f = f;
                 if let Some(e) = eob {
@@ -1308,11 +1373,7 @@ impl BitStream {
     /// `refusal(e)` when `refuse`, otherwise `e`.
     #[cold]
     pub(crate) fn refusal_if(&self, refuse: bool, e: DecodeErrors) -> DecodeErrors {
-        if refuse {
-            self.refusal(e)
-        } else {
-            e
-        }
+        if refuse { self.refusal(e) } else { e }
     }
 
     /// Reset the stream if we have a restart marker
@@ -1347,8 +1408,13 @@ fn upto_top(n: u8) -> u64 {
 #[inline(always)]
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn fast_block(
-    f: &mut Fast, win: &[u8], dc_table: &HuffmanTable, ac_table: &HuffmanTable,
-    qt_table: &[i32; DCT_BLOCK], block: &mut [i32; 64], dc_prediction: &mut i32
+    f: &mut Fast,
+    win: &[u8],
+    dc_table: &HuffmanTable,
+    ac_table: &HuffmanTable,
+    qt_table: &[i32; DCT_BLOCK],
+    block: &mut [i32; 64],
+    dc_prediction: &mut i32,
 ) -> Option<u16> {
     let ac_lookup = ac_table.ac_lookup.as_ref().unwrap();
     // DC
@@ -1405,7 +1471,12 @@ fn fast_block(
 
 /// `BitStream::decode_dc` over a `Fast` reader.
 #[inline(always)]
-fn fast_dc(f: &mut Fast, win: &[u8], dc_table: &HuffmanTable, dc_prediction: &mut i32) -> Option<()> {
+fn fast_dc(
+    f: &mut Fast,
+    win: &[u8],
+    dc_table: &HuffmanTable,
+    dc_prediction: &mut i32,
+) -> Option<()> {
     if !f.refill(win) {
         return None;
     }
@@ -1426,10 +1497,19 @@ fn fast_dc(f: &mut Fast, win: &[u8], dc_table: &HuffmanTable, dc_prediction: &mu
 /// `BitStream::decode_mcu_ac_first` over a `Fast` reader. `Some(Some(n))`
 /// ends the block with an EOB run of `n` more blocks.
 #[inline(always)]
-#[allow(clippy::too_many_arguments, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 fn fast_ac_first(
-    f: &mut Fast, win: &[u8], ac_table: &HuffmanTable, block: &mut [i16; 64], bit: i16,
-    spec_start: u8, spec_end: u8
+    f: &mut Fast,
+    win: &[u8],
+    ac_table: &HuffmanTable,
+    block: &mut [i16; 64],
+    bit: i16,
+    spec_start: u8,
+    spec_end: u8,
 ) -> Option<Option<i32>> {
     let fast_ac = ac_table.ac_lookup.as_ref().unwrap();
     let mut k = spec_start as usize;
@@ -1542,7 +1622,11 @@ fn apply_bits(block: &mut [i16; 64], mut set: u64, n: u32, v: u64, bit: i16) {
         let q = set.trailing_zeros();
         set &= set - 1;
         i -= 1;
-        correct(&mut block[UN_ZIGZAG[q as usize] & 63], ((v >> i) & 1) as u8, bit);
+        correct(
+            &mut block[UN_ZIGZAG[q as usize] & 63],
+            ((v >> i) & 1) as u8,
+            bit,
+        );
     }
 }
 
@@ -1551,10 +1635,21 @@ fn apply_bits(block: &mut [i16; 64], mut set: u64, n: u32, v: u64, bit: i16) {
 /// can neither run out nor meet a marker inside it. The only way out early is
 /// a bad Huffman code, which is the same error at the same point.
 #[inline(always)]
-#[allow(clippy::too_many_arguments, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 fn fast_refine(
-    f: &mut Fast, win: &[u8], table: &HuffmanTable, block: &mut [i16; 64], nz: &mut u64, bit: i16,
-    start: u8, end: u8, eob_run: &mut i32
+    f: &mut Fast,
+    win: &[u8],
+    table: &HuffmanTable,
+    block: &mut [i16; 64],
+    nz: &mut u64,
+    bit: i16,
+    start: u8,
+    end: u8,
+    eob_run: &mut i32,
 ) -> Result<(), DecodeErrors> {
     const LOST: &str = "direct window ran out in a refinement block";
     let band = band_mask(start, end);
@@ -1586,7 +1681,9 @@ fn fast_refine(
                     )));
                 }
                 symbol >>= 16 - code_length;
-                symbol = i32::from(table.values[((symbol + table.offset[code_length as usize]) & 0xFF) as usize]);
+                symbol = i32::from(
+                    table.values[((symbol + table.offset[code_length as usize]) & 0xFF) as usize],
+                );
             }
             f.drop(code_length as u32);
             let r = symbol >> 4;
@@ -1603,11 +1700,19 @@ fn fast_refine(
                 if symbol != 1 {
                     warn!("Bad Huffman code, corrupt JPEG?");
                 }
-                symbol = if f.get(1) == 1 { i32::from(bit) } else { i32::from(-bit) };
+                symbol = if f.get(1) == 1 {
+                    i32::from(bit)
+                } else {
+                    i32::from(-bit)
+                };
             }
             let range = band & (!0_u64 << k);
             let zeros = !map & range;
-            let p = if zeros.count_ones() > r as u32 { nth_set(zeros, r as u32) } else { u32::from(end) };
+            let p = if zeros.count_ones() > r as u32 {
+                nth_set(zeros, r as u32)
+            } else {
+                u32::from(end)
+            };
             let set = map & range & upto(p);
             if set != 0 {
                 let n = set.count_ones();
@@ -1763,10 +1868,7 @@ pub(crate) fn nz_from_block(block: &[i16; 64]) -> u64 {
         }
         m
     }
-    #[cfg(not(any(
-        target_arch = "aarch64",
-        target_arch = "x86_64"
-    )))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         build_nz(block, 0, 63)
     }
@@ -1779,17 +1881,17 @@ pub(crate) fn set_nz(nz: &mut u64, pos: usize, v: i16) {
 
 #[inline(always)]
 fn band_mask(start: u8, end: u8) -> u64 {
-    let hi = if end >= 63 { !0 } else { (1_u64 << (end + 1)) - 1 };
+    let hi = if end >= 63 {
+        !0
+    } else {
+        (1_u64 << (end + 1)) - 1
+    };
     hi & (!0_u64 << start)
 }
 
 #[inline(always)]
 fn upto(p: u32) -> u64 {
-    if p >= 63 {
-        !0
-    } else {
-        (1_u64 << (p + 1)) - 1
-    }
+    if p >= 63 { !0 } else { (1_u64 << (p + 1)) - 1 }
 }
 
 /// Position of the `n`th (0-based) set bit of `z`; `z` has more than `n`.

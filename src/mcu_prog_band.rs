@@ -22,7 +22,7 @@ use core::mem::size_of;
 
 use crate::bytestream::ZByteReaderTrait;
 
-use crate::bitstream::{nz_from_block, BitStream};
+use crate::bitstream::{BitStream, nz_from_block};
 use crate::decoder::{JpegDecoder, MAX_COMPONENTS};
 use crate::errors::DecodeErrors;
 use crate::huffman::HuffmanTable;
@@ -32,31 +32,31 @@ use crate::sink::Sink;
 
 /// A scan's decoding state: where its next band starts.
 pub(crate) struct ScanCursor {
-    bits:             BitStream,
-    pos:              usize,
-    todo:             usize,
+    bits: BitStream,
+    pos: usize,
+    todo: usize,
     restart_interval: usize,
-    dc_pred:          [i32; MAX_COMPONENTS],
-    z_order:          [usize; MAX_COMPONENTS],
-    num_scans:        u8,
-    spec_start:       u8,
-    succ_high:        u8,
+    dc_pred: [i32; MAX_COMPONENTS],
+    z_order: [usize; MAX_COMPONENTS],
+    num_scans: u8,
+    spec_start: u8,
+    succ_high: u8,
     /// Each component's table slots during the scan.
-    dc_huff:          [usize; MAX_COMPONENTS],
-    ac_huff:          [usize; MAX_COMPONENTS],
+    dc_huff: [usize; MAX_COMPONENTS],
+    ac_huff: [usize; MAX_COMPONENTS],
     /// The scan's tables, by slot, as indices into `BandPlan::tables`.
-    dc_tab:           [Option<usize>; MAX_COMPONENTS],
-    ac_tab:           [Option<usize>; MAX_COMPONENTS],
+    dc_tab: [Option<usize>; MAX_COMPONENTS],
+    ac_tab: [Option<usize>; MAX_COMPONENTS],
 }
 
 /// Pass one's store.
 struct MapStore {
-    nz:     [Vec<u64>; MAX_COMPONENTS],
-    dc:     [Vec<i16>; MAX_COMPONENTS],
-    scans:  Vec<ScanCursor>,
+    nz: [Vec<u64>; MAX_COMPONENTS],
+    dc: [Vec<i16>; MAX_COMPONENTS],
+    scans: Vec<ScanCursor>,
     tables: Vec<HuffmanTable>,
     /// The last table kept per class (DC, AC) and slot.
-    last:   [[Option<usize>; MAX_COMPONENTS]; 2],
+    last: [[Option<usize>; MAX_COMPONENTS]; 2],
 }
 
 impl MapStore {
@@ -83,7 +83,13 @@ impl ProgStore for MapStore {
     }
 
     #[inline(always)]
-    fn block<R>(&mut self, k: usize, start: usize, dc_only: bool, f: impl FnOnce(&mut [i16; 64]) -> R) -> Option<R> {
+    fn block<R>(
+        &mut self,
+        k: usize,
+        start: usize,
+        dc_only: bool,
+        f: impl FnOnce(&mut [i16; 64]) -> R,
+    ) -> Option<R> {
         let b = start / 64;
         let nz = self.nz[k].get_mut(b)?;
         let dc = self.dc[k].get_mut(b)?;
@@ -100,7 +106,11 @@ impl ProgStore for MapStore {
         }
         let r = f(&mut s);
         *dc = s[0];
-        *nz = if dc_only { (*nz & !1) | u64::from(s[0] != 0) } else { nz_from_block(&s) };
+        *nz = if dc_only {
+            (*nz & !1) | u64::from(s[0] != 0)
+        } else {
+            nz_from_block(&s)
+        };
         Some(r)
     }
 
@@ -115,7 +125,9 @@ impl ProgStore for MapStore {
     }
 
     fn scan_start<T: ZByteReaderTrait>(
-        &mut self, d: &mut JpegDecoder<T>, stream: &BitStream
+        &mut self,
+        d: &mut JpegDecoder<T>,
+        stream: &BitStream,
     ) -> Result<(), DecodeErrors> {
         let pos = d.stream.position()? as usize;
         let mut cur = ScanCursor {
@@ -131,7 +143,7 @@ impl ProgStore for MapStore {
             dc_huff: [0; MAX_COMPONENTS],
             ac_huff: [0; MAX_COMPONENTS],
             dc_tab: [None; MAX_COMPONENTS],
-            ac_tab: [None; MAX_COMPONENTS]
+            ac_tab: [None; MAX_COMPONENTS],
         };
         for (c, comp) in d.components.iter().enumerate().take(MAX_COMPONENTS) {
             cur.dc_pred[c] = comp.dc_pred;
@@ -175,7 +187,12 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// read and set, and pass one's worst case below the planes' memory.
     /// Everything else, and every stream when this is false, takes the
     /// whole-plane path.
-    pub(crate) fn bands_fit(&mut self, pixels: &Sink<'_>, mcu_width: usize, mcu_height: usize) -> bool {
+    pub(crate) fn bands_fit(
+        &mut self,
+        pixels: &Sink<'_>,
+        mcu_width: usize,
+        mcu_height: usize,
+    ) -> bool {
         #[cfg(test)]
         if self.band_mode == Some(false) {
             return false;
@@ -206,18 +223,28 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             // stay within their row.
             let cols = (w * hs).div_ceil(self.h_max * 8);
             let rows = (h * vs).div_ceil(self.v_max * 8);
-            if self.mcu_x.saturating_mul(hs) > bw || cols > bw || rows > mcu_height.saturating_mul(vs) {
+            if self.mcu_x.saturating_mul(hs) > bw
+                || cols > bw
+                || rows > mcu_height.saturating_mul(vs)
+            {
                 return false;
             }
             let blocks = bw.saturating_mul(vs).saturating_mul(mcu_height);
             planes = planes.saturating_add(blocks.saturating_mul(128));
             // Pass one's map and DC, and pass two's band.
-            aux = aux.saturating_add(blocks.saturating_mul(10)).saturating_add(bw.saturating_mul(vs).saturating_mul(128));
+            aux = aux
+                .saturating_add(blocks.saturating_mul(10))
+                .saturating_add(bw.saturating_mul(vs).saturating_mul(128));
         }
         // A cursor and at most four tables a scan; at most `max_scans + 1`
         // scans are read.
         let per_scan = size_of::<ScanCursor>() + 4 * size_of::<HuffmanTable>();
-        aux = aux.saturating_add(self.options.jpeg_get_max_scans().saturating_add(1).saturating_mul(per_scan));
+        aux = aux.saturating_add(
+            self.options
+                .jpeg_get_max_scans()
+                .saturating_add(1)
+                .saturating_mul(per_scan),
+        );
         #[cfg(test)]
         let forced = self.band_mode == Some(true);
         #[cfg(not(test))]
@@ -227,13 +254,16 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         }
         match self.stream.position() {
             Ok(p) => self.stream.set_position(p as usize).is_ok(),
-            Err(_) => false
+            Err(_) => false,
         }
     }
 
     /// Decode a progressive image in bands (see the module documentation).
     pub(crate) fn decode_progressive_bands(
-        &mut self, pixels: &mut Sink<'_>, mcu_width: usize, mcu_height: usize
+        &mut self,
+        pixels: &mut Sink<'_>,
+        mcu_width: usize,
+        mcu_height: usize,
     ) -> Result<(), DecodeErrors> {
         #[cfg(test)]
         {
@@ -241,15 +271,16 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         }
         let n = self.input_colorspace.num_components();
         let mut store = MapStore {
-            nz:     [vec![], vec![], vec![], vec![]],
-            dc:     [vec![], vec![], vec![], vec![]],
-            scans:  Vec::new(),
+            nz: [vec![], vec![], vec![], vec![]],
+            dc: [vec![], vec![], vec![], vec![]],
+            scans: Vec::new(),
             tables: Vec::new(),
-            last:   [[None; MAX_COMPONENTS]; 2]
+            last: [[None; MAX_COMPONENTS]; 2],
         };
         for i in 0..n {
             let comp = &self.components[i];
-            let blocks = mcu_width / 64 * comp.vertical_sample * comp.horizontal_sample * mcu_height;
+            let blocks =
+                mcu_width / 64 * comp.vertical_sample * comp.horizontal_sample * mcu_height;
             store.nz[i] = vec![0; blocks];
             store.dc[i] = vec![0; blocks];
         }
@@ -258,7 +289,13 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         stream.set_fast(self.options.use_unsafe());
         self.prog_scans(&mut stream, &mut store)?;
 
-        let MapStore { nz, dc, mut scans, tables, .. } = store;
+        let MapStore {
+            nz,
+            dc,
+            mut scans,
+            tables,
+            ..
+        } = store;
         drop((nz, dc));
 
         // Pass one's end state, put back once the bands are out.
@@ -296,15 +333,22 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// Decode scan `cur`'s block rows in band `i` into `band`, from where
     /// its previous band stopped.
     fn band_scan(
-        &mut self, cur: &mut ScanCursor, tables: &[HuffmanTable], band: &mut [Vec<i16>; MAX_COMPONENTS],
-        rowmap: &mut Vec<u64>, i: usize
+        &mut self,
+        cur: &mut ScanCursor,
+        tables: &[HuffmanTable],
+        band: &mut [Vec<i16>; MAX_COMPONENTS],
+        rowmap: &mut Vec<u64>,
+        i: usize,
     ) -> Result<(), DecodeErrors> {
         if cur.num_scans == 1 {
             let k = cur.z_order[0];
             let Some(c) = self.components.get(k) else {
-                return Err(DecodeErrors::FormatStatic("Cannot find component, corrupt image"));
+                return Err(DecodeErrors::FormatStatic(
+                    "Cannot find component, corrupt image",
+                ));
             };
-            let cols = (usize::from(self.info.width) * c.horizontal_sample).div_ceil(self.h_max * 8);
+            let cols =
+                (usize::from(self.info.width) * c.horizontal_sample).div_ceil(self.h_max * 8);
             let rows = (usize::from(self.info.height) * c.vertical_sample).div_ceil(self.v_max * 8);
             let (vs, bw) = (c.vertical_sample, c.width_stride / 8);
             let (r0, r1) = (i * vs, min((i + 1) * vs, rows));
@@ -351,8 +395,16 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// `parse_entropy_coded_data_inner`.
     #[allow(clippy::too_many_arguments)]
     fn band_rows(
-        &mut self, cur: &mut ScanCursor, tables: &[HuffmanTable], buf: &mut [i16], rowmap: &mut Vec<u64>,
-        k: usize, r0: usize, r1: usize, cols: usize, bw: usize
+        &mut self,
+        cur: &mut ScanCursor,
+        tables: &[HuffmanTable],
+        buf: &mut [i16],
+        rowmap: &mut Vec<u64>,
+        k: usize,
+        r0: usize,
+        r1: usize,
+        cols: usize,
+        bw: usize,
     ) -> Result<(), DecodeErrors> {
         let (spec_start, succ_high) = (cur.spec_start, cur.succ_high);
         let refine = spec_start != 0 && succ_high != 0;
@@ -368,7 +420,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     let start = 64 * (j + lr * bw);
                     *m = match buf.get(start..start + 64) {
                         Some(b) => nz_from_block(b.try_into().unwrap()),
-                        None => 0
+                        None => 0,
                     };
                 }
             }
@@ -386,13 +438,15 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     if spec_start == 0 {
                         let table = cur.dc_tab[cur.dc_huff[k] & (MAX_COMPONENTS - 1)]
                             .and_then(|id| tables.get(id))
-                            .ok_or(DecodeErrors::FormatStatic("No huffman table for DC component"))?;
+                            .ok_or(DecodeErrors::FormatStatic(
+                                "No huffman table for DC component",
+                            ))?;
                         if succ_high == 0 {
                             stream.decode_prog_dc_first_any(
                                 &mut self.stream,
                                 table,
                                 &mut data[0],
-                                &mut self.components[k].dc_pred
+                                &mut self.components[k].dc_pred,
                             )?;
                         } else {
                             stream.decode_prog_dc_refine_any(&mut self.stream, &mut data[0])?;
@@ -404,7 +458,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                             .copied()
                             .flatten()
                             .and_then(|id| tables.get(id))
-                            .ok_or(DecodeErrors::FormatStatic("No huffman table for AC component"))?;
+                            .ok_or(DecodeErrors::FormatStatic(
+                                "No huffman table for AC component",
+                            ))?;
                         if succ_high == 0 {
                             stream.decode_mcu_ac_first_any(&mut self.stream, table, data)?;
                         } else {
@@ -424,7 +480,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// An interleaved (DC) scan's MCU row for the band. As in
     /// `parse_entropy_coded_data_inner`.
     fn band_mcu_row(
-        &mut self, cur: &mut ScanCursor, tables: &[HuffmanTable], band: &mut [Vec<i16>; MAX_COMPONENTS]
+        &mut self,
+        cur: &mut ScanCursor,
+        tables: &[HuffmanTable],
+        band: &mut [Vec<i16>; MAX_COMPONENTS],
     ) -> Result<(), DecodeErrors> {
         let succ_high = cur.succ_high;
         let stream = &mut cur.bits;
@@ -433,7 +492,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             for k in 0..cur.num_scans {
                 let n = cur.z_order[usize::from(k)];
                 let Some(component) = self.components.get_mut(n) else {
-                    return Err(DecodeErrors::FormatStatic("Cannot find component, corrupt image"));
+                    return Err(DecodeErrors::FormatStatic(
+                        "Cannot find component, corrupt image",
+                    ));
                 };
                 let huff_table = cur
                     .dc_tab
@@ -454,7 +515,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                 &mut self.stream,
                                 huff_table,
                                 data,
-                                &mut component.dc_pred
+                                &mut component.dc_pred,
                             )?;
                         } else {
                             stream.decode_prog_dc_refine_any(&mut self.stream, data)?;

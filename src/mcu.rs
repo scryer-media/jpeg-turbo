@@ -13,6 +13,7 @@ use crate::colorspace::ColorSpace;
 use crate::colorspace::ColorSpace::Luma;
 use crate::log::{error, trace, warn};
 
+use crate::JpegDecoder;
 use crate::bitstream::BitStream;
 use crate::components::SampleRatios;
 use crate::decoder::MAX_COMPONENTS;
@@ -22,11 +23,11 @@ use crate::mcu_prog::get_marker;
 use crate::misc::{calculate_padded_width, setup_component_params};
 use crate::sink::Sink;
 use crate::worker::{color_convert, upsample};
-use crate::JpegDecoder;
 
 /// A block whose position lies outside its component's sample buffer
 /// (sampling layouts the decoder does not lay out correctly).
-const BLOCK_OUTSIDE: DecodeErrors = DecodeErrors::FormatStatic("Block outside its component buffer");
+const BLOCK_OUTSIDE: DecodeErrors =
+    DecodeErrors::FormatStatic("Block outside its component buffer");
 
 /// The size of a DC block for a MCU.
 
@@ -89,7 +90,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     )]
     #[inline(never)]
     pub(crate) fn decode_mcu_ycbcr_baseline(
-        &mut self, pixels: &mut Sink<'_>
+        &mut self,
+        pixels: &mut Sink<'_>,
     ) -> Result<(), DecodeErrors> {
         setup_component_params(self)?;
 
@@ -164,7 +166,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             // components.
             if min(
                 self.options.jpeg_get_out_colorspace().num_components() - 1,
-                pos
+                pos,
             ) == pos
                 || comp_len == 4
                 || luma_up
@@ -210,7 +212,14 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         let refuse = self.refuse_truncated;
 
         let is_hv = usize::from(self.is_interleaved);
-        let upsampler_scratch_size = is_hv * self.components.iter().map(|x| x.width_stride).max().unwrap_or(0) * 8;
+        let upsampler_scratch_size = is_hv
+            * self
+                .components
+                .iter()
+                .map(|x| x.width_stride)
+                .max()
+                .unwrap_or(0)
+            * 8;
         let mut upsampler_scratch_space = crate::worker::Scratch::new(upsampler_scratch_size);
 
         'sos: loop {
@@ -253,7 +262,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         i,
                         &mut tmp,
                         &mut stream,
-                        &mut progressive_mcus
+                        &mut progressive_mcus,
                     )?
                 } else {
                     /* NB: (cae). This code was added due to the issue at https://github.com/etemesi254/zune-image/issues/277
@@ -278,7 +287,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         i,
                         &mut tmp,
                         &mut stream,
-                        &mut progressive_mcus
+                        &mut progressive_mcus,
                     )?
                 };
 
@@ -301,7 +310,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         width,
                         padded_width,
                         &mut pixels_written,
-                        &mut upsampler_scratch_space
+                        &mut upsampler_scratch_space,
                     )?;
                 }
 
@@ -315,7 +324,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     McuContinuation::InterScanMarker(marker) => {
                         // Handle inter-scan markers (DHT/DQT/etc) uniformly here.
                         // This keeps all marker handling in the outer loop.
-                        if self.advance_to_next_sos(marker, &mut stream).map_err(|e| stream.refusal_if(refuse, e))? {
+                        if self
+                            .advance_to_next_sos(marker, &mut stream)
+                            .map_err(|e| stream.refusal_if(refuse, e))?
+                        {
                             continue 'sos;
                         } else {
                             // Hit EOI
@@ -382,7 +394,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     #[allow(clippy::too_many_lines)]
     #[allow(clippy::cast_sign_loss)]
     pub(crate) fn finish_baseline_decoding(
-        &mut self, block: &[Vec<i16>; MAX_COMPONENTS], _mcu_width: usize, pixels: &mut Sink<'_>
+        &mut self,
+        block: &[Vec<i16>; MAX_COMPONENTS],
+        _mcu_width: usize,
+        pixels: &mut Sink<'_>,
     ) -> Result<(), DecodeErrors> {
         let mcu_height = self.mcu_y;
 
@@ -390,7 +405,13 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         let is_hv = usize::from(self.is_interleaved);
         // Sized from the widest component, as the first need not be the widest
         // (e.g. 1x1, 2x2, 1x1); a 2x2 upsample of any narrower one fits.
-        let upsampler_scratch_size = is_hv * self.components.iter().map(|c| c.width_stride).max().unwrap_or(0);
+        let upsampler_scratch_size = is_hv
+            * self
+                .components
+                .iter()
+                .map(|c| c.width_stride)
+                .max()
+                .unwrap_or(0);
         let width = usize::from(self.info.width);
         let padded_width = calculate_padded_width(width, self.info.sample_ratio);
 
@@ -401,7 +422,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             // Mark only needed components for computing output colors.
             if min(
                 self.options.jpeg_get_out_colorspace().num_components() - 1,
-                pos
+                pos,
             ) == pos
                 || self.input_colorspace == ColorSpace::YCCK
                 || self.input_colorspace == ColorSpace::CMYK
@@ -439,9 +460,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 let step = component.width_stride * component.vertical_sample * 8;
 
                 // where we will be reading our pixels from.
-                let (Some(slice), Some(temp_channel)) =
-                    (block[position].get(i * step..(i + 1) * step), component.raw_coeff.get_mut(..step))
-                else {
+                let (Some(slice), Some(temp_channel)) = (
+                    block[position].get(i * step..(i + 1) * step),
+                    component.raw_coeff.get_mut(..step),
+                ) else {
                     return Err(DecodeErrors::FormatStatic("Missing samples"));
                 };
                 temp_channel.copy_from_slice(slice);
@@ -455,7 +477,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 width,
                 padded_width,
                 &mut pixels_written,
-                &mut upsampler_scratch_space
+                &mut upsampler_scratch_space,
             )?;
         }
 
@@ -463,8 +485,12 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     }
 
     fn decode_mcu_width<const PROGRESSIVE: bool>(
-        &mut self, mcu_width: usize, mcu_height: usize, tmp: &mut [i32; 64],
-        stream: &mut BitStream, progressive: &mut [Vec<i16>; 4]
+        &mut self,
+        mcu_width: usize,
+        mcu_height: usize,
+        tmp: &mut [i32; 64],
+        stream: &mut BitStream,
+        progressive: &mut [Vec<i16>; 4],
     ) -> Result<McuContinuation, DecodeErrors> {
         let is_one_by_one = !self.scan_subsampled;
 
@@ -483,7 +509,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 mcu_height,
                 tmp,
                 stream,
-                progressive
+                progressive,
             )
         } else {
             self.inner_decode_mcu_width::<PROGRESSIVE, true>(
@@ -491,7 +517,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 mcu_height,
                 tmp,
                 stream,
-                progressive
+                progressive,
             )
         };
         stream.fast_end(&mut self.stream);
@@ -504,8 +530,12 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     // when `not SAMPLED` then the inner loop has exactly one iteration per component in
     // the scan. The difference was ~1% or a bit more.
     fn inner_decode_mcu_width<const PROGRESSIVE: bool, const SAMPLED: bool>(
-        &mut self, mcu_width: usize, mcu_height: usize, tmp: &mut [i32; 64],
-        stream: &mut BitStream, progressive: &mut [Vec<i16>; 4]
+        &mut self,
+        mcu_width: usize,
+        mcu_height: usize,
+        tmp: &mut [i32; 64],
+        stream: &mut BitStream,
+        progressive: &mut [Vec<i16>; 4],
     ) -> Result<McuContinuation, DecodeErrors> {
         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         let (fused_u8, simd) = (self.fused_u8, self.simd);
@@ -541,168 +571,183 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             stream.fast_begin(&mut self.stream);
         }
         'rows: for block_row in 0..block_rows {
-        for j in 0..scan_du_width {
-            // iterate over components
-            for &k in z_scans {
-                // we made this loop body massive due to several different paths that depend on
-                // static conditions. Note we (potentially) call into other functions so the
-                // compiler will not unroll anything here anyways. The gains from separating
-                // differently optimized loop bodies are much greater than a single additional jump
-                // here.
-                let component = &mut self.components[k];
+            for j in 0..scan_du_width {
+                // iterate over components
+                for &k in z_scans {
+                    // we made this loop body massive due to several different paths that depend on
+                    // static conditions. Note we (potentially) call into other functions so the
+                    // compiler will not unroll anything here anyways. The gains from separating
+                    // differently optimized loop bodies are much greater than a single additional jump
+                    // here.
+                    let component = &mut self.components[k];
 
-                let dc_table = self.dc_huffman_tables[component.dc_huff_table % MAX_COMPONENTS]
-                    .as_ref()
-                    .ok_or_else(|| DecodeErrors::FormatStatic("DC table not found"))?;
+                    let dc_table = self.dc_huffman_tables[component.dc_huff_table % MAX_COMPONENTS]
+                        .as_ref()
+                        .ok_or_else(|| DecodeErrors::FormatStatic("DC table not found"))?;
 
-                let ac_table = self.ac_huffman_tables[component.ac_huff_table % MAX_COMPONENTS]
-                    .as_ref()
-                    .ok_or_else(|| DecodeErrors::FormatStatic("AC table not found"))?;
+                    let ac_table = self.ac_huffman_tables[component.ac_huff_table % MAX_COMPONENTS]
+                        .as_ref()
+                        .ok_or_else(|| DecodeErrors::FormatStatic("AC table not found"))?;
 
-                let qt_table = &component.quantization_table;
-                let channel = if PROGRESSIVE {
-                    let offset =
-                        mcu_height * component.width_stride * 8 * component.vertical_sample;
-                    // Small stopgap for https://github.com/etemesi254/zune-image/issues/362
-                    if offset >= progressive[k].len(){
-                        return Err(DecodeErrors::FormatStatic("Would panic on slice iteration"))
-                    }
-                    &mut progressive[k][offset..]
-                } else {
-                    &mut component.raw_coeff
-                };
+                    let qt_table = &component.quantization_table;
+                    let channel = if PROGRESSIVE {
+                        let offset =
+                            mcu_height * component.width_stride * 8 * component.vertical_sample;
+                        // Small stopgap for https://github.com/etemesi254/zune-image/issues/362
+                        if offset >= progressive[k].len() {
+                            return Err(DecodeErrors::FormatStatic(
+                                "Would panic on slice iteration",
+                            ));
+                        }
+                        &mut progressive[k][offset..]
+                    } else {
+                        &mut component.raw_coeff
+                    };
 
-                let component_samples_needed = component.needed;
+                    let component_samples_needed = component.needed;
 
-                // If image is interleaved iterate over scan components,
-                // otherwise if it-s non-interleaved, these routines iterate in
-                // trivial scanline order(Y,Cb,Cr)
-                //
-                // Turn the bounds into a compile time constant for a common special case. This
-                // allows the compiler to unroll the loop and then do a bunch of interleaving.
-                //
-                // For PROGRESSIVE (non-interleaved), we iterate data units directly so
-                // h_samp/v_samp loops run exactly once.
-                let v_step =
-                    if SAMPLED && !single { 0..component.vertical_sample } else { 0..1 };
+                    // If image is interleaved iterate over scan components,
+                    // otherwise if it-s non-interleaved, these routines iterate in
+                    // trivial scanline order(Y,Cb,Cr)
+                    //
+                    // Turn the bounds into a compile time constant for a common special case. This
+                    // allows the compiler to unroll the loop and then do a bunch of interleaving.
+                    //
+                    // For PROGRESSIVE (non-interleaved), we iterate data units directly so
+                    // h_samp/v_samp loops run exactly once.
+                    let v_step = if SAMPLED && !single {
+                        0..component.vertical_sample
+                    } else {
+                        0..1
+                    };
 
-                for v_samp in v_step {
-                    let h_step =
-                        if SAMPLED && !single { 0..component.horizontal_sample } else { 0..1 };
-
-                    for h_samp in h_step {
-                        let result = if component_samples_needed {
-                            // Fill the array with zeroes, decode_mcu_block expects
-                            // a zero based array. Clobber is in zig-zag order though.
-                            // Writing consecutive entries is basically free in terms
-                            // of memory throughput so we opt for a larger power of
-                            // two which lets the compiler turn this into a repeated
-                            // write of a zeroed vector register, which does not have
-                            // any branches, instead of a more difficult pattern where
-                            // we attempt to overwrite exactly one coefficient.
-                            let clobber_len = if !clobber_more_than_4x4 { 32 } else { 64 };
-
-                            tmp[..clobber_len].fill(0);
-
-                            stream.decode_mcu_block_any(
-                                &mut self.stream,
-                                dc_table,
-                                ac_table,
-                                qt_table,
-                                tmp,
-                                &mut component.dc_pred
-                            )
+                    for v_samp in v_step {
+                        let h_step = if SAMPLED && !single {
+                            0..component.horizontal_sample
                         } else {
-                            // We do not touch tmp so there is no need to reset it.
-                            stream.fast_end(&mut self.stream);
-                            stream.discard_mcu_block(&mut self.stream, dc_table, ac_table)
+                            0..1
                         };
 
-                        // If an error occurs we can either propagate it
-                        // as an error or print it and call terminate.
-                        //
-                        // This allows even corrupt images to render something,
-                        // even if its bad, matching browsers.
-                        //
-                        // See example in https://github.com/etemesi254/zune-image/issues/293
-                        let len = if let Ok(len) = result {
-                            len
-                        } else {
-                            // result.is_err()
-                            if self.refuse_truncated {
-                                return Err(stream.refusal(result.err().unwrap()));
-                            }
-                            return if self.options.strict_mode() {
-                                Err(result.err().unwrap())
+                        for h_samp in h_step {
+                            let result = if component_samples_needed {
+                                // Fill the array with zeroes, decode_mcu_block expects
+                                // a zero based array. Clobber is in zig-zag order though.
+                                // Writing consecutive entries is basically free in terms
+                                // of memory throughput so we opt for a larger power of
+                                // two which lets the compiler turn this into a repeated
+                                // write of a zeroed vector register, which does not have
+                                // any branches, instead of a more difficult pattern where
+                                // we attempt to overwrite exactly one coefficient.
+                                let clobber_len = if !clobber_more_than_4x4 { 32 } else { 64 };
+
+                                tmp[..clobber_len].fill(0);
+
+                                stream.decode_mcu_block_any(
+                                    &mut self.stream,
+                                    dc_table,
+                                    ac_table,
+                                    qt_table,
+                                    tmp,
+                                    &mut component.dc_pred,
+                                )
                             } else {
-                                error!("{}", result.err().unwrap());
-                                Ok(McuContinuation::Terminate)
-                            };
-                        };
-
-                        if component_samples_needed {
-                            // tmp was only written partially, note that len is in ZigZag order.
-                            clobber_more_than_4x4 = len > 10;
-
-                            let idct_position = if single {
-                                // For non-interleaved, j indexes data units directly
-                                component.width_stride * block_row * 8 + j * 8
-                            } else {
-                                // derived from stb and rewritten for my tastes
-                                let c2 = v_samp * 8;
-                                let c3 = ((j * component.horizontal_sample) + h_samp) * 8;
-
-                                component.width_stride * c2 + c3
+                                // We do not touch tmp so there is no need to reset it.
+                                stream.fast_end(&mut self.stream);
+                                stream.discard_mcu_block(&mut self.stream, dc_table, ac_table)
                             };
 
-                            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-                            if !PROGRESSIVE && fused_u8 {
-                                let stride = component.width_stride;
-                                let out = match component.raw_u8.get_mut(idct_position..) {
-                                    Some(out) if len > 1 || out.len() >= 7 * stride + 8 => out,
-                                    _ => return Err(BLOCK_OUTSIDE)
-                                };
-                                if len <= 1 {
-                                    crate::idct::idct_1x1_any(tmp, out, stride);
-                                } else {
-                                    // SAFETY: `fused_u8` implies a supported `simd` tier.
-                                    unsafe { crate::idct::idct_u8(simd, len <= 10, tmp, out, stride) };
+                            // If an error occurs we can either propagate it
+                            // as an error or print it and call terminate.
+                            //
+                            // This allows even corrupt images to render something,
+                            // even if its bad, matching browsers.
+                            //
+                            // See example in https://github.com/etemesi254/zune-image/issues/293
+                            let len = if let Ok(len) = result {
+                                len
+                            } else {
+                                // result.is_err()
+                                if self.refuse_truncated {
+                                    return Err(stream.refusal(result.err().unwrap()));
                                 }
-                                continue;
-                            }
-                            // A DC-only block must fit whole (the other transforms
-                            // drop rows past the end, as upstream's do).
-                            let idct_pos = match channel.get_mut(idct_position..) {
-                                Some(out) if len > 1 || out.len() >= 7 * component.width_stride + 8 => out,
-                                _ => return Err(BLOCK_OUTSIDE)
+                                return if self.options.strict_mode() {
+                                    Err(result.err().unwrap())
+                                } else {
+                                    error!("{}", result.err().unwrap());
+                                    Ok(McuContinuation::Terminate)
+                                };
                             };
 
-                            if len <= 1 {
-                                (self.idct_1x1_func)(tmp, idct_pos, component.width_stride);
-                            } else if len <= 10 {
-                                (self.idct_4x4_func)(tmp, idct_pos, component.width_stride);
-                            } else {
-                                //  call idct.
-                                (self.idct_func)(tmp, idct_pos, component.width_stride);
+                            if component_samples_needed {
+                                // tmp was only written partially, note that len is in ZigZag order.
+                                clobber_more_than_4x4 = len > 10;
+
+                                let idct_position = if single {
+                                    // For non-interleaved, j indexes data units directly
+                                    component.width_stride * block_row * 8 + j * 8
+                                } else {
+                                    // derived from stb and rewritten for my tastes
+                                    let c2 = v_samp * 8;
+                                    let c3 = ((j * component.horizontal_sample) + h_samp) * 8;
+
+                                    component.width_stride * c2 + c3
+                                };
+
+                                #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+                                if !PROGRESSIVE && fused_u8 {
+                                    let stride = component.width_stride;
+                                    let out = match component.raw_u8.get_mut(idct_position..) {
+                                        Some(out) if len > 1 || out.len() >= 7 * stride + 8 => out,
+                                        _ => return Err(BLOCK_OUTSIDE),
+                                    };
+                                    if len <= 1 {
+                                        crate::idct::idct_1x1_any(tmp, out, stride);
+                                    } else {
+                                        // SAFETY: `fused_u8` implies a supported `simd` tier.
+                                        unsafe {
+                                            crate::idct::idct_u8(simd, len <= 10, tmp, out, stride)
+                                        };
+                                    }
+                                    continue;
+                                }
+                                // A DC-only block must fit whole (the other transforms
+                                // drop rows past the end, as upstream's do).
+                                let idct_pos = match channel.get_mut(idct_position..) {
+                                    Some(out)
+                                        if len > 1
+                                            || out.len() >= 7 * component.width_stride + 8 =>
+                                    {
+                                        out
+                                    }
+                                    _ => return Err(BLOCK_OUTSIDE),
+                                };
+
+                                if len <= 1 {
+                                    (self.idct_1x1_func)(tmp, idct_pos, component.width_stride);
+                                } else if len <= 10 {
+                                    (self.idct_4x4_func)(tmp, idct_pos, component.width_stride);
+                                } else {
+                                    //  call idct.
+                                    (self.idct_func)(tmp, idct_pos, component.width_stride);
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            self.todo = self.todo.wrapping_sub(1);
+                self.todo = self.todo.wrapping_sub(1);
 
-            if self.todo == 0 {
-                self.handle_rst_main(stream)?;
-                continue;
-            }
+                if self.todo == 0 {
+                    self.handle_rst_main(stream)?;
+                    continue;
+                }
 
-            if stream.marker.is_some() && stream.bits_left == 0 {
-                // data units of this row are left undecoded
-                stream.cut |= j + 1 < scan_du_width || block_row + 1 < block_rows;
-                break 'rows;
+                if stream.marker.is_some() && stream.bits_left == 0 {
+                    // data units of this row are left undecoded
+                    stream.cut |= j + 1 < scan_du_width || block_row + 1 < block_rows;
+                    break 'rows;
+                }
             }
-        }
             // A lone component's grid can be narrower than the frame's MCU
             // columns: repeat its edge into those columns, as the upsampler
             // reads one sample past the edge (libjpeg repeats the edge too).
@@ -713,7 +758,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 let base = (mcu_height * comp.vertical_sample + block_row) * 8 * stride;
                 if comp.needed && used > 0 && used < stride {
                     for r in 0..8 {
-                        if let Some(row) = progressive[k].get_mut(base + r * stride..base + (r + 1) * stride) {
+                        if let Some(row) =
+                            progressive[k].get_mut(base + r * stride..base + (r + 1) * stride)
+                        {
                             let edge = row[used - 1];
                             row[used..].fill(edge);
                         }
@@ -727,7 +774,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     }
 
     fn check_stream_marker_after_mcu_width(
-        &mut self, stream: &mut BitStream
+        &mut self,
+        stream: &mut BitStream,
     ) -> Result<McuContinuation, DecodeErrors> {
         // After all interleaved components, that's an MCU
         // handle stream markers
@@ -813,7 +861,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     fn advance_to_next_sos(
         &mut self,
         first_marker: Marker,
-        stream: &mut BitStream
+        stream: &mut BitStream,
     ) -> Result<bool, DecodeErrors> {
         // Limit iterations to prevent DoS from malicious files.
         const MAX_INTER_SCAN_MARKERS: usize = 64;
@@ -863,7 +911,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         }
 
         Err(DecodeErrors::FormatStatic(
-            "Too many markers between scans (exceeded limit of 64)"
+            "Too many markers between scans (exceeded limit of 64)",
         ))
     }
 
@@ -890,7 +938,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 }
                 // Valid markers that can appear between scans at a restart boundary
                 // (restart interval aligns with end of scan). Leave for caller.
-                Marker::SOS | Marker::DHT | Marker::DQT | Marker::DRI | Marker::COM
+                Marker::SOS
+                | Marker::DHT
+                | Marker::DQT
+                | Marker::DRI
+                | Marker::COM
                 | Marker::APP(_) => {}
                 _ => {
                     if self.options.strict_mode() {
@@ -909,23 +961,32 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn fused_rows<S: crate::sample::Sample>(
-        &mut self, pixels: &mut [u8], i: usize, mcu_height: usize, width: usize,
-        padded_width: usize, pixels_written: &mut usize,
-        per_row: Option<(&mut dyn FnMut(&[u8]), usize)>
+        &mut self,
+        pixels: &mut [u8],
+        i: usize,
+        mcu_height: usize,
+        width: usize,
+        padded_width: usize,
+        pixels_written: &mut usize,
+        per_row: Option<(&mut dyn FnMut(&[u8]), usize)>,
     ) -> Result<(), DecodeErrors> {
         let out_colorspace_components = self.options.jpeg_get_out_colorspace().num_components();
         let mut px = *pixels_written;
         let comps = &mut self.components[..];
         match self.fused {
             1 => {
-                let row = crate::color_convert::h2v1_row_fn::<S>(self.simd, out_colorspace_components);
+                let row =
+                    crate::color_convert::h2v1_row_fn::<S>(self.simd, out_colorspace_components);
                 let nc = out_colorspace_components;
                 let cw = comps[1].width_stride;
                 let num_iters = 8 * self.coeff * self.v_max;
                 let (y_c, c) = comps.split_at_mut(1);
                 let (cb_c, cr_c) = c.split_at_mut(1);
-                let (y_raw, cb_raw, cr_raw) =
-                    (&*S::bufs(&mut y_c[0]).raw, &*S::bufs(&mut cb_c[0]).raw, &*S::bufs(&mut cr_c[0]).raw);
+                let (y_raw, cb_raw, cr_raw) = (
+                    &*S::bufs(&mut y_c[0]).raw,
+                    &*S::bufs(&mut cb_c[0]).raw,
+                    &*S::bufs(&mut cr_c[0]).raw,
+                );
                 let mut dest = RowDest::new(pixels, width * nc, per_row);
                 for pos in 0..num_iters {
                     if !dest.room(px) {
@@ -951,14 +1012,18 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 // row `pos` gives output rows `2 pos` (against the row above) and
                 // `2 pos + 1` (against the row below); the last chroma row of a
                 // block row waits for the next block row, as there.
-                let row = crate::color_convert::h2v2_row_fn::<S>(self.simd, out_colorspace_components);
+                let row =
+                    crate::color_convert::h2v2_row_fn::<S>(self.simd, out_colorspace_components);
                 let cw = comps[1].width_stride;
                 let pw = padded_width;
                 let last_i = i == mcu_height.saturating_sub(1);
                 let (y_c, c) = comps.split_at_mut(1);
                 let (cb_c, cr_c) = c.split_at_mut(1);
-                let (y_c, cb_c, cr_c) =
-                    (S::bufs(&mut y_c[0]), S::bufs(&mut cb_c[0]), S::bufs(&mut cr_c[0]));
+                let (y_c, cb_c, cr_c) = (
+                    S::bufs(&mut y_c[0]),
+                    S::bufs(&mut cb_c[0]),
+                    S::bufs(&mut cr_c[0]),
+                );
                 let mut dest = RowDest::new(pixels, width * out_colorspace_components, per_row);
                 let mut emit = |px: &mut usize, y: &[S], cb: (&[S], &[S]), cr: (&[S], &[S])| {
                     if dest.room(*px) {
@@ -973,8 +1038,18 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     // row's first as the row below.
                     let yf = &y_c.first;
                     let (cbr, crr) = (&cb_c.raw[0..cw], &cr_c.raw[0..cw]);
-                    emit(&mut px, &yf[..pw], (&cb_c.row[..], &cb_c.row_up[..]), (&cr_c.row[..], &cr_c.row_up[..]));
-                    emit(&mut px, &yf[pw..2 * pw], (&cb_c.row[..], cbr), (&cr_c.row[..], crr));
+                    emit(
+                        &mut px,
+                        &yf[..pw],
+                        (&cb_c.row[..], &cb_c.row_up[..]),
+                        (&cr_c.row[..], &cr_c.row_up[..]),
+                    );
+                    emit(
+                        &mut px,
+                        &yf[pw..2 * pw],
+                        (&cb_c.row[..], cbr),
+                        (&cr_c.row[..], crr),
+                    );
                 }
                 let size = 2 * pw;
                 let last_y = y_c.raw.rchunks_exact(size).next().unwrap();
@@ -991,9 +1066,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         ((pos - 1) * cw..pos * cw, (pos + 1) * cw..(pos + 2) * cw)
                     } else {
                         // Kept for the next block row.
-                        cb_c.row_up.copy_from_slice(&cb_c.raw[(pos - 1) * cw..pos * cw]);
+                        cb_c.row_up
+                            .copy_from_slice(&cb_c.raw[(pos - 1) * cw..pos * cw]);
                         cb_c.row.copy_from_slice(&cb_c.raw[cur.clone()]);
-                        cr_c.row_up.copy_from_slice(&cr_c.raw[(pos - 1) * cw..pos * cw]);
+                        cr_c.row_up
+                            .copy_from_slice(&cr_c.raw[(pos - 1) * cw..pos * cw]);
                         cr_c.row.copy_from_slice(&cr_c.raw[cur]);
                         continue;
                     };
@@ -1008,13 +1085,13 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         &mut px,
                         &yr[2 * pos * pw..(2 * pos + 1) * pw],
                         (&cbr[cur.clone()], cb_up),
-                        (&crr[cur.clone()], cr_up)
+                        (&crr[cur.clone()], cr_up),
                     );
                     emit(
                         &mut px,
                         &yr[(2 * pos + 1) * pw..(2 * pos + 2) * pw],
                         (&cbr[cur.clone()], &cbr[down.clone()]),
-                        (&crr[cur], &crr[down])
+                        (&crr[cur], &crr[down]),
                     );
                 }
                 *pixels_written = px;
@@ -1122,16 +1199,38 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     }
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     pub(crate) fn post_process(
-        &mut self, pixels: &mut [u8], i: usize, mcu_height: usize, width: usize,
-        padded_width: usize, pixels_written: &mut usize, upsampler_scratch_space: &mut crate::worker::Scratch,
-        per_row: Option<(&mut dyn FnMut(&[u8]), usize)>
+        &mut self,
+        pixels: &mut [u8],
+        i: usize,
+        mcu_height: usize,
+        width: usize,
+        padded_width: usize,
+        pixels_written: &mut usize,
+        upsampler_scratch_space: &mut crate::worker::Scratch,
+        per_row: Option<(&mut dyn FnMut(&[u8]), usize)>,
     ) -> Result<(), DecodeErrors> {
         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         if self.fused != 0 {
             return if self.fused_u8 {
-                self.fused_rows::<u8>(pixels, i, mcu_height, width, padded_width, pixels_written, per_row)
+                self.fused_rows::<u8>(
+                    pixels,
+                    i,
+                    mcu_height,
+                    width,
+                    padded_width,
+                    pixels_written,
+                    per_row,
+                )
             } else {
-                self.fused_rows::<i16>(pixels, i, mcu_height, width, padded_width, pixels_written, per_row)
+                self.fused_rows::<i16>(
+                    pixels,
+                    i,
+                    mcu_height,
+                    width,
+                    padded_width,
+                    pixels_written,
+                    per_row,
+                )
             };
         }
         debug_assert!(per_row.is_none());
@@ -1178,15 +1277,16 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         self.options.jpeg_get_out_colorspace(),
                         output,
                         width,
-                        padded_width
+                        padded_width,
                     )?;
                     px += width * out_colorspace_components;
                 }
                 Ok(())
             };
 
-        let upsample_all =
-            self.is_interleaved && (self.options.jpeg_get_out_colorspace() != ColorSpace::Luma || self.luma_needs_upsample());
+        let upsample_all = self.is_interleaved
+            && (self.options.jpeg_get_out_colorspace() != ColorSpace::Luma
+                || self.luma_needs_upsample());
         let comps = &mut self.components[..];
 
         if upsample_all {
@@ -1300,28 +1400,35 @@ enum McuContinuation {
     /// Found an inter-scan marker (DHT/DQT/DRI/COM/APP) that needs handling.
     /// The caller should parse it and scan for the next SOS.
     InterScanMarker(Marker),
-    Terminate
+    Terminate,
 }
-
 
 /// Output for the fused row paths: the whole-image buffer, or a one-row
 /// buffer handed to the row callback as soon as each row is written.
 struct RowDest<'p, 'f> {
     pixels: &'p mut [u8],
     rb: usize,
-    per_row: Option<(&'f mut dyn FnMut(&[u8]), usize)>
+    per_row: Option<(&'f mut dyn FnMut(&[u8]), usize)>,
 }
 
 impl<'p, 'f> RowDest<'p, 'f> {
-    fn new(pixels: &'p mut [u8], rb: usize, per_row: Option<(&'f mut dyn FnMut(&[u8]), usize)>) -> Self {
-        RowDest { pixels, rb, per_row }
+    fn new(
+        pixels: &'p mut [u8],
+        rb: usize,
+        per_row: Option<(&'f mut dyn FnMut(&[u8]), usize)>,
+    ) -> Self {
+        RowDest {
+            pixels,
+            rb,
+            per_row,
+        }
     }
     /// Whether output row `px / rb` exists.
     #[inline(always)]
     fn room(&self, px: usize) -> bool {
         match &self.per_row {
             None => px + self.rb <= self.pixels.len(),
-            Some((_, cap)) => px < cap * self.rb && self.rb <= self.pixels.len()
+            Some((_, cap)) => px < cap * self.rb && self.rb <= self.pixels.len(),
         }
     }
     /// Write the row at `px` (which `room` accepted) and advance.

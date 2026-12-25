@@ -287,7 +287,7 @@ pub fn idct4x4(in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize)
             clamp(ws(x3, t0) >> 17),
             clamp(ws(x2, t1) >> 17),
             clamp(ws(x1, t2) >> 17),
-            clamp(ws(x0, t3) >> 17)
+            clamp(ws(x0, t3) >> 17),
         ]);
 
         pos += stride;

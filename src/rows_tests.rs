@@ -2,7 +2,6 @@
 //! sampling layouts whose first component is not the full-size one; four
 //! component (CMYK and YCCK) frames give the same pixels as RGB and RGBA.
 
-
 use crate::bytestream::ZCursor;
 
 use crate::JpegDecoder;
@@ -60,7 +59,10 @@ pub(crate) const SMALL_420: &[u8] = &[
 
 fn segment(b: &[u8], marker: u8) -> (usize, usize) {
     let i = b.windows(2).position(|w| w == [0xFF, marker]).unwrap();
-    (i, i + 2 + (usize::from(b[i + 2]) << 8 | usize::from(b[i + 3])))
+    (
+        i,
+        i + 2 + (usize::from(b[i + 2]) << 8 | usize::from(b[i + 3])),
+    )
 }
 
 /// A copy of the image's own DHT segment spliced into the middle of its
@@ -285,7 +287,9 @@ pub(crate) const YCCK_ADOBE: &[u8] = &[
 
 fn decode_as(b: &[u8], cs: crate::colorspace::ColorSpace) -> (Vec<u8>, Vec<u8>) {
     let options = crate::options::DecoderOptions::default().jpeg_set_out_colorspace(cs);
-    let whole = JpegDecoder::new_with_options(ZCursor::new(b), options).decode().unwrap();
+    let whole = JpegDecoder::new_with_options(ZCursor::new(b), options)
+        .decode()
+        .unwrap();
     let mut rows = Vec::new();
     JpegDecoder::new_with_options(ZCursor::new(b), options)
         .decode_rows(&mut |r| rows.extend_from_slice(r))
@@ -300,7 +304,10 @@ fn four_component_rgba_is_rgb_with_opaque_alpha() {
         let (rgb, rgb_rows) = decode_as(b, ColorSpace::RGB);
         let (rgba, rgba_rows) = decode_as(b, ColorSpace::RGBA);
         assert_eq!(rgb.len(), 17 * 9 * 3, "{label} RGB size");
-        let spread: Vec<u8> = rgb.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+        let spread: Vec<u8> = rgb
+            .chunks_exact(3)
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect();
         assert_eq!(rgba, spread, "{label} RGBA is RGB with opaque alpha");
         assert_eq!(rgb_rows, rgb, "{label} RGB rows");
         assert_eq!(rgba_rows, rgba, "{label} RGBA rows");
@@ -311,18 +318,18 @@ fn four_component_rgba_is_rgb_with_opaque_alpha() {
 /// one AC table, with the AC table holding only end-of-block ("0") and the
 /// DC table two codes, "00" for no change and "01" for category `dc_cat`.
 struct Synth {
-    width:  u16,
+    width: u16,
     height: u16,
     /// (horizontal, vertical) sampling per component.
-    comps:  Vec<(u8, u8)>,
-    qt0:    u8,
+    comps: Vec<(u8, u8)>,
+    qt0: u8,
     dc_cat: u8,
 }
 
 struct Bits {
     out: Vec<u8>,
     acc: u32,
-    n:   u32,
+    n: u32,
 }
 
 impl Bits {
@@ -357,7 +364,13 @@ fn seg(v: &mut Vec<u8>, marker: u8, body: &[u8]) {
 
 impl Synth {
     fn grey(width: u16, height: u16) -> Synth {
-        Synth { width, height, comps: vec![(1, 1)], qt0: 8, dc_cat: 4 }
+        Synth {
+            width,
+            height,
+            comps: vec![(1, 1)],
+            qt0: 8,
+            dc_cat: 4,
+        }
     }
 
     /// Headers and entropy data for the first `mcus` MCUs (all of them when
@@ -378,7 +391,27 @@ impl Synth {
             sof.extend_from_slice(&[i as u8 + 1, (h << 4) | vs, 0]);
         }
         seg(&mut v, 0xC0, &sof);
-        let mut dht = vec![0x00, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, self.dc_cat];
+        let mut dht = vec![
+            0x00,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            self.dc_cat,
+        ];
         seg(&mut v, 0xC4, &dht);
         dht = vec![0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00];
         seg(&mut v, 0xC4, &dht);
@@ -396,11 +429,18 @@ impl Synth {
             (
                 usize::from(self.width).div_ceil(8 * hmax),
                 usize::from(self.height).div_ceil(8 * vmax),
-                self.comps.iter().map(|c| usize::from(c.0) * usize::from(c.1)).collect()
+                self.comps
+                    .iter()
+                    .map(|c| usize::from(c.0) * usize::from(c.1))
+                    .collect(),
             )
         };
         let total = mcu_w * mcu_h;
-        let mut bits = Bits { out: Vec::new(), acc: 0, n: 0 };
+        let mut bits = Bits {
+            out: Vec::new(),
+            acc: 0,
+            n: 0,
+        };
         let mut first = true;
         for _ in 0..mcus.unwrap_or(total).min(total) {
             for (ci, n) in per_mcu.iter().enumerate() {
@@ -459,7 +499,10 @@ fn rows_with(b: &[u8], options: crate::options::DecoderOptions) -> (usize, Vec<u
 fn same_full_output(b: &[u8], options: crate::options::DecoderOptions) -> Vec<u8> {
     let zeros = into_prefilled(b, options, 0x00);
     let ones = into_prefilled(b, options, 0xFF);
-    assert_eq!(zeros, ones, "decode_into depends on the buffer's prior contents");
+    assert_eq!(
+        zeros, ones,
+        "decode_into depends on the buffer's prior contents"
+    );
     let mut d = JpegDecoder::new_with_options(ZCursor::new(b), options);
     d.decode_headers().unwrap();
     let (_, h) = d.dimensions().unwrap();
@@ -471,12 +514,22 @@ fn same_full_output(b: &[u8], options: crate::options::DecoderOptions) -> Vec<u8
 
 /// Every pixel of rows `0..coded` is `value` grey, and every later pixel is
 /// the fill pixel: mid grey, with opaque alpha in RGBA.
-fn grey_then_fill(out: &[u8], cs: crate::colorspace::ColorSpace, width: usize, coded: usize, value: u8) {
+fn grey_then_fill(
+    out: &[u8],
+    cs: crate::colorspace::ColorSpace,
+    width: usize,
+    coded: usize,
+    value: u8,
+) {
     let n = cs.num_components();
     for (i, px) in out.chunks_exact(n).enumerate() {
         let want = if i / width < coded { value } else { 128 };
         for (c, &p) in px.iter().enumerate() {
-            let want = if cs.alpha_position() == Some(c) { 255 } else { want };
+            let want = if cs.alpha_position() == Some(c) {
+                255
+            } else {
+                want
+            };
             assert_eq!(p, want, "pixel {i} component {c} ({cs:?})");
         }
     }
@@ -508,7 +561,13 @@ fn a_marker_then_eoi_before_the_last_row_fills_the_rest() {
 #[test]
 fn rgba_fill_rows_are_grey_with_opaque_alpha() {
     use crate::colorspace::ColorSpace;
-    let s = Synth { width: 13, height: 17, comps: vec![(1, 1), (1, 1), (1, 1)], qt0: 8, dc_cat: 4 };
+    let s = Synth {
+        width: 13,
+        height: 17,
+        comps: vec![(1, 1), (1, 1), (1, 1)],
+        qt0: 8,
+        dc_cat: 4,
+    };
     let mut b = s.build(Some(2), false);
     seg(&mut b, 0xE1, b"synthetic");
     b.extend_from_slice(&[0xFF, 0xD9]);
@@ -521,11 +580,14 @@ fn rgba_fill_rows_are_grey_with_opaque_alpha() {
         for px in fill.chunks_exact(n) {
             match cs {
                 ColorSpace::RGBA => assert_eq!(px, [128, 128, 128, 255]),
-                _ => assert!(px.iter().all(|&p| p == 128))
+                _ => assert!(px.iter().all(|&p| p == 128)),
             }
         }
         if cs == ColorSpace::RGBA {
-            assert!(out.chunks_exact(4).all(|p| p[3] == 255), "every alpha byte is opaque");
+            assert!(
+                out.chunks_exact(4).all(|p| p[3] == 255),
+                "every alpha byte is opaque"
+            );
         }
     }
 }
@@ -535,7 +597,13 @@ fn a_65530_wide_single_component_frame_decodes() {
     let options = crate::options::DecoderOptions::default()
         .set_max_width(usize::from(u16::MAX))
         .jpeg_set_out_colorspace(crate::colorspace::ColorSpace::Luma);
-    let s = Synth { width: 65530, height: 17, comps: vec![(2, 1)], qt0: 8, dc_cat: 4 };
+    let s = Synth {
+        width: 65530,
+        height: 17,
+        comps: vec![(2, 1)],
+        qt0: 8,
+        dc_cat: 4,
+    };
     let mut b = s.build(None, false);
     b.extend_from_slice(&[0xFF, 0xD9]);
     let out = same_full_output(&b, options);
@@ -547,7 +615,13 @@ fn a_65530_wide_single_component_frame_decodes() {
 fn dc_prediction_times_quantiser_past_i32_decodes() {
     // Every block raises DC by 2047 with a DC quantiser of 255, so the
     // dequantised DC passes i32::MAX after about 4100 blocks.
-    let s = Synth { width: 520, height: 520, comps: vec![(1, 1)], qt0: 255, dc_cat: 11 };
+    let s = Synth {
+        width: 520,
+        height: 520,
+        comps: vec![(1, 1)],
+        qt0: 255,
+        dc_cat: 11,
+    };
     let mut b = s.build(None, true);
     b.extend_from_slice(&[0xFF, 0xD9]);
     for unsafe_on in [true, false] {
@@ -570,7 +644,13 @@ fn a_stream_cut_mid_image_writes_every_byte() {
         inputs.push(SMALL_420[..data + ((end - data) as f64 * at) as usize].to_vec());
     }
     inputs.push(Synth::grey(13, 17).build(Some(2), false));
-    let s = Synth { width: 13, height: 17, comps: vec![(1, 1), (1, 1), (1, 1)], qt0: 8, dc_cat: 4 };
+    let s = Synth {
+        width: 13,
+        height: 17,
+        comps: vec![(1, 1), (1, 1), (1, 1)],
+        qt0: 8,
+        dc_cat: 4,
+    };
     inputs.push(s.build(Some(2), false));
     for b in &inputs {
         for cs in [ColorSpace::Luma, ColorSpace::RGB, ColorSpace::RGBA] {
@@ -581,7 +661,10 @@ fn a_stream_cut_mid_image_writes_every_byte() {
             let off = same_full_output(b, options.set_use_unsafe(false));
             assert_eq!(on, off, "use_unsafe off ({cs:?})");
             if cs == ColorSpace::RGBA {
-                assert!(on.chunks_exact(4).all(|p| p[3] == 255), "every alpha byte is opaque");
+                assert!(
+                    on.chunks_exact(4).all(|p| p[3] == 255),
+                    "every alpha byte is opaque"
+                );
             }
         }
     }
@@ -611,7 +694,10 @@ fn a_stream_cut_mid_image_writes_every_byte() {
 fn use_unsafe_off_gives_the_same_pixels() {
     for b in [SMALL_420, PROG_1X1_2X2_1X1, CMYK_ADOBE, YCCK_ADOBE] {
         let on = same_full_output(b, crate::options::DecoderOptions::default());
-        let off = same_full_output(b, crate::options::DecoderOptions::default().set_use_unsafe(false));
+        let off = same_full_output(
+            b,
+            crate::options::DecoderOptions::default().set_use_unsafe(false),
+        );
         assert_eq!(on, off);
     }
 }
@@ -620,7 +706,13 @@ fn use_unsafe_off_gives_the_same_pixels() {
 fn refusing_truncated_images_refuses_every_filled_stream() {
     use crate::colorspace::ColorSpace;
     let s = Synth::grey(13, 17);
-    let c = Synth { width: 13, height: 17, comps: vec![(1, 1), (1, 1), (1, 1)], qt0: 8, dc_cat: 4 };
+    let c = Synth {
+        width: 13,
+        height: 17,
+        comps: vec![(1, 1), (1, 1), (1, 1)],
+        qt0: 8,
+        dc_cat: 4,
+    };
     let mut inputs: Vec<Vec<u8>> = Vec::new();
     // First block row coded, then nothing; then an APP1 segment and EOI;
     // then another SOS and EOI.
@@ -640,19 +732,26 @@ fn refusing_truncated_images_refuses_every_filled_stream() {
     for b in &inputs {
         for unsafe_on in [true, false] {
             for cs in [ColorSpace::Luma, ColorSpace::RGB, ColorSpace::RGBA] {
-                let options =
-                    crate::options::DecoderOptions::default().set_use_unsafe(unsafe_on).jpeg_set_out_colorspace(cs);
+                let options = crate::options::DecoderOptions::default()
+                    .set_use_unsafe(unsafe_on)
+                    .jpeg_set_out_colorspace(cs);
                 let mut d = JpegDecoder::new_with_options(ZCursor::new(b), options);
                 d.set_refuse_truncated(true);
                 d.decode_headers().unwrap();
                 let mut out = vec![0; d.output_buffer_size().unwrap()];
                 let r = d.decode_into(&mut out).err();
-                assert!(matches!(r, Some(crate::errors::DecodeErrors::Truncated)), "decode_into: {r:?}");
+                assert!(
+                    matches!(r, Some(crate::errors::DecodeErrors::Truncated)),
+                    "decode_into: {r:?}"
+                );
                 let mut d = JpegDecoder::new_with_options(ZCursor::new(b), options);
                 d.set_refuse_truncated(true);
                 let mut n = 0;
                 let r = d.decode_rows(&mut |_| n += 1).err();
-                assert!(matches!(r, Some(crate::errors::DecodeErrors::Truncated)), "decode_rows: {r:?}");
+                assert!(
+                    matches!(r, Some(crate::errors::DecodeErrors::Truncated)),
+                    "decode_rows: {r:?}"
+                );
                 assert!(n < 17, "every row handed over");
             }
         }

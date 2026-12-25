@@ -47,7 +47,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     )]
     #[inline(never)]
     pub(crate) fn decode_mcu_ycbcr_progressive(
-        &mut self, pixels: &mut Sink<'_>
+        &mut self,
+        pixels: &mut Sink<'_>,
     ) -> Result<(), DecodeErrors> {
         setup_component_params(self)?;
 
@@ -122,7 +123,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// truncated images accepted, as much as the stream held).
     #[allow(clippy::too_many_lines)]
     pub(crate) fn prog_scans<S: ProgStore>(
-        &mut self, stream: &mut BitStream, block: &mut S
+        &mut self,
+        stream: &mut BitStream,
+        block: &mut S,
     ) -> Result<(), DecodeErrors> {
         let mut seen_scans = 1;
         let refuse = self.refuse_truncated;
@@ -148,15 +151,12 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         self.scan_done(stream, &mut dc_covered)?;
 
         // extract marker
-        let mut marker = stream
-            .marker
-            .take()
-            .ok_or(if refuse {
-                // the input ended after the first scan
-                DecodeErrors::Truncated
-            } else {
-                DecodeErrors::FormatStatic("Marker missing where expected")
-            })?;
+        let mut marker = stream.marker.take().ok_or(if refuse {
+            // the input ended after the first scan
+            DecodeErrors::Truncated
+        } else {
+            DecodeErrors::FormatStatic("Marker missing where expected")
+        })?;
 
         // if marker is EOI, we are done, otherwise continue scanning.
         //
@@ -172,7 +172,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         self.succ_high,
                         self.succ_low,
                         self.spec_start,
-                        self.spec_end
+                        self.spec_end,
                     );
                     // after every SOS, marker, parse data for that scan.
                     let result = self.parse_entropy_coded_data(stream, block);
@@ -278,12 +278,18 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         self.components.iter_mut().for_each(|x| x.dc_pred = 0);
 
         // Also reset JPEG restart intervals
-        self.todo = if self.restart_interval != 0 { self.restart_interval } else { usize::MAX };
+        self.todo = if self.restart_interval != 0 {
+            self.restart_interval
+        } else {
+            usize::MAX
+        };
     }
 
     #[allow(clippy::too_many_lines, clippy::cast_sign_loss)]
     fn parse_entropy_coded_data<S: ProgStore>(
-        &mut self, stream: &mut BitStream, buffer: &mut S
+        &mut self,
+        stream: &mut BitStream,
+        buffer: &mut S,
     ) -> Result<(), DecodeErrors> {
         let r = self.parse_entropy_coded_data_inner(stream, buffer);
         stream.fast_end(&mut self.stream);
@@ -291,7 +297,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     }
 
     fn parse_entropy_coded_data_inner<S: ProgStore>(
-        &mut self, stream: &mut BitStream, buffer: &mut S
+        &mut self,
+        stream: &mut BitStream,
+        buffer: &mut S,
     ) -> Result<(), DecodeErrors> {
         self.reset_prog_params(stream);
         buffer.scan_start(self, stream)?;
@@ -308,7 +316,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             // Safety checks
             if self.spec_end != 0 && self.spec_start == 0 {
                 return Err(DecodeErrors::FormatStatic(
-                    "Can't merge DC and AC corrupt jpeg"
+                    "Can't merge DC and AC corrupt jpeg",
                 ));
             }
             // non interleaved data, process one block at a time in trivial scanline order
@@ -323,12 +331,18 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             // For non-interleaved scans, iterate over the component's actual data-unit grid.
             let component = &self.components[k];
 
-            let mcu_width = (self.info.width as usize * component.horizontal_sample).div_ceil(self.h_max * 8);
-            let mcu_height = (self.info.height as usize * component.vertical_sample).div_ceil(self.v_max * 8);
+            let mcu_width =
+                (self.info.width as usize * component.horizontal_sample).div_ceil(self.h_max * 8);
+            let mcu_height =
+                (self.info.height as usize * component.vertical_sample).div_ceil(self.v_max * 8);
 
             // A refine scan derives each block's nonzero map from its
             // coefficients, one block row ahead of use.
-            let mut rowmap: Vec<u64> = if refine { vec![0; mcu_width] } else { Vec::new() };
+            let mut rowmap: Vec<u64> = if refine {
+                vec![0; mcu_width]
+            } else {
+                Vec::new()
+            };
             for i in 0..mcu_height {
                 if refine {
                     let stride = self.components[k].width_stride / 8;
@@ -344,69 +358,91 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         stream.fast_begin_prog(&mut self.stream, refine);
                         let start = 64 * (j + i * (self.components[k].width_stride / 8));
 
-                        let decoded = buffer.block(k, start, self.spec_start == 0, |data: &mut [i16; 64]| -> Result<(), DecodeErrors> {
-                        if self.spec_start == 0 {
-                            let pos = self.components[k].dc_huff_table & (MAX_COMPONENTS - 1);
-                            let dc_table = self
-                                .dc_huffman_tables
-                                .get(pos)
-                                .ok_or_else(|| DecodeErrors::FormatStatic(
-                                    "No huffman table for DC component"
-                                ))?
-                                .as_ref()
-                                .ok_or_else(|| DecodeErrors::FormatStatic(
-                                    "Huffman table at index  {} not initialized"
-                                ))?;
+                        let decoded = buffer.block(
+                            k,
+                            start,
+                            self.spec_start == 0,
+                            |data: &mut [i16; 64]| -> Result<(), DecodeErrors> {
+                                if self.spec_start == 0 {
+                                    let pos =
+                                        self.components[k].dc_huff_table & (MAX_COMPONENTS - 1);
+                                    let dc_table = self
+                                        .dc_huffman_tables
+                                        .get(pos)
+                                        .ok_or_else(|| {
+                                            DecodeErrors::FormatStatic(
+                                                "No huffman table for DC component",
+                                            )
+                                        })?
+                                        .as_ref()
+                                        .ok_or_else(|| {
+                                            DecodeErrors::FormatStatic(
+                                                "Huffman table at index  {} not initialized",
+                                            )
+                                        })?;
 
-                            let dc_pred = &mut self.components[k].dc_pred;
+                                    let dc_pred = &mut self.components[k].dc_pred;
 
-                            if self.succ_high == 0 {
-                                // first scan for this mcu
-                                stream.decode_prog_dc_first_any(
-                                    &mut self.stream,
-                                    dc_table,
-                                    &mut data[0],
-                                    dc_pred
-                                )?;
-                            } else {
-                                // refining scans for this MCU
-                                stream.decode_prog_dc_refine_any(&mut self.stream, &mut data[0])?;
-                            }
-                        } else {
-                            let pos = self.components[k].ac_huff_table;
-                            let ac_table = self
-                                .ac_huffman_tables
-                                .get(pos)
-                                .ok_or_else(|| {
-                                    DecodeErrors::Format(format!(
-                                        "No huffman table for component:{pos}"
-                                    ))
-                                })?
-                                .as_ref()
-                                .ok_or_else(|| {
-                                    DecodeErrors::Format(format!(
-                                        "Huffman table at index  {pos} not initialized"
-                                    ))
-                                })?;
+                                    if self.succ_high == 0 {
+                                        // first scan for this mcu
+                                        stream.decode_prog_dc_first_any(
+                                            &mut self.stream,
+                                            dc_table,
+                                            &mut data[0],
+                                            dc_pred,
+                                        )?;
+                                    } else {
+                                        // refining scans for this MCU
+                                        stream.decode_prog_dc_refine_any(
+                                            &mut self.stream,
+                                            &mut data[0],
+                                        )?;
+                                    }
+                                } else {
+                                    let pos = self.components[k].ac_huff_table;
+                                    let ac_table = self
+                                        .ac_huffman_tables
+                                        .get(pos)
+                                        .ok_or_else(|| {
+                                            DecodeErrors::Format(format!(
+                                                "No huffman table for component:{pos}"
+                                            ))
+                                        })?
+                                        .as_ref()
+                                        .ok_or_else(|| {
+                                            DecodeErrors::Format(format!(
+                                                "Huffman table at index  {pos} not initialized"
+                                            ))
+                                        })?;
 
-                            if self.succ_high == 0 {
-                                debug_assert!(stream.eob_run == 0, "EOB run is not zero");
+                                    if self.succ_high == 0 {
+                                        debug_assert!(stream.eob_run == 0, "EOB run is not zero");
 
-                                stream.decode_mcu_ac_first_any(&mut self.stream, ac_table, data)?;
-                            } else {
-                                // refinement scan
-                                let mut unused = 0_u64;
-                                let nz = rowmap.get_mut(j).unwrap_or(&mut unused);
-                                stream.decode_mcu_ac_refine(&mut self.stream, ac_table, data, nz)?;
-                            }
-                            // Check for a marker.
-                            // It can appear in stream CC https://github.com/etemesi254/zune-image/issues/300
-                            // if let Some(marker) = stream.marker.take() {
-                            //     self.parse_marker_inner(marker)?;
-                            // }
-                        }
-                        Ok(())
-                        });
+                                        stream.decode_mcu_ac_first_any(
+                                            &mut self.stream,
+                                            ac_table,
+                                            data,
+                                        )?;
+                                    } else {
+                                        // refinement scan
+                                        let mut unused = 0_u64;
+                                        let nz = rowmap.get_mut(j).unwrap_or(&mut unused);
+                                        stream.decode_mcu_ac_refine(
+                                            &mut self.stream,
+                                            ac_table,
+                                            data,
+                                            nz,
+                                        )?;
+                                    }
+                                    // Check for a marker.
+                                    // It can appear in stream CC https://github.com/etemesi254/zune-image/issues/300
+                                    // if let Some(marker) = stream.marker.take() {
+                                    //     self.parse_marker_inner(marker)?;
+                                    // }
+                                }
+                                Ok(())
+                            },
+                        );
                         decoded.ok_or_else(|| DecodeErrors::FormatStatic("Slice to Small"))??;
                     }
 
@@ -419,7 +455,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         } else {
             if self.spec_end != 0 {
                 return Err(DecodeErrors::HuffmanDecode(
-                    "Can't merge dc and AC corrupt jpeg".to_string()
+                    "Can't merge dc and AC corrupt jpeg".to_string(),
                 ));
             }
             // process scan n elements in order
@@ -467,11 +503,13 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         let huff_table = self
                             .dc_huffman_tables
                             .get(component.dc_huff_table)
-                            .ok_or_else(|| DecodeErrors::FormatStatic("No huffman table for component"))?
+                            .ok_or_else(|| {
+                                DecodeErrors::FormatStatic("No huffman table for component")
+                            })?
                             .as_ref()
-                            .ok_or_else(|| DecodeErrors::FormatStatic(
-                                "Huffman table at index not initialized"
-                            ))?;
+                            .ok_or_else(|| {
+                                DecodeErrors::FormatStatic("Huffman table at index not initialized")
+                            })?;
 
                         for v_samp in 0..component.vertical_sample {
                             for h_samp in 0..component.horizontal_sample {
@@ -484,7 +522,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
                                 let Some(decoded) = buffer.dc(n, position, |data: &mut i16| {
                                     if succ_high == 0 {
-                                        stream.decode_prog_dc_first_any(reader, huff_table, data, dc_pred)
+                                        stream.decode_prog_dc_first_any(
+                                            reader, huff_table, data, dc_pred,
+                                        )
                                     } else {
                                         stream.decode_prog_dc_refine_any(reader, data)
                                     }
@@ -551,7 +591,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         Ok(())
     }
     fn finish_progressive_decoding(
-        &mut self, block: &[Vec<i16>; MAX_COMPONENTS], pixels: &mut Sink<'_>
+        &mut self,
+        block: &[Vec<i16>; MAX_COMPONENTS],
+        pixels: &mut Sink<'_>,
     ) -> Result<(), DecodeErrors> {
         let mut f = self.finish_begin();
         let mcu_height = f.mcu_height;
@@ -612,7 +654,13 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         let is_hv = usize::from(self.is_interleaved);
         // The widest component: the first need not be the full-size one
         // (e.g. 1x1, 2x2, 1x1 sampling).
-        let upsampler_scratch_size = is_hv * self.components.iter().map(|c| c.width_stride).max().unwrap_or(0);
+        let upsampler_scratch_size = is_hv
+            * self
+                .components
+                .iter()
+                .map(|c| c.width_stride)
+                .max()
+                .unwrap_or(0);
         let width = usize::from(self.info.width);
         let padded_width = calculate_padded_width(width, self.info.sample_ratio);
 
@@ -629,7 +677,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             // components.
             if min(
                 self.options.jpeg_get_out_colorspace().num_components() - 1,
-                pos
+                pos,
             ) == pos
                 || self.input_colorspace == ColorSpace::YCCK
                 || self.input_colorspace == ColorSpace::CMYK
@@ -659,7 +707,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             tmp,
             fused_u8,
             simd,
-            pixels_written: 0
+            pixels_written: 0,
         }
     }
 
@@ -671,7 +719,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         allow(unused_variables)
     )]
     pub(crate) fn finish_row(
-        &mut self, i: usize, rows: &[&[i16]; MAX_COMPONENTS], f: &mut FinishState, pixels: &mut Sink<'_>
+        &mut self,
+        i: usize,
+        rows: &[&[i16]; MAX_COMPONENTS],
+        f: &mut FinishState,
+        pixels: &mut Sink<'_>,
     ) -> Result<(), DecodeErrors> {
         let (fused_u8, simd) = (f.fused_u8, f.simd);
         let mut tmp = f.tmp;
@@ -703,7 +755,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         // See https://github.com/etemesi254/zune-image/issues/262 sample 3.
                         let Some(qt_slice) = slice.get(start..start + 64) else {
                             return Err(DecodeErrors::FormatStatic(
-                                "Invalid slice , would panic, invalid image"
+                                "Invalid slice , would panic, invalid image",
                             ));
                         };
                         // The block's coefficients pick the transform: DC only,
@@ -717,11 +769,17 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                             let sl = &mut component.raw_u8[pos..];
                             let stride = component.width_stride;
                             if class == 0 {
-                                idct_dc_only(i32::from(qt_slice[0]).wrapping_mul(qt_table[0]), sl, stride);
+                                idct_dc_only(
+                                    i32::from(qt_slice[0]).wrapping_mul(qt_table[0]),
+                                    sl,
+                                    stride,
+                                );
                             } else {
                                 dequant_class(class, qt_slice, qt_table, &mut tmp);
                                 // SAFETY: `fused_u8` implies a supported `simd` tier.
-                                unsafe { crate::idct::idct_u8(simd, class == 1, &mut tmp, sl, stride) };
+                                unsafe {
+                                    crate::idct::idct_u8(simd, class == 1, &mut tmp, sl, stride)
+                                };
                             }
                             continue;
                         }
@@ -734,7 +792,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         } else if class == 1 {
                             for r in 0..4 {
                                 for c in 0..4 {
-                                    tmp[r * 8 + c] = i32::from(qt_slice[r * 8 + c]) * qt_table[r * 8 + c];
+                                    tmp[r * 8 + c] =
+                                        i32::from(qt_slice[r * 8 + c]) * qt_table[r * 8 + c];
                                 }
                             }
                             (self.idct_4x4_func)(&mut tmp, sl, component.width_stride);
@@ -770,7 +829,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             f.width,
             f.padded_width,
             &mut f.pixels_written,
-            &mut f.scratch
+            &mut f.scratch,
         )
     }
     pub(crate) fn reset_params(&mut self) {
@@ -795,14 +854,14 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 /// What `finish_begin` sets up for `finish_row`.
 pub(crate) struct FinishState {
     pub(crate) mcu_height: usize,
-    width:                 usize,
-    padded_width:          usize,
-    scratch:               crate::worker::Scratch,
-    tmp:                   [i32; DCT_BLOCK],
-    fused_u8:              bool,
+    width: usize,
+    padded_width: usize,
+    scratch: crate::worker::Scratch,
+    tmp: [i32; DCT_BLOCK],
+    fused_u8: bool,
     #[allow(dead_code)]
-    simd:                  u8,
-    pixels_written:        usize,
+    simd: u8,
+    pixels_written: usize,
 }
 
 /// Where a progressive scan's coefficients are kept: the whole planes, or
@@ -813,14 +872,22 @@ pub(crate) trait ProgStore {
     fn nz(&self, k: usize, start: usize) -> u64;
     /// Run `f` on component `k`'s block at `start`, None when there is no
     /// block there. `dc_only`: `f` changes only coefficient 0.
-    fn block<R>(&mut self, k: usize, start: usize, dc_only: bool, f: impl FnOnce(&mut [i16; 64]) -> R) -> Option<R>;
+    fn block<R>(
+        &mut self,
+        k: usize,
+        start: usize,
+        dc_only: bool,
+        f: impl FnOnce(&mut [i16; 64]) -> R,
+    ) -> Option<R>;
     /// Run `f` on coefficient `position` (a block's first) of component
     /// `k`, None when there is none.
     fn dc<R>(&mut self, k: usize, position: usize, f: impl FnOnce(&mut i16) -> R) -> Option<R>;
     /// A scan's entropy data starts: its parameters are set and its bit
     /// reader and predictions are reset.
     fn scan_start<T: ZByteReaderTrait>(
-        &mut self, _d: &mut JpegDecoder<T>, _stream: &BitStream
+        &mut self,
+        _d: &mut JpegDecoder<T>,
+        _stream: &BitStream,
     ) -> Result<(), DecodeErrors> {
         Ok(())
     }
@@ -831,12 +898,23 @@ impl ProgStore for [Vec<i16>; MAX_COMPONENTS] {
     fn nz(&self, k: usize, start: usize) -> u64 {
         match self[k].get(start..start + 64) {
             Some(b) => crate::bitstream::nz_from_block(b.try_into().unwrap()),
-            None => 0
+            None => 0,
         }
     }
     #[inline(always)]
-    fn block<R>(&mut self, k: usize, start: usize, _dc_only: bool, f: impl FnOnce(&mut [i16; 64]) -> R) -> Option<R> {
-        let data: &mut [i16; 64] = self.get_mut(k).unwrap().get_mut(start..start + 64)?.try_into().unwrap();
+    fn block<R>(
+        &mut self,
+        k: usize,
+        start: usize,
+        _dc_only: bool,
+        f: impl FnOnce(&mut [i16; 64]) -> R,
+    ) -> Option<R> {
+        let data: &mut [i16; 64] = self
+            .get_mut(k)
+            .unwrap()
+            .get_mut(start..start + 64)?
+            .try_into()
+            .unwrap();
         Some(f(data))
     }
     #[inline(always)]
@@ -849,10 +927,11 @@ impl ProgStore for [Vec<i16>; MAX_COMPONENTS] {
 ///
 /// This reads until it gets a marker or end of file is encountered
 pub fn get_marker<T>(
-    reader: &mut ZReader<T>, stream: &mut BitStream
+    reader: &mut ZReader<T>,
+    stream: &mut BitStream,
 ) -> Result<Marker, DecodeErrors>
 where
-    T: ZByteReaderTrait
+    T: ZByteReaderTrait,
 {
     if let Some(marker) = stream.marker {
         stream.marker = None;
@@ -881,9 +960,9 @@ where
 }
 
 #[cfg(test)]
-mod tests{
-    use crate::bytestream::ZCursor;
+mod tests {
     use crate::JpegDecoder;
+    use crate::bytestream::ZCursor;
 
     #[test]
     fn test_progressive_dri_420_color() {
@@ -943,15 +1022,45 @@ mod tests{
         );
 
         // Verify first pixel is close to expected (R≈0, G≈0, B≈128)
-        assert!(pixels[2] > 100, "Blue channel should be around 128, got {}", pixels[2]);
+        assert!(
+            pixels[2] > 100,
+            "Blue channel should be around 128, got {}",
+            pixels[2]
+        );
     }
 
     #[test]
-    fn make_test(){
-        let data = ZCursor::new([255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 0, 2, 0, 28, 0, 28, 0, 0, 255, 219, 0, 67, 0, 40, 28, 30, 20, 30, 25, 40, 35, 33, 35, 45, 43, 40, 48, 60, 100, 65, 60, 55, 55, 60, 123, 88, 93, 65, 100, 145, 128, 153, 150, 143, 128, 140, 138, 160, 180, 230, 195, 160, 170, 218, 173, 138, 140, 200, 255, 203, 218, 255, 238, 245, 255, 101, 0, 62, 8, 255, 255, 250, 255, 230, 253, 255, 17, 255, 219, 0, 67, 1, 43, 45, 45, 42, 60, 48, 60, 118, 65, 65, 118, 248, 165, 140, 165, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 241, 255, 255, 255, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 255, 192, 0, 17, 8, 0, 32, 0, 32, 3, 2, 17, 0, 1, 34, 1, 3, 17, 1, 255, 196, 0, 24, 0, 1, 1, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 3, 0, 1, 4, 255, 196, 0, 37, 16, 0, 2, 2, 1, 4, 1, 3, 5, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 17, 0, 4, 18, 33, 48, 34, 65, 81, 113, 19, 20, 51, 97, 161, 255, 196, 0, 22, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 255, 196, 0, 26, 17, 1, 0, 2, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 17, 18, 38, 65, 255, 218, 0, 12, 3, 1, 0, 2, 17, 3, 17, 0, 63, 0, 175, 119, 49, 197, 184, 2, 0, 0, 0, 16, 13, 129, 103, 161, 102, 178, 115, 125, 202, 68, 236, 173, 25, 42, 164, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 38, 0, 0, 0, 0, 250, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 67, 1, 43, 45, 45, 60, 48, 60, 118, 65, 65, 118, 248, 165, 140, 165, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 241, 255, 255, 255, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 255, 192, 0, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 255, 192, 0, 17, 8, 0, 32, 0, 32, 3, 1, 34, 0, 2, 17, 1, 3, 17, 1, 255, 196, 0, 24, 0, 1, 1, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 126, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 198]);
+    fn make_test() {
+        let data = ZCursor::new([
+            255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 0, 2, 0, 28, 0, 28, 0, 0, 255, 219, 0,
+            67, 0, 40, 28, 30, 20, 30, 25, 40, 35, 33, 35, 45, 43, 40, 48, 60, 100, 65, 60, 55, 55,
+            60, 123, 88, 93, 65, 100, 145, 128, 153, 150, 143, 128, 140, 138, 160, 180, 230, 195,
+            160, 170, 218, 173, 138, 140, 200, 255, 203, 218, 255, 238, 245, 255, 101, 0, 62, 8,
+            255, 255, 250, 255, 230, 253, 255, 17, 255, 219, 0, 67, 1, 43, 45, 45, 42, 60, 48, 60,
+            118, 65, 65, 118, 248, 165, 140, 165, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248,
+            248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248,
+            241, 255, 255, 255, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248,
+            248, 248, 248, 248, 248, 248, 255, 192, 0, 17, 8, 0, 32, 0, 32, 3, 2, 17, 0, 1, 34, 1,
+            3, 17, 1, 255, 196, 0, 24, 0, 1, 1, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 3, 0,
+            1, 4, 255, 196, 0, 37, 16, 0, 2, 2, 1, 4, 1, 3, 5, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 17,
+            0, 4, 18, 33, 48, 34, 65, 81, 113, 19, 20, 51, 97, 161, 255, 196, 0, 22, 1, 1, 1, 1, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 255, 196, 0, 26, 17, 1, 0, 2, 3, 1, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 17, 18, 38, 65, 255, 218, 0, 12, 3, 1, 0, 2, 17, 3,
+            17, 0, 63, 0, 175, 119, 49, 197, 184, 2, 0, 0, 0, 16, 13, 129, 103, 161, 102, 178, 115,
+            125, 202, 68, 236, 173, 25, 42, 164, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0,
+            38, 0, 0, 0, 0, 250, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 67, 1, 43, 45, 45, 60, 48, 60,
+            118, 65, 65, 118, 248, 165, 140, 165, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248,
+            248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248,
+            241, 255, 255, 255, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248,
+            248, 248, 248, 248, 248, 248, 255, 192, 0, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 248, 248,
+            248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248, 248,
+            248, 248, 248, 248, 248, 248, 248, 255, 192, 0, 17, 8, 0, 32, 0, 32, 3, 1, 34, 0, 2,
+            17, 1, 3, 17, 1, 255, 196, 0, 24, 0, 1, 1, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            2, 0, 126, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 198,
+        ]);
         let mut decoder = JpegDecoder::new(data);
         decoder.decode().unwrap();
-
     }
 }
 
@@ -969,7 +1078,6 @@ fn idct_dc_only<T: crate::sample::Sample>(dc: i32, out: &mut [T], stride: usize)
     }
 }
 
-
 /// Transform class of a natural-order block from its coefficients: 0 when
 /// every AC coefficient is zero, 1 when all nonzero ones lie in the top-left
 /// 4x4, else 2.
@@ -981,7 +1089,8 @@ fn class_from_coeffs(q: &[i16]) -> u8 {
         // SAFETY: 16 unaligned u64 reads inside the 128-byte block.
         move |i: usize| unsafe { p.add(i).read_unaligned() }
     };
-    let outside = w(1) | w(3) | w(5) | w(7) | (w(8) | w(9) | w(10) | w(11)) | (w(12) | w(13) | w(14) | w(15));
+    let outside =
+        w(1) | w(3) | w(5) | w(7) | (w(8) | w(9) | w(10) | w(11)) | (w(12) | w(13) | w(14) | w(15));
     let inside = (w(0) & !0xFFFF_u64.to_le()) | w(2) | w(4) | w(6);
     if outside != 0 {
         2
