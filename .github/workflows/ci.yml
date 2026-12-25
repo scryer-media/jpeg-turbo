@@ -200,9 +200,8 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - run: cargo run --locked --quiet -p xtask -- ci miri
 
-  # Compares the decoder with libjpeg-turbo, on both architectures. It reports
-  # and does not fail on a difference: ORACLE_ALLOW in xtask/src/ci.rs says how
-  # much is let pass.
+  # Compares the decoder with libjpeg-turbo, on both architectures. A sample of
+  # an intact file that differs fails it.
   oracle:
     name: oracle (${{ matrix.os }})
     strategy:

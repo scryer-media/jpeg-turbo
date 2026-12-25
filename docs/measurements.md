@@ -1,7 +1,7 @@
 # Measurements
 
-The first comparison of this crate with libjpeg-turbo, at version 0.1.0, with the
-decoder as it was imported. The tools are in `tools/oracle` and `tools/bench`.
+This crate beside libjpeg-turbo, mozjpeg and jpegli. The tools are in
+`tools/oracle` and `tools/bench`.
 
 - Machine: Apple M5 Max, 18 cores, macOS 27.2.1. Everything runs on one thread.
 - libjpeg-turbo `a09e1684e478`, mozjpeg `08265790774c`, jpegli `c7d342c25d35`, all
@@ -14,34 +14,19 @@ decoder as it was imported. The tools are in `tools/oracle` and `tools/bench`.
 `identical` is the same samples in the whole picture. Files libjpeg-turbo warns
 of are left out, and so are those it refuses.
 
-| Files | Compared | Identical | Differ | Refused here | Largest difference | Samples that differ |
-| --- | --: | --: | --: | --: | --: | --: |
-| `tests/images` and `tests/truncation` | 22 | 2 | 20 | 0 | 11 | 14.6% |
-| Generated: 9 sizes, 6 common samplings and rarer ones, 3 codings, restarts | 2070 | 662 | 1291 | 117 | 53 | 7.0% |
-| zune-image's test images | 37 | 1 | 34 | 2 | 4 | 0.43% |
-| zune-image's fuzz corpus, intact files | 4 | 0 | 4 | 0 | 47 | 24.8% |
-| Artwork, 3840x2160 | 3 | 0 | 3 | 0 | 4 | 4.0% |
+| Files | Compared | Identical | Refused here |
+| --- | --: | --: | --: |
+| `tests/images` and `tests/truncation` | 40 | 40 | 0 |
+| Generated: 9 sizes, 6 common samplings and rarer ones, 3 codings, restarts | 2070 | 2070 | 0 |
+| zune-image's test images | 37 | 37 | 0 |
 
 Decoding by rows gives the same samples as decoding the whole picture, and so
-does decoding a progressive file in bands.
-
-What differs, the most frequent first:
-
-1. The inverse transform rounds differently: 1 off in 0.1% to 0.8% of luma
-   samples, in files of every kind.
-2. Chroma upsampling rounds differently: up to 4 off, most often in 4:2:0, then
-   4:4:0 and 4:2:2.
-3. The last row and column of subsampled chroma, when the picture ends inside a
-   block: libjpeg-turbo repeats the last sample, this crate reads the padding
-   after it. Up to 30 off.
-4. Colour conversion: green is 1 off in 0.16% of colours.
-5. Progressive files with scans missing: libjpeg-turbo smooths across blocks,
-   this crate does not. Up to 53 off.
-
-Refused here and not by libjpeg-turbo: YCCK to CMYK, and horizontal sampling
-factors of 3.
+does decoding a progressive file in bands. All three were compared, on AArch64.
 
 ## Decoding speed and memory
+
+Of the decoder as it was taken from zune-jpeg 0.5.15, before the changes to its
+transforms, its upsampling and its entropy decoding.
 
 `Best` is of 180 rounds, in three runs of 60 that take turns between the
 decoders. The machine was busy with other work, so the medians, from the calmest

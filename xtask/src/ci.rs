@@ -25,14 +25,10 @@ cargo xtask ci <check>...
   miri    runs tests of the portable code in Miri, which has to be installed
           for the compiler of the fuzz target
   asan    runs the tests with AddressSanitizer, with the same compiler
-  oracle  compares the decoder with libjpeg-turbo on the test images; needs a
-          build of it, which JPEG_TURBO_REFERENCE names
+  oracle  checks that the decoder gives the samples libjpeg-turbo gives for the
+          test images; needs a build of it, which JPEG_TURBO_REFERENCE names
   bench   measures the decoder against the same build, on the JPEG files in the
           folder JPEG_TURBO_BENCH_IMAGES names";
-
-/// The largest difference from libjpeg-turbo that `oracle` lets pass. `None`
-/// only reports; `Some(0)` asks for the same samples.
-const ORACLE_ALLOW: Option<u8> = None;
 
 /// One command, with the variable it runs under when it needs one.
 struct Step {
@@ -350,19 +346,16 @@ fn asan() -> bool {
     run(&mut command, &args)
 }
 
-/// Compares every way of decoding with libjpeg-turbo.
+/// Compares every way of decoding with libjpeg-turbo. The samples of an intact
+/// file have to be the same.
 fn oracle() -> bool {
     if !has_reference("oracle") {
         return false;
     }
-    let allow = ORACLE_ALLOW.map(|allow| allow.to_string());
     let mut passed = true;
     for mode in ["whole", "rows", "banded"] {
         let mut args = tool("tools/oracle/Cargo.toml");
-        args.extend(["compare", "--mode", mode]);
-        if let Some(allow) = &allow {
-            args.extend(["--allow", allow]);
-        }
+        args.extend(["compare", "--mode", mode, "--allow", "0"]);
         args.extend(["tests/images", "tests/truncation"]);
         passed &= run(Command::new("cargo").args(&args), &args);
     }
