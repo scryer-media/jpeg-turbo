@@ -42,25 +42,6 @@ pub(super) fn code<S: Sink>(scan: &Scan, blocks: Blocks<'_>, coder: &mut Coder, 
         sink: &mut S,
     ) {
         #[cfg(target_arch = "x86_64")]
-        if KIND != entropy::DC_ALONE
-            && let Some(vectors) = super::kernels::Avx512::get()
-        {
-            #[target_feature(
-                enable = "avx2,bmi1,bmi2,lzcnt,popcnt,avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2"
-            )]
-            fn widest<const KIND: u8, S: Sink>(
-                vectors: super::kernels::Avx512,
-                scan: &Scan,
-                blocks: Blocks<'_>,
-                coder: &mut Coder,
-                sink: &mut S,
-            ) {
-                code_with::<KIND, S>(vectors, scan, blocks, coder, sink);
-            }
-            // SAFETY: the CPU has these features.
-            return unsafe { widest::<KIND, S>(vectors, scan, blocks, coder, sink) };
-        }
-        #[cfg(target_arch = "x86_64")]
         if let Some(vectors) = super::kernels::Avx2::get() {
             #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
             fn wide<const KIND: u8, S: Sink>(
@@ -87,7 +68,7 @@ pub(super) fn code<S: Sink>(scan: &Scan, blocks: Blocks<'_>, coder: &mut Coder, 
 
 /// `KIND` is that of the scan.
 #[inline(always)]
-pub(super) fn code_with<const KIND: u8, S: Sink>(
+fn code_with<const KIND: u8, S: Sink>(
     vectors: impl Vectors,
     scan: &Scan,
     blocks: Blocks<'_>,

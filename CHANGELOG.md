@@ -167,5 +167,4 @@ The first version of the fork.
   0.9 per pixel of a photograph at quality 80 in 4:2:0, where two bytes for each
   took 3. The trellis reads a picture that is given whole a second time, and
   `RowEncoder` keeps the samples for it.
-- The encoder uses NEON, SSE2 and, where the processor has them, AVX2 and the
-  parts of AVX-512 that Ice Lake and Zen 4 brought.
+- The encoder uses NEON, SSE2 and, where the processor has it, AVX2.

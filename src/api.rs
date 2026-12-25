@@ -28,10 +28,10 @@ pub const MAX_PIXELS: u64 = 100_000_000;
 
 /// Whether both decoding and encoding use vector kernels on this processor.
 ///
-/// They are for AVX2, SSE4.1 and SSE2 on x86 and for NEON on AArch64, and in the
-/// encoder for AVX-512 too. On 32-bit x86 this is false: decoding has kernels
-/// there, and encoding has none. The pixels and the files are the same with and
-/// without them; only the time differs.
+/// They are for AVX2, SSE4.1 and SSE2 on x86 and for NEON on AArch64. On
+/// 32-bit x86 this is false: decoding has kernels there, and encoding has none.
+/// The pixels and the files are the same with and without them; only the time
+/// differs.
 #[must_use]
 pub fn uses_assembly() -> bool {
     crate::encode::HAS_KERNELS && adapter::uses_kernels()

@@ -6,7 +6,7 @@ use core::arch::x86_64::*;
 use super::{
     super::{
         Block,
-        masks::{Base, Refined, Symbols, Vectors},
+        masks::{Refined, Vectors},
     },
     Level, x86,
 };
@@ -24,8 +24,6 @@ impl Avx2 {
 }
 
 impl Vectors for Avx2 {
-    const MANY: u32 = Base::MANY;
-
     #[inline(always)]
     fn nonzero(self, block: &Block) -> u64 {
         // SAFETY: the CPU has AVX2, or there were no `self`.
@@ -42,18 +40,6 @@ impl Vectors for Avx2 {
     fn refined(self, block: &Block, low: u32) -> Refined {
         // SAFETY: the CPU has AVX2, or there were no `self`.
         unsafe { refined(block, low) }
-    }
-
-    #[inline(always)]
-    fn symbols(
-        self,
-        block: &Block,
-        all: u64,
-        low: u32,
-        parts: &[u8; 64],
-        out: &mut Symbols,
-    ) -> u64 {
-        Base.symbols(block, all, low, parts, out)
     }
 }
 

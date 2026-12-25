@@ -14,10 +14,10 @@ every architecture included. "Blocks" are `unsafe {` and "functions" are
 | SSE2 and SSE4.1 kernels (`idct/sse2.rs`, `color_convert/sse.rs`, `upsampler/sse2.rs`, `unsafe_utils_sse2.rs`, `nonzero.rs`) | 16 | 0 |
 | AArch64 kernels (`idct/{neon,neon_islow}.rs`, `color_convert/{neon64,neon_ycc}.rs`, `upsampler/neon.rs`, `unsafe_utils_neon.rs`, `nonzero.rs`) | 59 | 41 |
 | Choice of a kernel (`idct.rs`, `color_convert.rs`, `upsampler.rs`, `mcu.rs`) | 76 | 0 |
-| Encoder kernels (`encode/kernels/{neon,x86,avx2,avx512}.rs`, `encode/masks.rs`) | 41 | 0 |
-| Choice of an encoder kernel (`encode/{coding,fdct,picture,quant,samples,tally,trellis}.rs`, `encode/picture/speed.rs`) | 20 | 0 |
+| Encoder kernels (`encode/kernels/{neon,x86,avx2}.rs`, `encode/masks.rs`) | 31 | 0 |
+| Choice of an encoder kernel (`encode/{coding,fdct,picture,quant,samples,tally,trellis}.rs`) | 11 | 0 |
 | Adaptive quantization (`encode/adaptive.rs`) | 3 | 0 |
-| **All** | **275** | **65** |
+| **All** | **256** | **65** |
 
 ## What kinds, and what checks each
 
@@ -35,22 +35,20 @@ so nothing chooses them, and the type of the block gives its length.
 - `tests/pixels.rs` decodes every test image with and without vector code and
   compares both with recorded values.
 - `cargo xtask ci test-levels` runs all tests with the crate held to each CPU
-  level: portable, SSE2, SSE4.1, AVX2 and AVX-512, or portable and NEON.
+  level: portable, SSE2, SSE4.1 and AVX2, or portable and NEON.
 - AddressSanitizer sees every load and store.
 
 **Vector kernels of the encoder.** Those with NEON and SSE2 run on every CPU of
 their architectures, unless a build that tests a level is held to the portable
-one, and those with AVX2 or AVX-512 after asking the CPU for every
-feature they are compiled for. `Avx2::get` and `Avx512::get` in
-`encode/kernels/` ask `cpu.rs`, as the decoder does, and give a value without
-which their kernels cannot be called. Loads and stores go through pointers of
+one, and those with AVX2 after asking the CPU for every
+feature they are compiled for. `Avx2::get` in `encode/kernels/avx2.rs` asks
+`cpu.rs`, as the decoder does, and gives a value without which the kernels
+there cannot be called. Loads and stores go through pointers of
 arrays or of slices whose length has just been checked; the transform reads the
 eight rows of a block from the samples of a row of blocks, whose length is
 checked for the last of them. The trellis, the entropy coder and the walk over
 the blocks have no intrinsics for AVX2 but are compiled a second time with it and
-with BMI, which needs the same question. The entropy coder and the walk over the
-blocks are compiled a third time for AVX-512. What that level brings is in
-[measurements.md](measurements.md#avx-512).
+with BMI, which needs the same question.
 
 - Tests give the kernels and the portable code the same input, noise and the
   extremes, and compare. A kernel the CPU has no features for is left out.
@@ -83,8 +81,7 @@ of one line each. The compiler takes the intrinsics for them apart.
 - The tests of the kernels that use them.
 
 **Arrays taken as registers.** Two `transmute` calls in a test of
-`unsafe_utils_neon.rs`, and one for a constant in `encode/kernels/avx512.rs`. The
-compiler checks that the sizes are equal.
+`unsafe_utils_neon.rs`. The compiler checks that the sizes are equal.
 
 Reading the input, entropy decoding and everything else is safe code.
 

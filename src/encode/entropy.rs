@@ -39,7 +39,7 @@
 use super::{
     Block,
     bits::{AC, DC, Sink},
-    masks::{Refined, Vectors},
+    masks::{Refined, Vectors, gathered},
     store::Sparse,
 };
 
@@ -317,13 +317,13 @@ impl Coder {
             while zeros.count_ones() > 15 {
                 let sixteenth = (0..15).fold(zeros, |zeros, _| zeros & (zeros - 1));
                 let after = !1 << sixteenth.trailing_zeros();
-                let (bits, count) = corrections::<S>(vectors, &refined, old & before & !after);
+                let (bits, count) = corrections::<S>(&refined, old & before & !after);
                 sink.symbol(state, self.ac_table, 0xF0, 0, 0);
                 sink.bits(state, bits, count);
                 before &= after;
                 zeros &= after;
             }
-            let (bits, count) = corrections::<S>(vectors, &refined, old & before);
+            let (bits, count) = corrections::<S>(&refined, old & before);
             let symbol = (zeros.count_ones() << 4 | 1) as u8;
             let positive = (refined.positive >> at & 1) as u32;
             sink.symbol(state, self.ac_table, symbol, positive, 1);
@@ -332,7 +332,7 @@ impl Coder {
 
         if rest != 0 {
             self.run += 1;
-            let (bits, count) = corrections::<S>(vectors, &refined, old & rest);
+            let (bits, count) = corrections::<S>(&refined, old & rest);
             if count > 0 {
                 self.corrections.blocks.push((bits, count));
                 self.corrections.count += count as usize;
@@ -347,9 +347,9 @@ impl Coder {
 /// The correction bits of the coefficients in `of`, the first of them highest,
 /// and how many they are. A sink that only counts gets no bits.
 #[inline(always)]
-fn corrections<S: Sink>(vectors: impl Vectors, refined: &Refined, of: u64) -> (u64, u32) {
+fn corrections<S: Sink>(refined: &Refined, of: u64) -> (u64, u32) {
     let bits = if S::WRITES {
-        vectors.gathered(refined.odd, of)
+        gathered(refined.odd, of)
     } else {
         0
     };

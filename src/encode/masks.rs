@@ -3,12 +3,12 @@
 //!
 //! Each function has a portable version and one with the vector instructions
 //! that every CPU of an architecture has: NEON on AArch64 and SSE2 on x86-64.
-//! [`Vectors`] has them, and those with AVX2 and AVX-512, for the code that is
-//! compiled for each.
+//! [`Vectors`] has them, and those with AVX2, for the code that is compiled
+//! for each.
 
+use super::Block;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use super::kernels;
-use super::{Block, entropy::category};
 
 /// What a scan that adds the bit `low` needs to know.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,50 +23,14 @@ pub(super) struct Refined {
     pub(super) positive: u64,
 }
 
-/// What [`Vectors::symbols`] gives, one after the other.
-pub(super) struct Symbols {
-    /// The part of each coefficient times 256, and its symbol.
-    pub(super) index: [u16; 64],
-    /// The zeros before it.
-    pub(super) zeros: [u8; 64],
-}
-
-impl Symbols {
-    pub(super) const NONE: Self = Self {
-        index: [0; 64],
-        zeros: [0; 64],
-    };
-}
-
 /// The functions on a block, by the instructions they use.
 pub(super) trait Vectors: Copy {
-    /// From how many coefficients on [`Self::symbols`] is faster than taking them
-    /// one by one.
-    const MANY: u32;
-
     /// See [`nonzero`].
     fn nonzero(self, block: &Block) -> u64;
     /// See [`present`].
     fn present(self, block: &Block, low: u32) -> u64;
     /// See [`refined`].
     fn refined(self, block: &Block, low: u32) -> Refined;
-
-    /// The bits of `bits` that are in `of`, one after the other: the first, which
-    /// is the lowest, comes out highest.
-    #[inline(always)]
-    fn gathered(self, bits: u64, of: u64) -> u64 {
-        gathered(bits, of)
-    }
-
-    /// The symbols, in a first scan of all AC coefficients that leaves out `low`
-    /// bits, of those that are in `all`: these are the ones that [`present`]
-    /// gives, without the DC coefficient. Their magnitudes are below 4096. Of the
-    /// zeros before one each symbol has only what is left of 16; the ones with
-    /// more than 15 are in the mask that is returned, the first of `all` lowest.
-    /// `out` has the zeros only if there are such, and behind the last symbol it
-    /// may have anything.
-    fn symbols(self, block: &Block, all: u64, low: u32, parts: &[u8; 64], out: &mut Symbols)
-    -> u64;
 }
 
 /// What every CPU of an architecture has.
@@ -74,9 +38,6 @@ pub(super) trait Vectors: Copy {
 pub(super) struct Base;
 
 impl Vectors for Base {
-    /// More than there are.
-    const MANY: u32 = 65;
-
     #[inline(always)]
     fn nonzero(self, block: &Block) -> u64 {
         nonzero(block)
@@ -91,34 +52,12 @@ impl Vectors for Base {
     fn refined(self, block: &Block, low: u32) -> Refined {
         refined(block, low)
     }
-
-    fn symbols(
-        self,
-        block: &Block,
-        mut all: u64,
-        low: u32,
-        parts: &[u8; 64],
-        out: &mut Symbols,
-    ) -> u64 {
-        let (mut long, mut next, mut number) = (0, 1, 0);
-        while all != 0 {
-            let at = all.trailing_zeros() as usize;
-            all &= all - 1;
-            let zeros = at - next;
-            next = at + 1;
-            let bits = category(i32::from(block[at].unsigned_abs() >> low));
-            let symbol = (zeros % 16 * 16) as u16 | bits as u16;
-            out.index[number] = u16::from(parts[at]) << 8 | symbol;
-            out.zeros[number] = zeros as u8;
-            long |= u64::from(zeros > 15) << number;
-            number += 1;
-        }
-        long
-    }
 }
 
+/// The bits of `bits` that are in `of`, one after the other: the first, which is
+/// the lowest, comes out highest.
 #[inline(always)]
-fn gathered(bits: u64, mut of: u64) -> u64 {
+pub(super) fn gathered(bits: u64, mut of: u64) -> u64 {
     let mut out = 0;
     while of != 0 {
         out = out << 1 | bits >> of.trailing_zeros() & 1;
@@ -331,32 +270,10 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     fn check(vectors: impl Vectors, block: &Block) {
         assert_eq!(vectors.nonzero(block), portable::present(block, 0));
-        let parts = std::array::from_fn(|at| (at / 11) as u8);
         for low in 0..4 {
             assert_eq!(vectors.present(block, low), portable::present(block, low));
             let refined = portable::refined(block, low);
             assert_eq!(vectors.refined(block, low), refined);
-            for (bits, of) in [
-                (refined.odd, refined.old),
-                (refined.positive, refined.present),
-                (refined.odd, !0),
-                (!0, refined.odd),
-            ] {
-                assert_eq!(vectors.gathered(bits, of), gathered(bits, of));
-            }
-            let all = portable::present(block, low) & !1;
-            if all == 0 || block.iter().any(|value| value.unsigned_abs() > 4095) {
-                continue;
-            }
-            let [mut found, mut expected] = [Symbols::NONE; 2];
-            let long = vectors.symbols(block, all, low, &parts, &mut found);
-            let expected_long = Base.symbols(block, all, low, &parts, &mut expected);
-            assert_eq!(long, expected_long);
-            let number = all.count_ones() as usize;
-            assert_eq!(found.index[..number], expected.index[..number]);
-            if long != 0 {
-                assert_eq!(found.zeros[..number], expected.zeros[..number]);
-            }
         }
     }
 
@@ -378,14 +295,8 @@ mod tests {
             });
             assert_eq!(nonzero(&block), portable::present(&block, 0));
             #[cfg(target_arch = "x86_64")]
-            {
-                use super::super::kernels::{Avx2, Avx512};
-                if let Some(vectors) = Avx2::get() {
-                    check(vectors, &block);
-                }
-                if let Some(vectors) = Avx512::get() {
-                    check(vectors, &block);
-                }
+            if let Some(vectors) = kernels::Avx2::get() {
+                check(vectors, &block);
             }
             for low in 0..4 {
                 assert_eq!(present(&block, low), portable::present(&block, low));

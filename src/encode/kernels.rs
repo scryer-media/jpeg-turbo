@@ -3,19 +3,17 @@
 //! What runs everywhere is beside each caller, and is the definition: a kernel
 //! gives the same integers for every input it is given. NEON and SSE2 are there
 //! on every CPU of their architectures, and only a build that tests a level can
-//! go without them; whether AVX2 and AVX-512 are, is asked at run time.
+//! go without them; whether AVX2 is, is asked at run time.
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
-#[cfg(target_arch = "x86_64")]
-mod avx512;
 #[cfg(target_arch = "aarch64")]
 pub(super) mod neon;
 #[cfg(target_arch = "x86_64")]
 pub(super) mod x86;
 
 #[cfg(target_arch = "x86_64")]
-pub(super) use {avx2::Avx2, avx512::Avx512};
+pub(super) use avx2::Avx2;
 
 #[cfg(any(target_arch = "x86_64", jpeg_turbo_cpu_level))]
 use crate::cpu;
@@ -46,7 +44,6 @@ pub(super) enum Level {
     /// What every x86-64 CPU has. [`has_base`] says whether that is used.
     Sse2,
     Avx2,
-    Avx512,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -55,7 +52,6 @@ impl Level {
     #[inline]
     pub(super) fn get() -> Self {
         let level = match cpu::level() {
-            cpu::Level::Avx512 => Self::Avx512,
             cpu::Level::Avx2 => Self::Avx2,
             _ => Self::Sse2,
         };
@@ -90,7 +86,6 @@ pub(super) fn each_level(mut run: impl FnMut(&'static str)) {
         for (name, level) in [
             (if has_base() { "sse2" } else { "portable" }, Level::Sse2),
             ("avx2", Level::Avx2),
-            ("avx512icl", Level::Avx512),
         ] {
             if level <= most {
                 HERE.set(Some(level));

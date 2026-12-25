@@ -223,18 +223,7 @@ fn cpu_levels() -> Vec<(&'static str, bool)> {
             && has!("bmi2")
             && has!("lzcnt")
             && has!("popcnt");
-        let avx512 = avx2
-            && has!("avx512f")
-            && has!("avx512bw")
-            && has!("avx512vl")
-            && has!("avx512vbmi")
-            && has!("avx512vbmi2");
-        levels.extend([
-            ("sse2", true),
-            ("sse4.1", sse41),
-            ("avx2", avx2),
-            ("avx512icl", avx512),
-        ]);
+        levels.extend([("sse2", true), ("sse4.1", sse41), ("avx2", avx2)]);
     }
     #[cfg(target_arch = "aarch64")]
     levels.push(("neon", true));

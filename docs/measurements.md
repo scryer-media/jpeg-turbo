@@ -32,9 +32,8 @@ This crate beside libjpeg-turbo, mozjpeg and jpegli.
 | Encoding memory, progressive | 0.26 to 0.69 bytes per pixel | libjpeg-turbo: 3.2 to 3.4 |
 | Encoding memory, baseline, written out | **0.03 to 0.05** bytes per pixel | libjpeg-turbo: 0.01 to 0.02 |
 
-Two more limits: `EncodeOptions::memory_estimate` is 4 to 34 times what
-a photograph takes when the file is held, and AVX-512 makes whole encodes at most
-5 % faster than AVX2.
+One more limit: `EncodeOptions::memory_estimate` is 4 to 34 times what a
+photograph takes when the file is held.
 
 ## Samples
 
@@ -336,19 +335,6 @@ values above, and the cycles at quality 80. Both are next to those of `Best`.
 
 ## AVX-512
 
-Measured apart from the rest, on a server CPU of the Sapphire Rapids generation, on
-an earlier state of the code with the same kernels. The numbers are how many times
-as fast the encoder is with AVX-512 as with AVX2. The pictures are generated, one
-smooth and one detailed.
-
-| Part | Smooth | Detailed |
-| --- | --: | --: |
-| Counting the symbols for all ways to split the scans | 0.94 | 1.25 |
-| Counting them for one way | 0.89 | 1.35 |
-| Writing a refining scan | 1.07 | 1.17 |
-| Writing the other scans | 1.00 to 1.01 | 1.00 |
-| Colours, transform, quantizer | 1.00 to 1.01 | 1.00 to 1.01 |
-| Whole pictures, 24 of each | 0.98 to 1.05 | 1.00 to 1.05 |
-
-Blocks with 3 to 8 coefficients are counted more slowly, at 0.58 to 0.85, for one
-way to split the scans, and those with 40 coefficients at 1.4.
+Kernels for AVX-512 in the encoder were measured against those for AVX2 on a server
+CPU of the Sapphire Rapids generation. Whole pictures were encoded 0.98 to 1.05
+times as fast, so the kernels were removed.

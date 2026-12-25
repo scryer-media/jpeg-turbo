@@ -17,14 +17,6 @@ pub(crate) enum Level {
     Sse41,
     /// AVX2, BMI1, BMI2, LZCNT and POPCNT.
     Avx2,
-    /// Also, of AVX-512, F, BW, VL, VBMI and VBMI2, which Ice Lake was the
-    /// first to have together, and Zen 4 of AMD's. The CPUs with less of AVX-512
-    /// slow down for it the most, so they use AVX2. Only the encoder has kernels
-    /// for this level, and it gains little: on Sapphire Rapids, counting the
-    /// symbols of detailed blocks for many scans at once is 1.25 to 1.35 times as
-    /// fast as with AVX2, that of smooth blocks is slower, and whole files are
-    /// encoded 0.98 to 1.05 times as fast.
-    Avx512,
 }
 
 /// The levels of this architecture, and what the variable calls them.
@@ -39,8 +31,6 @@ const LEVELS: &[(&str, Level)] = &[
     ("sse4.1", Level::Sse41),
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     ("avx2", Level::Avx2),
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    ("avx512icl", Level::Avx512),
 ];
 
 /// What the CPU has. Every feature of a level is asked for by itself.
@@ -53,16 +43,7 @@ fn detect() -> Level {
             && is_x86_feature_detected!("lzcnt")
             && is_x86_feature_detected!("popcnt");
         if has_avx2 {
-            let has_avx512 = is_x86_feature_detected!("avx512f")
-                && is_x86_feature_detected!("avx512bw")
-                && is_x86_feature_detected!("avx512vl")
-                && is_x86_feature_detected!("avx512vbmi")
-                && is_x86_feature_detected!("avx512vbmi2");
-            return if has_avx512 {
-                Level::Avx512
-            } else {
-                Level::Avx2
-            };
+            return Level::Avx2;
         }
         if is_x86_feature_detected!("sse4.1") {
             return Level::Sse41;
