@@ -61,3 +61,8 @@ The first version of the fork. An image decodes to the pixels `zune-jpeg`
   with trellis quantization, a search for the best scans and Huffman tables made
   for the picture. The defaults are those of mozjpeg.
 - Writes ICC profiles, Exif, XMP and restart markers.
+- `EncodeOptions::with_threads` divides the choice of the levels and the coding
+  of the scans among as many threads as it is given. The file is the same for
+  any number, and for any processor.
+- `EncodeOptions::memory_estimate` gives the most bytes an encode holds.
+- The encoder uses NEON, SSE2 and, where the processor has it, AVX2.

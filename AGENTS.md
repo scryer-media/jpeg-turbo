@@ -65,7 +65,8 @@ so is what is written here.
 - **Ported encoder code.** In `src/encode/`, `deringing.rs`, `entropy.rs`,
   `fdct.rs`, `huffman.rs`, `quant.rs`, `samples.rs`, `scans.rs` and
   `trellis.rs` are ported from libjpeg-turbo at `a09e1684e478` or mozjpeg at
-  `08265790774c`, under the IJG licence in `README.ijg`. Each names the files
+  `08265790774c`, under the IJG licence in `README.ijg`. So is the transform
+  in `kernels/neon.rs` and `kernels/x86.rs`. Each names the files
   it comes from, keeps their copyright lines, and lists what was changed. Code
   written here for other purposes does not go into them, and theirs does not
   leave them. Do not edit `README.ijg`.

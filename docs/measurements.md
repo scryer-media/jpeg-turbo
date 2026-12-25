@@ -124,3 +124,35 @@ At equal SSIM, of luma alone, which gives 4:4:4 no credit for its chroma:
 | mozjpeg 4:4:4 | 122.4 (10) | 129.9 (12) | 135.4 (12) | 140.5 (12) |
 | jpegli 4:2:0 | 98.1 (9) | 95.7 (12) | 91.5 (12) | 89.0 (12) |
 | jpegli 4:4:4 | 101.8 (7) | 99.1 (12) | 94.6 (12) | 91.7 (12) |
+
+## Encoder speed
+
+Film and series artwork at the sizes a media server shows: 12 posters 500 pixels
+wide, the same 250 wide, and 8 backdrops of 1280x720, scaled down with a Lanczos
+filter. Quality 80, one thread, on an Apple M5 Max that was busy with other
+work. The numbers are milliseconds, the best of 7 or 9 rounds averaged over the
+pictures; differences below a tenth say little. libjpeg-turbo is timed in the
+process, mozjpeg and jpegli as programs, less the time they take to start and to
+read the file, which leaves the most doubt about the smallest pictures.
+
+| Encoder | 250 wide | 500 wide | 1280x720 |
+| --- | --: | --: | --: |
+| this crate, defaults, 4:2:0 | 2.20 | 6.56 | 12.98 |
+| this crate, defaults, 4:4:4 | 3.16 | 9.98 | 20.79 |
+| this crate, without the scan search, 4:2:0 | 1.69 | 5.21 | 10.42 |
+| this crate, baseline, 4:2:0 | 1.16 | 3.82 | 7.88 |
+| this crate, progressive without trellis or search, 4:2:0 | 0.73 | 2.37 | 4.88 |
+| this crate, baseline without trellis, 4:2:0 | 0.36 | 1.24 | 2.65 |
+| this crate, standard tables without trellis, 4:2:0 | 0.28 | 0.97 | 2.17 |
+| mozjpeg, defaults, 4:2:0 | 9.16 | 26.50 | 52.37 |
+| mozjpeg, defaults, 4:4:4 | 12.93 | 45.83 | 81.23 |
+| mozjpeg, baseline, 4:2:0 | 5.22 | 16.04 | 29.56 |
+| jpegli, progressive, 4:2:0 | 2.22 | 5.13 | 9.23 |
+| jpegli, baseline, 4:2:0 | 0.82 | 3.06 | 4.73 |
+| libjpeg-turbo, progressive, 4:2:0 | 1.31 | 4.30 | 9.19 |
+| libjpeg-turbo, standard tables, 4:2:0 | 0.23 | 0.80 | 1.77 |
+
+An encode of a 1280x720 picture with the defaults holds 3.3 bytes for each pixel
+in 4:2:0 and 6.4 in 4:4:4, of which 3 and 6 are the coefficients. With the
+standard tables it holds 0.5. `EncodeOptions::memory_estimate` allows for a
+picture of noise, and is twice the first two and 13 times or more the last.

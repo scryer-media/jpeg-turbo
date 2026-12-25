@@ -15,7 +15,9 @@ every architecture included. "Blocks" are `unsafe {` and "functions" are
 | Loads and stores of samples (`sample.rs`) | 8 | 12 |
 | Choice of a kernel (`idct.rs`, `upsampler.rs`) | 21 | 1 |
 | Entropy decoding (`bitstream.rs`, `mcu.rs`, `mcu_prog.rs`) | 8 | 0 |
-| **All** | **105** | **78** |
+| Encoder kernels (`encode/kernels/{neon,x86}.rs`, `encode/masks.rs`) | 11 | 0 |
+| Choice of an encoder kernel (`encode/{fdct,masks,picture,samples,trellis}.rs`) | 11 | 0 |
+| **All** | **127** | **78** |
 
 ## What kinds, and what checks each
 
@@ -28,6 +30,19 @@ which every such CPU has.
 - Tests give the kernels and the portable code the same input and compare.
 - `tests/pixels.rs` decodes every test image with and without vector code and
   compares both with recorded values.
+- AddressSanitizer sees every load and store.
+
+**Vector kernels of the encoder.** Those with NEON and SSE2 run on every CPU of
+their architectures, those with AVX2 after asking the CPU. Loads and stores go
+through pointers of arrays or of slices whose length has just been checked. The
+trellis, the entropy coder and the walk over the blocks have no intrinsics for
+AVX2 but are compiled a second time with it and with BMI, which needs the same
+question.
+
+- Tests give the kernels and the portable code the same input, noise and the
+  extremes, and compare.
+- `tests/encode_pinned.rs` holds the bytes of the files to recorded hashes, on
+  every architecture.
 - AddressSanitizer sees every load and store.
 
 **Direct reads of the input.** `bitstream.rs` takes the bytes of the input that

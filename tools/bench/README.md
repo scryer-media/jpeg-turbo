@@ -41,4 +41,20 @@ pictures as ratios.
 
 PSNR is over the RGB samples. SSIM is over the brightness, with the Gaussian
 window of 11 by 11 pixels of the original paper. SSIMULACRA 2 is measured when
-its program is named. This crate's own encoder is added in `src/encoders.rs`.
+its program is named. This
+crate's own encoder is measured in several modes.
+
+## Timing the encoders
+
+```sh
+cargo run --release --locked -- time [--rounds N] [--threads N] [--quality N] [--only TEXT] [--tsv FILE] <PPM file>...
+```
+
+Times every encoder on each picture in memory, at quality 80 unless another is
+named, with the encoders taking turns. The table gives the best and the median
+time. For this crate's modes it also gives the most memory that was allocated,
+and `EncodeOptions::memory_estimate` as a multiple of that. An encoder that is a
+program is timed as a process, less the time it takes for a picture of 16 by 16
+pixels and the time to read the file. `--only` leaves out the encoders whose
+name does not have the text, and can be given more than once. `--threads` is for
+this crate alone.
