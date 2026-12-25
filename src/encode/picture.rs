@@ -27,6 +27,9 @@ use super::{
     trellis::{self, Trellis},
 };
 
+#[cfg(test)]
+mod speed;
+
 /// The bytes of a pixel that comes in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Pixels {

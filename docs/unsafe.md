@@ -16,9 +16,9 @@ every architecture included. "Blocks" are `unsafe {` and "functions" are
 | Choice of a kernel (`idct.rs`, `upsampler.rs`) | 21 | 1 |
 | Adaptive quantization (`encode/adaptive.rs`) | 3 | 0 |
 | Entropy decoding (`bitstream.rs`, `mcu.rs`, `mcu_prog.rs`) | 8 | 0 |
-| Encoder kernels (`encode/kernels/{neon,x86}.rs`, `encode/masks.rs`) | 20 | 0 |
-| Choice of an encoder kernel (`encode/{fdct,masks,picture,quant,samples,trellis}.rs`) | 16 | 0 |
-| **All** | **144** | **78** |
+| Encoder kernels (`encode/kernels/{neon,x86,avx2,avx512}.rs`, `encode/masks.rs`) | 43 | 0 |
+| Choice of an encoder kernel (`encode/{fdct,picture,quant,samples,tally,trellis}.rs`, `encode/picture/speed.rs`) | 15 | 0 |
+| **All** | **166** | **78** |
 
 ## What kinds, and what checks each
 
@@ -34,16 +34,22 @@ which every such CPU has.
 - AddressSanitizer sees every load and store.
 
 **Vector kernels of the encoder.** Those with NEON and SSE2 run on every CPU of
-their architectures, those with AVX2 after asking the CPU. Loads and stores go
+their architectures, those with AVX2 or AVX-512 after asking the CPU for every
+feature they are compiled for. `Avx2::get` and `Avx512::get` in
+`encode/kernels/` ask, and give a value without which their kernels cannot be
+called. Loads and stores go
 through pointers of arrays or of slices whose length has just been checked; the
 transform reads the eight rows of a block from the samples of a row of blocks,
 whose length is checked for the last of them. The
 trellis, the entropy coder and the walk over the blocks have no intrinsics for
 AVX2 but are compiled a second time with it and with BMI, which needs the same
-question.
+question. The entropy coder and the walk over the blocks are compiled a third time
+for AVX-512.
 
 - Tests give the kernels and the portable code the same input, noise and the
-  extremes, and compare.
+  extremes, and compare. A kernel the CPU has no features for is left out.
+- `cargo xtask ci test-levels` runs the encoder's tests once for each level the
+  CPU has.
 - `tests/encode_pinned.rs` holds the bytes of the files to recorded hashes, on
   every architecture.
 - AddressSanitizer sees every load and store.
@@ -57,10 +63,20 @@ needs a CPU that has AVX2. They hold no intrinsics and no pointers.
 
 **An empty line of assembly.** `encode/kernels/neon.rs` passes two registers of
 constants through an `asm!` with no instructions, so that the compiler keeps
-them in those two instead of making one for each constant.
+them in those two instead of making one for each constant. `avx512.rs` does it
+with the rows of a block, so that the compiler does not join their shuffles to
+slower ones.
 
 - It says that it touches no memory, stack or flags, and there is nothing in it
   that could.
+
+**Pack instructions as assembly.** `encode/kernels/x86.rs` has four AVX2
+instructions, `vpackssdw`, `vpackusdw`, `vpacksswb` and `vpackuswb`, as `asm!`
+of one line each. The compiler takes the intrinsics for them apart.
+
+- Each reads two registers and writes a third, and says that it touches no
+  memory, stack or flags.
+- The tests of the kernels that use them.
 
 **Direct reads of the input.** `bitstream.rs` takes the bytes of the input that
 are in memory as a slice, by its pointer and length, while the reader is not
@@ -74,8 +90,8 @@ reads the 128 bytes of a block as 16 unaligned numbers.
 
 - The size of the block is part of its type.
 
-**Arrays taken as registers.** Two `transmute` calls, in a test of
-`unsafe_utils_neon.rs`. The compiler checks that the sizes are equal.
+**Arrays taken as registers.** Two `transmute` calls in a test of
+`unsafe_utils_neon.rs`, and one for a constant in `encode/kernels/avx512.rs`. The compiler checks that the sizes are equal.
 
 ## The lanes
 
