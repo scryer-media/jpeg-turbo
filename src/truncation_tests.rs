@@ -190,11 +190,7 @@ fn assert_refused(name: &str, how: &str, b: &[u8], full: Option<&[u8]>) {
 
 /// `b` decodes with refusal on, to the same bytes as with it off.
 fn assert_accepted(name: &str, how: &str, b: &[u8]) {
-    assert_accepted_in(name, how, b, &ways());
-}
-
-fn assert_accepted_in(name: &str, how: &str, b: &[u8], ways: &[DecoderOptions]) {
-    for &o in ways {
+    for o in ways() {
         let what = label(name, how, o);
         let off = into(b, o, false).unwrap_or_else(|e| panic!("{what}: {e:?}"));
         let on = into(b, o, true).unwrap_or_else(|e| panic!("{what}: refused: {e:?}"));
@@ -216,23 +212,8 @@ fn complete_images_are_accepted_unchanged() {
         "complete",
         crate::rows_tests::PROG_1X1_2X2_1X1,
     );
-    // Four components have no grey output.
-    let colour: Vec<_> = ways()
-        .into_iter()
-        .filter(|o| o.jpeg_get_out_colorspace() != ColorSpace::Luma)
-        .collect();
-    assert_accepted_in(
-        "CMYK_ADOBE",
-        "complete",
-        crate::rows_tests::CMYK_ADOBE,
-        &colour,
-    );
-    assert_accepted_in(
-        "YCCK_ADOBE",
-        "complete",
-        crate::rows_tests::YCCK_ADOBE,
-        &colour,
-    );
+    assert_accepted("CMYK_ADOBE", "complete", crate::rows_tests::CMYK_ADOBE);
+    assert_accepted("YCCK_ADOBE", "complete", crate::rows_tests::YCCK_ADOBE);
 }
 
 #[test]

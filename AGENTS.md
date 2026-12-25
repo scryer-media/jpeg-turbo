@@ -12,14 +12,15 @@ contributors, `MIT OR Apache-2.0 OR Zlib`:
   from.
 - The parts of `zune-core` it needs are taken at `e9eb0002`, the commit
   version 0.5.4 was published from.
+- The work on both up to `4863e620` is merged.
 
 It is a hard fork: it is not rebased onto zune-image, nothing is sent back,
 and the code diverges for good. The history is kept, so `git log --follow` and
 `git blame` still name the original authors.
 
-The project is not related to
-[libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo), and has no
-code from it.
+The project is not made by the
+[libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo) project. The
+three files that hold code from it are named in `COPYRIGHT.md`.
 
 ## Layout
 
@@ -27,7 +28,8 @@ code from it.
   `src/options.rs` and `src/log.rs` come from `zune-core`.
 - `src/mcu.rs` decodes baseline images, `src/mcu_prog.rs` progressive ones,
   and `src/mcu_prog_band.rs` progressive ones in bands. `src/sink.rs` takes
-  the rows.
+  the rows. `src/scaled.rs` decodes at a reduced size, and `src/plan.rs` says
+  what memory a decode by rows takes.
 - `src/idct/`, `src/color_convert/` and `src/upsampler/` hold the portable code
   and the vector kernels.
 - `fuzz/` is the fuzz target, and `tools/same-pixels/` compares two versions of
@@ -49,7 +51,8 @@ code from it.
 ## Licence and provenance
 
 The crate is `MIT OR Apache-2.0 OR Zlib`, like the code it was taken from, and
-so is what is written here.
+so is what is written here. The files from libjpeg-turbo that `COPYRIGHT.md`
+names are under the IJG and zlib licences.
 
 - **Named sources only.** Code comes from zune-image at the commits above,
   from a later commit of it that the change names, or is written here. The
@@ -62,7 +65,8 @@ so is what is written here.
 - **Another source is a decision about the licence.** Code from
   libjpeg-turbo or libjpeg is under other terms than this crate. It is not
   added without the maintainer's decision, a licence file and a header that
-  names the file and the commit.
+  names the file and the commit, keeps the notice and lists the changes. It
+  stays in files of its own.
 - New dependencies must be MIT, Apache-2.0, BSD, ISC, Zlib or Unicode
   licensed. Anything else is refused. The crate has none now.
 
@@ -72,6 +76,8 @@ so is what is written here.
   every pixel and every error as it was. `tools/same-pixels` checks that on a
   folder of files. A change that is meant to alter output is made separately,
   and says what it alters.
+- **A complete file decodes to what libjpeg-turbo gives by default**, sample
+  for sample: accurate integer inverse transform, smooth upsampling.
 - `decode_rows` hands out the bytes `decode_into` writes, for every image,
   colour space and option.
 - The portable Rust path is complete on its own. Vector code is selected at
@@ -95,8 +101,8 @@ so is what is written here.
 
 ## Unsafe code
 
-`unsafe` is for vector kernels, and for the few reads around the entropy
-decoder that [docs/unsafe.md](docs/unsafe.md) lists. Each `unsafe` block written
+`unsafe` is for vector kernels, which [docs/unsafe.md](docs/unsafe.md) counts.
+Each `unsafe` block written
 or changed here carries a written safety argument. A change that adds or removes
 a block updates the counts in that file. `cargo xtask ci miri` runs in CI on
 every push, and `cargo xtask ci asan` every night and on request, in its own

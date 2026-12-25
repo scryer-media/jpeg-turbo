@@ -13,11 +13,11 @@
 use crate::errors::DecodeErrors;
 
 /// Determines how many bits of lookahead we have for our bitstream decoder.
-pub const HUFF_LOOKAHEAD: u8 = 9;
+pub const HUFF_LOOKAHEAD: u8 = 10;
 
 /// A struct which contains necessary tables for decoding a JPEG
 /// huffman encoded bitstream
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct HuffmanTable {
     // element `[0]` of each array is unused
     /// largest code of length k
@@ -52,6 +52,16 @@ impl HuffmanTable {
         is_dc: bool,
         is_progressive: bool,
     ) -> Result<HuffmanTable, DecodeErrors> {
+        Self::new_with_dc_symbol_limit(codes, values, is_dc, is_progressive, 15)
+    }
+
+    fn new_with_dc_symbol_limit(
+        codes: &[u8; 17],
+        values: [u8; 256],
+        is_dc: bool,
+        is_progressive: bool,
+        dc_symbol_limit: u8,
+    ) -> Result<HuffmanTable, DecodeErrors> {
         let too_long_code = (i32::from(HUFF_LOOKAHEAD) + 1) << HUFF_LOOKAHEAD;
         let mut p = HuffmanTable {
             maxcode: [0; 18],
@@ -61,7 +71,7 @@ impl HuffmanTable {
             ac_lookup: None,
         };
 
-        p.make_derived_table(is_dc, is_progressive, codes)?;
+        p.make_derived_table(is_dc, is_progressive, codes, dc_symbol_limit)?;
 
         Ok(p)
     }
@@ -87,13 +97,15 @@ impl HuffmanTable {
         clippy::cast_possible_wrap,
         clippy::cast_sign_loss,
         clippy::too_many_lines,
-        clippy::needless_range_loop
+        clippy::needless_range_loop,
+        clippy::explicit_counter_loop
     )]
     fn make_derived_table(
         &mut self,
         is_dc: bool,
         _is_progressive: bool,
         bits: &[u8; 17],
+        dc_symbol_limit: u8,
     ) -> Result<(), DecodeErrors> {
         // build a list of code size
         let mut huff_size = [0; 257];
@@ -224,13 +236,15 @@ impl HuffmanTable {
 
                     if mag_bits != 0 && (len + mag_bits) <= i16::from(HUFF_LOOKAHEAD) {
                         // magnitude code followed by receive_extend code
-                        let mut k = (((i as i16) << len) & ((1 << HUFF_LOOKAHEAD) - 1))
-                            >> (i16::from(HUFF_LOOKAHEAD) - mag_bits);
+                        let mut k = ((((i as u16) << (len as u8))
+                            & ((1_u16 << HUFF_LOOKAHEAD) - 1))
+                            >> (HUFF_LOOKAHEAD - (mag_bits as u8)))
+                            as i16;
                         let m = 1 << (mag_bits - 1);
 
                         if k < m {
                             k += (!0_i16 << mag_bits) + 1;
-                        };
+                        }
 
                         // if result is small enough fit into fast ac table
                         if (-128..=127).contains(&k) {
@@ -249,7 +263,7 @@ impl HuffmanTable {
             for i in 0..num_symbols {
                 let sym = self.values[i];
 
-                if sym > 15 {
+                if sym > dc_symbol_limit {
                     return Err(DecodeErrors::HuffmanDecode("Bad Huffman Table".to_string()));
                 }
             }

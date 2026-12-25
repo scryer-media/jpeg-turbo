@@ -5,38 +5,23 @@
  *
  * You can redistribute it or modify it under terms of the MIT, Apache License or Zlib license
  */
-
+#![allow(
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::cast_possible_truncation
+)]
 use core::cmp::min;
 use core::convert::TryInto;
 
 use crate::colorspace::ColorSpace;
 
-use crate::color_convert::ycbcr_to_grayscale;
+use crate::alloc_util::{try_resize_preserving, try_vec_filled};
+use crate::color_convert::{
+    ColorConvertRowPtr, ycbcr_to_grayscale, ycbcr_to_rgb_inner_16_scalar, ycbcr_to_rgb_row_scalar,
+};
 use crate::components::{Components, SampleRatios};
 use crate::decoder::{ColorConvert16Ptr, MAX_COMPONENTS};
 use crate::errors::DecodeErrors;
-
-/// Upsampler scratch, allocated at its full size the first time an HV
-/// component is upsampled. Only the HV upsampler reads it.
-pub(crate) struct Scratch {
-    buf: Vec<i16>,
-    len: usize,
-}
-
-impl Scratch {
-    pub(crate) fn new(len: usize) -> Scratch {
-        Scratch {
-            buf: Vec::new(),
-            len,
-        }
-    }
-    pub(crate) fn get(&mut self) -> &mut [i16] {
-        if self.buf.len() != self.len {
-            self.buf = vec![0; self.len];
-        }
-        &mut self.buf
-    }
-}
 
 /// fast 0..255 * 0..255 => 0..255 rounded multiplication
 ///
@@ -45,13 +30,18 @@ impl Scratch {
 #[inline]
 fn blinn_8x8(in_val: u8, y: u8) -> u8 {
     let t = i32::from(in_val) * i32::from(y) + 128;
-    ((t + (t >> 8)) >> 8) as u8
+    return ((t + (t >> 8)) >> 8) as u8;
 }
 
-#[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+#[allow(
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation,
+    clippy::too_many_arguments
+)]
 pub(crate) fn color_convert(
     unprocessed: &[&[i16]; MAX_COMPONENTS],
     color_convert_16: ColorConvert16Ptr,
+    color_convert_row: Option<ColorConvertRowPtr>,
     input_colorspace: ColorSpace,
     output_colorspace: ColorSpace,
     output: &mut [u8],
@@ -82,6 +72,7 @@ pub(crate) fn color_convert(
                 padded_width,
                 output_colorspace,
                 color_convert_16,
+                color_convert_row,
                 output,
             );
         }
@@ -92,6 +83,7 @@ pub(crate) fn color_convert(
                 padded_width,
                 output_colorspace,
                 color_convert_16,
+                color_convert_row,
                 output,
             );
         }
@@ -103,8 +95,19 @@ pub(crate) fn color_convert(
                 padded_width,
                 output_colorspace,
                 color_convert_16,
+                color_convert_row,
                 output,
             );
+        }
+        (ColorSpace::YCCK, ColorSpace::CMYK) => {
+            color_convert_ycck_to_cmyk(
+                unprocessed,
+                width,
+                padded_width,
+                color_convert_16,
+                color_convert_row,
+                output,
+            )?;
         }
         (ColorSpace::CMYK, ColorSpace::RGB) => {
             color_convert_cymk_to_rgb::<3>(unprocessed, width, padded_width, output);
@@ -112,12 +115,9 @@ pub(crate) fn color_convert(
         (ColorSpace::CMYK, ColorSpace::RGBA) => {
             color_convert_cymk_to_rgb::<4>(unprocessed, width, padded_width, output);
         }
-        (ColorSpace::MultiBand(n), _) => {
-            if n.get() != 2 {
-                return Err(DecodeErrors::Format(format!(
-                    "Unknown multiband sample ({n}), please share sample"
-                )));
-            }
+        (ColorSpace::MultiBand(n), output_cs)
+            if n.get() == 2 && output_cs.num_components() == 2 =>
+        {
             copy_removing_padding_generic(
                 unprocessed,
                 width,
@@ -126,6 +126,11 @@ pub(crate) fn color_convert(
                 n.get() as usize,
             );
         }
+        (ColorSpace::MultiBand(n), _) if n.get() != 2 => {
+            return Err(DecodeErrors::Format(format!(
+                "Unknown multiband sample ({n}), please share sample"
+            )));
+        }
         (ColorSpace::Luma, ColorSpace::RGB) => {
             // duplicate the luma channel  three times to form RGB
             // Note, this may assume the direct conversion
@@ -133,7 +138,7 @@ pub(crate) fn color_convert(
             //
             // There may be a bit more complex ways
             // of doing it but won't get onto it
-            convert_luma_to_rgb(unprocessed, width, padded_width, output)
+            convert_luma_to_rgb(unprocessed, width, padded_width, output);
         }
         (ColorSpace::Luma, ColorSpace::RGBA) => {
             // duplicate the luma channel  three times to form RGB
@@ -143,16 +148,102 @@ pub(crate) fn color_convert(
             //
             // There may be a bit more complex ways
             // of doing it but won't get onto it
-            convert_luma_to_rgba(unprocessed, width, padded_width, output)
+            convert_luma_to_rgba(unprocessed, width, padded_width, output);
         }
 
-        // For the other components we do nothing(currently)
+        (
+            ColorSpace::Luma | ColorSpace::RGB | ColorSpace::CMYK | ColorSpace::YCCK,
+            ColorSpace::Luma
+            | ColorSpace::RGB
+            | ColorSpace::RGBA
+            | ColorSpace::BGR
+            | ColorSpace::BGRA,
+        ) => {
+            convert_through_rgb(
+                unprocessed,
+                input_colorspace,
+                output_colorspace,
+                output,
+                width,
+                padded_width,
+            )?;
+        }
         _ => {
             let msg = format!(
                 "Unimplemented colorspace mapping from {input_colorspace:?} to {output_colorspace:?}"
             );
 
             return Err(DecodeErrors::Format(msg));
+        }
+    }
+    Ok(())
+}
+
+/// The conversions without a loop of their own: to RGB first, then to the
+/// order, alpha or luma the output has.
+fn convert_through_rgb(
+    planes: &[&[i16]; MAX_COMPONENTS],
+    input_colorspace: ColorSpace,
+    output_colorspace: ColorSpace,
+    output: &mut [u8],
+    width: usize,
+    padded_width: usize,
+) -> Result<(), DecodeErrors> {
+    let channels = output_colorspace.num_components();
+    let rows = output.len() / (width * channels).max(1);
+    let len = rows
+        .checked_mul(width)
+        .and_then(|len| len.checked_mul(3))
+        .ok_or(DecodeErrors::FormatStatic(
+            "RGB scratch buffer size overflow",
+        ))?;
+    let mut rgb = try_vec_filled(len, 0_u8, "Could not allocate the RGB scratch buffer")?;
+    match input_colorspace {
+        ColorSpace::RGB => copy_removing_padding(planes, width, padded_width, &mut rgb),
+        ColorSpace::Luma => convert_luma_to_rgb(planes, width, padded_width, &mut rgb),
+        ColorSpace::CMYK => {
+            color_convert_cymk_to_rgb::<3>(planes, width, padded_width, &mut rgb);
+        }
+        _ => {
+            // The converters `color_convert` is given write the output's
+            // layout, not RGB.
+            color_convert_ycck_to_rgb::<3>(
+                planes,
+                width,
+                padded_width,
+                ColorSpace::RGB,
+                ycbcr_to_rgb_inner_16_scalar::<false>,
+                Some(ycbcr_to_rgb_row_scalar::<3, false>),
+                &mut rgb,
+            );
+        }
+    }
+    let pixels = output.chunks_exact_mut(channels).zip(rgb.chunks_exact(3));
+    match output_colorspace {
+        // The luma weights of ITU-R BT.601, in 16-bit fixed point.
+        ColorSpace::Luma => {
+            for (out, rgb) in pixels {
+                let [r, g, b] = [rgb[0], rgb[1], rgb[2]].map(u32::from);
+                out[0] = ((19_595 * r + 38_470 * g + 7_471 * b + (1 << 15)) >> 16) as u8;
+            }
+        }
+        ColorSpace::BGR | ColorSpace::BGRA => {
+            for (out, rgb) in pixels {
+                out[0] = rgb[2];
+                out[1] = rgb[1];
+                out[2] = rgb[0];
+                if let Some(alpha) = out.get_mut(3) {
+                    *alpha = 255;
+                }
+            }
+        }
+        _ => {
+            for (out, rgb) in pixels {
+                out[..3].copy_from_slice(rgb);
+                if let Some(alpha) = out.get_mut(3) {
+                    *alpha = 255;
+                }
+            }
         }
     }
     Ok(())
@@ -276,6 +367,7 @@ fn color_convert_ycck_to_rgb<const NUM_COMPONENTS: usize>(
     padded_width: usize,
     output_colorspace: ColorSpace,
     color_convert_16: ColorConvert16Ptr,
+    color_convert_row: Option<ColorConvertRowPtr>,
     output: &mut [u8],
 ) {
     color_convert_ycbcr(
@@ -284,10 +376,9 @@ fn color_convert_ycck_to_rgb<const NUM_COMPONENTS: usize>(
         padded_width,
         output_colorspace,
         color_convert_16,
+        color_convert_row,
         output,
     );
-    // Rows are `width * NUM_COMPONENTS` bytes: RGBA keeps the opaque alpha
-    // the YCbCr conversion wrote.
     for (pix_w, m_w) in output
         .chunks_exact_mut(width * NUM_COMPONENTS)
         .zip(mcu_block[3].chunks_exact(padded_width))
@@ -299,6 +390,69 @@ fn color_convert_ycck_to_rgb<const NUM_COMPONENTS: usize>(
             pix[2] = blinn_8x8(255 - pix[2], m);
         }
     }
+}
+
+/// Convert a YCCK image to CMYK.
+///
+/// Adobe writes YCCK by inverting CMY and running it through the YCbCr transform, leaving K
+/// alone. Undoing that gives back CMYK: convert YCbCr to RGB, invert those three, and copy K.
+///
+/// Unlike the YCCK to RGB path this does not multiply by K. That step composites the image onto
+/// white, which a caller asking for CMYK wants to do itself.
+///
+/// The YCbCr conversion runs into a three component scratch buffer because `color_convert_16`
+/// only ever writes RGB-sized pixels; asking it for a four component stride would interleave
+/// the channels wrongly.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn color_convert_ycck_to_cmyk(
+    mcu_block: &[&[i16]; MAX_COMPONENTS],
+    width: usize,
+    padded_width: usize,
+    color_convert_16: ColorConvert16Ptr,
+    color_convert_row: Option<ColorConvertRowPtr>,
+    output: &mut [u8],
+) -> Result<(), DecodeErrors> {
+    let rows = width
+        .checked_mul(4)
+        .filter(|&row_bytes| row_bytes != 0)
+        .map_or(0, |row_bytes| output.len() / row_bytes);
+    let rgb_len = width
+        .checked_mul(3)
+        .and_then(|row_bytes| row_bytes.checked_mul(rows))
+        .ok_or(DecodeErrors::FormatStatic(
+            "YCCK to CMYK scratch buffer size overflow",
+        ))?;
+    let mut rgb = try_vec_filled(
+        rgb_len,
+        0_u8,
+        "Could not allocate YCCK to CMYK scratch buffer",
+    )?;
+    color_convert_ycbcr(
+        mcu_block,
+        width,
+        padded_width,
+        ColorSpace::RGB,
+        color_convert_16,
+        color_convert_row,
+        &mut rgb,
+    );
+    for ((pix_w, rgb_w), k_w) in output
+        .chunks_exact_mut(width * 4)
+        .zip(rgb.chunks_exact(width * 3))
+        .zip(mcu_block[3].chunks_exact(padded_width))
+    {
+        for ((pix, src), k) in pix_w
+            .chunks_exact_mut(4)
+            .zip(rgb_w.chunks_exact(3))
+            .zip(k_w)
+        {
+            pix[0] = 255 - src[0];
+            pix[1] = 255 - src[1];
+            pix[2] = 255 - src[2];
+            pix[3] = (*k) as u8;
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
@@ -350,6 +504,7 @@ fn color_convert_ycbcr(
     padded_width: usize,
     output_colorspace: ColorSpace,
     color_convert_16: ColorConvert16Ptr,
+    color_convert_row: Option<ColorConvertRowPtr>,
     output: &mut [u8],
 ) {
     let num_components = output_colorspace.num_components();
@@ -387,6 +542,11 @@ fn color_convert_ycbcr(
             continue;
         }
 
+        if let Some(convert_row) = color_convert_row {
+            convert_row(y_width, cb_width, cr_width, out, width);
+            continue;
+        }
+
         // Chunk in outputs of 16 to pass to color_convert as an array of 16 i16's.
         for (((y, cb), cr), out_c) in y_width
             .chunks_exact(16)
@@ -402,33 +562,36 @@ fn color_convert_ycbcr(
                 &mut 0,
             );
         }
-        //we have more pixels in the end that can't be handled by the main loop.
-        //move pointer back a little bit to get last 16 bytes,
-        //color convert, and overwrite
-        //This means some values will be color converted twice.
-        for ((y, cb), cr) in y_width[width - 16..]
-            .chunks_exact(16)
-            .zip(cb_width[width - 16..].chunks_exact(16))
-            .zip(cr_width[width - 16..].chunks_exact(16))
-            .take(1)
-        {
-            (color_convert_16)(
-                y.try_into().unwrap(),
-                cb.try_into().unwrap(),
-                cr.try_into().unwrap(),
-                &mut temp,
-                &mut 0,
-            );
+        if width % 16 != 0 {
+            //we have more pixels in the end that can't be handled by the main loop.
+            //move pointer back a little bit to get last 16 bytes,
+            //color convert, and overwrite
+            //This means some values will be color converted twice.
+            for ((y, cb), cr) in y_width[width - 16..]
+                .chunks_exact(16)
+                .zip(cb_width[width - 16..].chunks_exact(16))
+                .zip(cr_width[width - 16..].chunks_exact(16))
+                .take(1)
+            {
+                (color_convert_16)(
+                    y.try_into().unwrap(),
+                    cb.try_into().unwrap(),
+                    cr.try_into().unwrap(),
+                    &mut temp,
+                    &mut 0,
+                );
+            }
+
+            let rem = out[(width - 16) * num_components..]
+                .chunks_exact_mut(16 * num_components)
+                .next()
+                .unwrap();
+
+            rem.copy_from_slice(&temp[0..rem.len()]);
         }
-
-        let rem = out[(width - 16) * num_components..]
-            .chunks_exact_mut(16 * num_components)
-            .next()
-            .unwrap();
-
-        rem.copy_from_slice(&temp[0..rem.len()]);
     }
 }
+
 pub(crate) fn upsample(
     component: &mut Components,
     mcu_height: usize,
@@ -436,17 +599,13 @@ pub(crate) fn upsample(
     upsampler_scratch_space: &mut [i16],
     has_vertical_sample: bool,
 ) -> Result<(), DecodeErrors> {
+    // Components the output colorspace does not use are not decoded (their raw_coeff stays
+    // empty), so they have nothing to up-sample or carry over.
+    if !component.needed {
+        return Ok(());
+    }
     match component.sample_ratio {
         SampleRatios::V | SampleRatios::HV => {
-            // The h+v upsamplers need two rows of scratch.
-            if component.sample_ratio == SampleRatios::HV
-                && upsampler_scratch_space.len() < 2 * component.width_stride
-            {
-                return Err(DecodeErrors::FormatStatic(
-                    "Upsampler scratch too small for this sampling layout",
-                ));
-            }
-            component.upsample_h_dest();
             /*
             When upsampling vertically sampled images, we have a certain problem
             which is that we do not have all MCU's decoded, this usually sucks at boundaries
@@ -572,13 +731,25 @@ pub(crate) fn upsample(
             }
         }
         SampleRatios::H => {
-            component.upsample_h_dest();
             //assert_eq!(component.raw_coeff.len() * 2, component.upsample_dest.len());
             // Before it was an assert, but numerous and numerous and numerous
             // bug fixes and ad hoc solutions later, I have now just decided  to keep it as a resize
-            component
-                .upsample_dest
-                .resize(component.raw_coeff.len() * 2, 0);
+            let dest_len =
+                component
+                    .raw_coeff
+                    .len()
+                    .checked_mul(2)
+                    .ok_or(DecodeErrors::FormatStatic(
+                        "Upsampling destination buffer size overflow",
+                    ))?;
+            if component.upsample_dest.len() != dest_len {
+                try_resize_preserving(
+                    &mut component.upsample_dest,
+                    dest_len,
+                    0,
+                    "Could not allocate upsampling destination buffer",
+                )?;
+            }
 
             let raw_coeff = &component.raw_coeff;
             let dest_coeff = &mut component.upsample_dest;
@@ -620,9 +791,22 @@ pub(crate) fn upsample(
             }
         }
         SampleRatios::Generic(h, v) => {
-            component.upsample_h_dest();
             let raw_coeff = &component.raw_coeff;
             let dest_coeff = &mut component.upsample_dest;
+
+            if has_vertical_sample {
+                let length = component.first_row_upsample_dest.len();
+                let start =
+                    dest_coeff
+                        .len()
+                        .checked_sub(length)
+                        .ok_or(DecodeErrors::FormatStatic(
+                            "Generic upsample destination is too small",
+                        ))?;
+                component
+                    .first_row_upsample_dest
+                    .copy_from_slice(&dest_coeff[start..]);
+            }
 
             //let size =  component.width_stride.div_ceil(v);
 
@@ -643,6 +827,154 @@ pub(crate) fn upsample(
             }
         }
         SampleRatios::None => {}
-    };
+    }
     Ok(())
+}
+#[cfg(test)]
+mod color_row_tests {
+
+    use crate::options::DecoderOptions;
+
+    use super::*;
+    use crate::color_convert::{choose_ycbcr_to_rgb_convert_func, choose_ycbcr_to_rgb_row_func};
+
+    #[test]
+    fn configured_row_dispatch_executes_for_eligible_widths() {
+        use core::cell::Cell;
+
+        std::thread_local! {
+            static SELECTED: Cell<Option<ColorConvertRowPtr>> = const { Cell::new(None) };
+            static CALLS: Cell<usize> = const { Cell::new(0) };
+        }
+        fn observed(y: &[i16], cb: &[i16], cr: &[i16], out: &mut [u8], width: usize) {
+            CALLS.with(|count| count.set(count.get() + 1));
+            SELECTED.with(|selected| {
+                selected.get().unwrap()(y, cb, cr, out, width);
+            });
+        }
+        for width in [1, 15, 16, 17, 31, 32, 33, 64] {
+            for format in [
+                ColorSpace::RGB,
+                ColorSpace::BGR,
+                ColorSpace::RGBA,
+                ColorSpace::BGRA,
+            ] {
+                for use_simd in [false, true] {
+                    let options = DecoderOptions::default().set_use_unsafe(use_simd);
+                    let block = choose_ycbcr_to_rgb_convert_func(format, &options).unwrap();
+                    // Every format here has a row converter, SIMD or scalar.
+                    let row = choose_ycbcr_to_rgb_row_func(format, &options).unwrap();
+                    SELECTED.with(|selected| selected.set(Some(row)));
+                    CALLS.with(|count| count.set(0));
+                    let padded = (width + 15) & !15;
+                    let y = vec![171; padded * 3];
+                    let cb = vec![31; padded * 3];
+                    let cr = vec![225; padded * 3];
+                    let planes = [&y[..], &cb[..], &cr[..], &[]];
+                    let mut actual = vec![0xa5; width * format.num_components() * 3 + 11];
+                    let mut expected = actual.clone();
+                    color_convert_ycbcr(
+                        &planes,
+                        width,
+                        padded,
+                        format,
+                        block,
+                        Some(observed),
+                        &mut actual,
+                    );
+                    let reference_options = options.set_use_unsafe(false);
+                    let reference_block =
+                        choose_ycbcr_to_rgb_convert_func(format, &reference_options).unwrap();
+                    color_convert_ycbcr(
+                        &planes,
+                        width,
+                        padded,
+                        format,
+                        reference_block,
+                        None,
+                        &mut expected,
+                    );
+                    CALLS.with(|count| {
+                        assert_eq!(count.get(), if width >= 16 { 3 } else { 0 });
+                    });
+                    assert_eq!(actual, expected);
+                    assert_eq!(&actual[actual.len() - 11..], &[0xa5; 11]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dispatched_rows_match_scalar_at_width_boundaries() {
+        for width in 1..=129 {
+            let padded_width = (width + 7) & !7;
+            let y = vec![171; padded_width * 3];
+            let cb = vec![31; padded_width * 3];
+            let cr = vec![225; padded_width * 3];
+            let planes = [&y[..], &cb[..], &cr[..], &[]];
+            for format in [
+                ColorSpace::RGB,
+                ColorSpace::BGR,
+                ColorSpace::RGBA,
+                ColorSpace::BGRA,
+            ] {
+                let mut actual = vec![0xa5; width * format.num_components() * 3 + 11];
+                let mut expected = actual.clone();
+                for (options, out) in [
+                    (DecoderOptions::default(), &mut actual),
+                    (
+                        DecoderOptions::default().set_use_unsafe(false),
+                        &mut expected,
+                    ),
+                ] {
+                    color_convert_ycbcr(
+                        &planes,
+                        width,
+                        padded_width,
+                        format,
+                        choose_ycbcr_to_rgb_convert_func(format, &options).unwrap(),
+                        choose_ycbcr_to_rgb_row_func(format, &options),
+                        out,
+                    );
+                }
+                assert_eq!(actual, expected, "width {width}, format {format:?}");
+                assert_eq!(&actual[actual.len() - 11..], &[0xa5; 11]);
+            }
+        }
+    }
+
+    #[test]
+    fn aligned_rows_do_not_reconvert_the_tail() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn converter(
+            _: &[i16; 16],
+            _: &[i16; 16],
+            _: &[i16; 16],
+            out: &mut [u8],
+            offset: &mut usize,
+        ) {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            out[*offset..*offset + 48].fill(42);
+            *offset += 48;
+        }
+        for width in [1, 15, 16, 17, 31, 32, 33, 48, 64] {
+            CALLS.store(0, Ordering::Relaxed);
+            let padded_width = (width + 15) & !15;
+            let samples = vec![128; padded_width];
+            let planes = [&samples[..], &samples[..], &samples[..], &[]];
+            let mut out = vec![0; width * 3];
+            color_convert_ycbcr(
+                &planes,
+                width,
+                padded_width,
+                ColorSpace::RGB,
+                converter,
+                None,
+                &mut out,
+            );
+            assert_eq!(CALLS.load(Ordering::Relaxed), width.div_ceil(16));
+            assert!(out.iter().all(|&byte| byte == 42));
+        }
+    }
 }

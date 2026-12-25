@@ -13,8 +13,8 @@
 //! file's own colour space: a whole picture at once, or a few rows at a time
 //! through [`JpegDecoder::decode_rows`].
 //!
-//! Vector code is picked when the program runs, for the CPU it runs on: AVX2,
-//! SSE4.1 and SSE2 on x86, NEON on AArch64.
+//! Vector code is picked when the program runs, for the CPU it runs on: AVX2
+//! on x86, NEON on AArch64.
 //! [`DecoderOptions::set_use_unsafe`] turns it off.
 //!
 //! The crate is a fork of `zune-jpeg`. A program that used that crate finds
@@ -78,15 +78,23 @@
 //! [`JpegDecoder::set_refuse_truncated`] the second.
 
 pub use bytestream::{ZByteIoError, ZByteReaderTrait, ZCursor, ZSeekFrom};
+pub use cancel::{CancelCheck, NeverCancel};
 pub use colorspace::ColorSpace;
-pub use components::SampleRatios;
-pub use decoder::{GainMapInfo, ImageInfo, JpegDecoder};
+pub use components::{ComponentID, SampleRatios};
+pub use decoder::{
+    GainMapInfo, ImageInfo, JpegDecoder, PlaneInfo, QuantizationTable, RawDecodeSession,
+    RawImcuRowStatus, ScanlineDecodeSession, ScanlineReadStatus, ScanlineStatus,
+};
 pub use errors::{DecodeErrors, UnsupportedSchemes};
 pub use marker::Marker;
-pub use options::DecoderOptions;
+pub use options::{DecoderOptions, JpegScale};
+pub use plan::RowsPlan;
+pub use sink::PlaneRows;
 
+mod alloc_util;
 mod bitstream;
 mod bytestream;
+mod cancel;
 mod color_convert;
 mod colorspace;
 mod components;
@@ -94,6 +102,8 @@ mod decoder;
 pub mod errors;
 mod headers;
 mod huffman;
+#[cfg(test)]
+mod huffman_recovery_tests;
 mod idct;
 mod log;
 mod marker;
@@ -102,10 +112,14 @@ mod mcu_prog;
 mod mcu_prog_band;
 mod misc;
 mod options;
+mod plan;
+#[cfg(test)]
+mod recovery_tests;
 #[cfg(test)]
 mod rows_tests;
-mod sample;
+mod scaled;
 mod sink;
+mod smoothing;
 #[cfg(test)]
 mod truncation_tests;
 mod unsafe_utils;

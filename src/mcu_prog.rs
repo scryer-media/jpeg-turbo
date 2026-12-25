@@ -7,38 +7,158 @@
  */
 
 //!Routines for progressive decoding
-/*
-This file is needlessly complicated,
-
-It is that way to ensure we don't burn memory anyhow
-
-Memory is a scarce resource in some environments, I would like this to be viable
-in such environments
-
-Half of the complexity comes from the jpeg spec, because progressive decoding,
-is one hell of a ride.
-
-*/
 use core::cmp::min;
+use core::ops::Range;
 
 use crate::bytestream::{ZByteReaderTrait, ZReader};
 use crate::colorspace::ColorSpace;
-use crate::log::{debug, error, warn};
+use crate::log::{error, trace, warn};
 
+use crate::alloc_util::try_resize_preserving;
 use crate::bitstream::BitStream;
 use crate::components::SampleRatios;
-use crate::decoder::{JpegDecoder, MAX_COMPONENTS};
+use crate::decoder::{
+    JpegDecoder, MAX_COMPONENTS, McuDecodeOutput, ProgressiveCoefficients,
+    ProgressiveFineCheckpoint,
+};
 use crate::errors::DecodeErrors;
 use crate::headers::parse_sos;
 use crate::marker::Marker;
 use crate::mcu::DCT_BLOCK;
 use crate::misc::{calculate_padded_width, setup_component_params};
-use crate::sink::Sink;
+use crate::smoothing::{ProgressiveSmoothing, SMOOTHING_COEFFICIENTS};
+
+const PROGRESSIVE_CHECKPOINT_ROW_INTERVAL: usize = 8;
+
+fn progressive_input_available(stream: &BitStream) -> bool {
+    // Refill appends zero bytes for lookahead once reads pass physical EOF.
+    // Real bits still buffered ahead of those synthetic bytes belong to this scan.
+    usize::from(stream.bits_left()) >= stream.overread_by().saturating_mul(8)
+}
+
+pub(crate) fn progressive_coefficient_count(
+    mcu_width: usize,
+    mcu_height: usize,
+    horizontal_sample: usize,
+    vertical_sample: usize,
+) -> Result<usize, DecodeErrors> {
+    let len = mcu_width
+        .checked_mul(vertical_sample)
+        .and_then(|len| len.checked_mul(horizontal_sample))
+        .and_then(|len| len.checked_mul(mcu_height))
+        .and_then(|len| len.checked_mul(DCT_BLOCK))
+        .ok_or(DecodeErrors::FormatStatic(
+            "Progressive coefficient buffer size overflow",
+        ))?;
+    // Vec's byte extent, including alignment, must fit in isize as well as usize.
+    core::alloc::Layout::array::<i16>(len)
+        .map_err(|_| DecodeErrors::FormatStatic("Progressive coefficient buffer size overflow"))?;
+    Ok(len)
+}
+
+/// Make room for `len` coefficients and their masks; `None` if the allocation fails.
+fn reserve_progressive_coefficients(
+    buffer: &mut ProgressiveCoefficients,
+    len: usize,
+) -> Option<()> {
+    let (values, nonzero) = (&mut buffer.values, &mut buffer.nonzero);
+    values
+        .try_reserve_exact(len.saturating_sub(values.len()))
+        .ok()?;
+    nonzero
+        .try_reserve_exact((len / DCT_BLOCK).saturating_sub(nonzero.len()))
+        .ok()
+}
+
+fn prepare_progressive_coefficients(
+    buffer: &mut ProgressiveCoefficients,
+    mcu_width: usize,
+    mcu_height: usize,
+    horizontal_sample: usize,
+    vertical_sample: usize,
+    reinitialize: bool,
+) -> Result<(), DecodeErrors> {
+    let len =
+        progressive_coefficient_count(mcu_width, mcu_height, horizontal_sample, vertical_sample)?;
+    buffer.map_only = false;
+    buffer.first = 0;
+    if buffer.len() != len || buffer.nonzero.len() != len / DCT_BLOCK {
+        // Reserve before clearing so failure preserves the previous coefficients.
+        reserve_progressive_coefficients(buffer, len).ok_or(DecodeErrors::FormatStatic(
+            "Could not allocate progressive coefficient buffer",
+        ))?;
+        buffer.values.clear();
+        buffer.values.resize(len, 0);
+        buffer.nonzero.clear();
+        buffer.nonzero.resize(len / DCT_BLOCK, 0);
+    } else if reinitialize {
+        buffer.values.fill(0);
+        buffer.nonzero.fill(0);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn render_progressive_scaled_component(
+    scaled: &mut crate::scaled::ScaledOutput,
+    position: usize,
+    mcu_row: usize,
+    vertical_sample: usize,
+    mcu_x: usize,
+    slice: &[i16],
+    nonzero: Option<&[u64]>,
+    qt_table: &[i32; 64],
+    smoothing: Option<&ProgressiveSmoothing<'_>>,
+    tmp: &mut [i32; 64],
+) -> Result<(), DecodeErrors> {
+    const SPARSE_AC_ZIGZAG_MASK: u64 = ((1u64 << 10) - 1) & !1;
+    let row_stride = mcu_x * DCT_BLOCK;
+    for k in 0..vertical_sample {
+        let width_stride = k * row_stride;
+        let block_row = mcu_row * vertical_sample + k;
+        let block_row_offset = block_row * mcu_x;
+        for j in 0..mcu_x {
+            let start = j * DCT_BLOCK + width_stride;
+            let Some(qt_slice) = slice.get(start..start + DCT_BLOCK) else {
+                return Err(DecodeErrors::FormatStatic(
+                    "Invalid slice , would panic, invalid image",
+                ));
+            };
+            let ac_mask = nonzero
+                .and_then(|masks| masks.get(block_row_offset + j).copied())
+                .map(|mask| mask & !1);
+            let coeff_count = if smoothing.is_none() && ac_mask == Some(0) {
+                tmp[0] = i32::from(qt_slice[0]) * qt_table[0];
+                1
+            } else {
+                for ((x, out), qt_val) in qt_slice.iter().zip(tmp.iter_mut()).zip(qt_table.iter()) {
+                    *out = i32::from(*x) * qt_val;
+                }
+                if let Some(smoothing) = smoothing {
+                    smoothing.apply(j, block_row, tmp);
+                }
+                match ac_mask {
+                    Some(mask) if (mask & !SPARSE_AC_ZIGZAG_MASK) == 0 => 10,
+                    _ => 64,
+                }
+            };
+            scaled.write_block(position, j, block_row, tmp, coeff_count)?;
+        }
+    }
+    Ok(())
+}
 
 impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// Decode a progressive image
     ///
     /// This routine decodes a progressive image, stopping if it finds any error.
+    ///
+    /// Completed progressive scans are committed into the decoder-owned
+    /// coefficient buffer. When incremental scan preservation is enabled, the
+    /// current scan decodes into a scratch copy so EOF or cancellation can
+    /// expose the last completed scan without reapplying partially decoded
+    /// refinement data on retry.
     #[allow(
         clippy::needless_range_loop,
         clippy::cast_sign_loss,
@@ -48,15 +168,48 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     #[inline(never)]
     pub(crate) fn decode_mcu_ycbcr_progressive(
         &mut self,
-        pixels: &mut Sink<'_>,
+        output: &mut McuDecodeOutput<'_, '_>,
+    ) -> Result<(), DecodeErrors> {
+        // Move the coefficient buffers out so scan helpers can borrow `self`
+        // while receiving the buffers separately.
+        let mut block = core::mem::take(&mut self.progressive_mcus_buffer);
+        let mut scan_block = core::mem::take(&mut self.progressive_scan_buffer);
+        let mut upsampler_scratch = core::mem::take(&mut self.upsampler_scratch);
+        let result = self.decode_mcu_ycbcr_progressive_inner(
+            output,
+            &mut block,
+            &mut scan_block,
+            &mut upsampler_scratch,
+        );
+        if matches!(&result, Err(error) if error.is_recoverable_eof() || matches!(error, DecodeErrors::Cancelled))
+        {
+            self.progressive_scan_buffer = scan_block;
+        }
+        if self.bands.take().is_some() {
+            // The map of a decode in bands is of no use to a later decode.
+            block = core::array::from_fn(|_| ProgressiveCoefficients::default());
+        }
+        self.progressive_mcus_buffer = block;
+        self.upsampler_scratch = upsampler_scratch;
+        result
+    }
+
+    #[allow(
+        clippy::needless_range_loop,
+        clippy::cast_sign_loss,
+        clippy::redundant_else,
+        clippy::too_many_lines
+    )]
+    fn decode_mcu_ycbcr_progressive_inner(
+        &mut self,
+        output: &mut McuDecodeOutput<'_, '_>,
+        block: &mut [ProgressiveCoefficients; MAX_COMPONENTS],
+        scan_block: &mut [ProgressiveCoefficients; MAX_COMPONENTS],
+        upsampler_scratch: &mut Vec<i16>,
     ) -> Result<(), DecodeErrors> {
         setup_component_params(self)?;
-
         let mcu_height;
-
-        // memory location for decoded pixels for components
-        let mut block: [Vec<i16>; MAX_COMPONENTS] = [vec![], vec![], vec![], vec![]];
-        let mut mcu_width;
+        let mcu_width;
 
         if self.input_colorspace == ColorSpace::Luma && self.is_interleaved {
             warn!("Grayscale image with down-sampled component, resetting component details");
@@ -75,7 +228,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             mcu_height = (self.info.height as usize).div_ceil(8);
         }
         if self.is_interleaved
-            && !self.luma_needs_upsample()
+            && !self.luma_from_all()
             && self.input_colorspace.num_components() > 1
             && self.options.jpeg_get_out_colorspace().num_components() == 1
             && (self.info.sample_ratio == SampleRatios::V
@@ -87,86 +240,90 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             // it into account for padding purposes and the post processor
             // parses two rows per mcu width.
             //
-            // set coeff to be 2 to ensure that we increment two rows
-            // for every mcu processed also. `block` holds whole planes, so
-            // its row count stays `mcu_y`: `finish_progressive_decoding`
-            // splits it by that count.
+            // Setting coeff to 2 writes both rows of blocks of an MCU row.
+            // The number of MCU rows stays what the frame has.
             self.coeff = 2;
         }
 
-        mcu_width *= 64;
-
-        #[cfg(test)]
-        {
-            self.band_used = false;
+        if self.progressive_scan_checkpoint().is_none() {
+            self.progressive_completed_scans = 0;
+            self.progressive_last_good_row = 0;
+            self.progressive_smoothing_first_scan = true;
+            for component in &mut self.components {
+                component.progressive_bits.fill(-1);
+                component.progressive_previous_bits.fill(-1);
+                component.progressive_dc_seen = false;
+            }
         }
-        if self.bands_fit(pixels, mcu_width, mcu_height) {
-            return self.decode_progressive_bands(pixels, mcu_width, mcu_height);
+        let reinitialize = self.progressive_completed_scans == 0;
+        if self.bands_fit(output, mcu_width, mcu_height) {
+            self.begin_bands(block, mcu_width, mcu_height)?;
         }
-
-        for i in 0..self.input_colorspace.num_components() {
-            let comp = &self.components[i];
-            let len = mcu_width * comp.vertical_sample * comp.horizontal_sample * mcu_height;
-
-            block[i] = vec![0; len];
+        let bands = self.bands.is_some();
+        for (i, comp) in self.components.iter().enumerate() {
+            if bands {
+                break;
+            }
+            prepare_progressive_coefficients(
+                &mut block[i],
+                mcu_width,
+                mcu_height,
+                comp.horizontal_sample,
+                comp.vertical_sample,
+                reinitialize,
+            )?;
         }
 
         let mut stream = BitStream::new_progressive(self.succ_low, self.spec_start, self.spec_end);
-        stream.set_fast(self.options.use_unsafe());
+        stream.set_strict(self.options.strict_mode());
 
-        self.prog_scans(&mut stream, &mut block)?;
-        self.finish_progressive_decoding(&block, pixels)
-    }
+        let preserve_progressive_scans = self.mcu_checkpoints_enabled;
 
-    /// Decode every scan into `block`, stopping at EOI. `Ok` means the
-    /// coefficients are ready to be transformed (all of them, or with
-    /// truncated images accepted, as much as the stream held).
-    #[allow(clippy::too_many_lines)]
-    pub(crate) fn prog_scans<S: ProgStore>(
-        &mut self,
-        stream: &mut BitStream,
-        block: &mut S,
-    ) -> Result<(), DecodeErrors> {
-        let mut seen_scans = 1;
-        let refuse = self.refuse_truncated;
-        // Components that had a first DC scan, one bit each.
-        let mut dc_covered = 0_u32;
-
-        // there are multiple scans in the stream, this should resolve the first scan
-        let result = self.parse_entropy_coded_data(stream, block);
-
-        if result.is_err() {
-            if refuse {
-                return Err(stream.refusal(result.err().unwrap()));
-            }
-            return if self.options.strict_mode() {
-                Err(result.err().unwrap())
-            } else {
-                error!("{}", result.err().unwrap());
-                // Go process it and return as much as we can, exiting here
-                return Ok(());
-            };
+        if !self.decode_progressive_scan(
+            &mut stream,
+            block,
+            scan_block,
+            output,
+            preserve_progressive_scans,
+            upsampler_scratch,
+        )? {
+            return self.finish_progressive_decoding(block, output, upsampler_scratch);
+        }
+        if self.progressive_completed_scans > self.options.jpeg_get_max_scans() {
+            return Err(DecodeErrors::Format(format!(
+                "Too many scans, exceeded limit of {}",
+                self.options.jpeg_get_max_scans()
+            )));
         }
 
-        self.scan_done(stream, &mut dc_covered)?;
+        let mut marker = match get_marker(&mut self.stream, &mut stream) {
+            Ok(marker) => marker,
+            Err(e) => {
+                return self.handle_progressive_inter_scan_error(
+                    e,
+                    block,
+                    output,
+                    preserve_progressive_scans,
+                    upsampler_scratch,
+                );
+            }
+        };
 
-        // extract marker
-        let mut marker = stream.marker.take().ok_or(if refuse {
-            // the input ended after the first scan
-            DecodeErrors::Truncated
-        } else {
-            DecodeErrors::FormatStatic("Marker missing where expected")
-        })?;
-
-        // if marker is EOI, we are done, otherwise continue scanning.
-        //
-        // In case we have a premature image, we print a warning or return
-        // an error, depending on the strictness of the decoder, so there
-        // is that logic to handle too
+        // If marker is EOI, we are done; otherwise continue scanning.
         'eoi: while marker != Marker::EOI {
             match marker {
                 Marker::SOS => {
-                    parse_sos(self)?;
+                    self.check_cancelled()?;
+                    if let Err(e) = parse_sos(self) {
+                        return self.handle_progressive_inter_scan_error(
+                            e,
+                            block,
+                            output,
+                            preserve_progressive_scans,
+                            upsampler_scratch,
+                        );
+                    }
+                    self.reassemble_extended_xmp();
 
                     stream.update_progressive_params(
                         self.succ_high,
@@ -174,108 +331,378 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         self.spec_start,
                         self.spec_end,
                     );
-                    // after every SOS, marker, parse data for that scan.
-                    let result = self.parse_entropy_coded_data(stream, block);
-
-                    // Do not error out too fast, allows the decoder to continue as much as possible
-                    // even after errors
-                    if result.is_err() {
-                        if refuse {
-                            return Err(stream.refusal(result.err().unwrap()));
-                        }
-                        return if self.options.strict_mode() {
-                            Err(result.err().unwrap())
-                        } else {
-                            error!("{}", result.err().unwrap());
-                            break 'eoi;
-                        };
+                    if !self.decode_progressive_scan(
+                        &mut stream,
+                        block,
+                        scan_block,
+                        output,
+                        preserve_progressive_scans,
+                        upsampler_scratch,
+                    )? {
+                        break 'eoi;
                     }
-                    self.scan_done(stream, &mut dc_covered)?;
-                    // extract marker, might either indicate end of image or we continue
-                    // scanning(hence the continue statement to determine).
-                    match get_marker(&mut self.stream, stream) {
+
+                    if self.progressive_completed_scans > self.options.jpeg_get_max_scans() {
+                        return Err(DecodeErrors::Format(format!(
+                            "Too many scans, exceeded limit of {}",
+                            self.options.jpeg_get_max_scans()
+                        )));
+                    }
+
+                    match get_marker(&mut self.stream, &mut stream) {
                         Ok(marker_n) => {
                             marker = marker_n;
-                            seen_scans += 1;
-                            if seen_scans > self.options.jpeg_get_max_scans() {
-                                return Err(DecodeErrors::Format(format!(
-                                    "Too many scans, exceeded limit of {}",
-                                    self.options.jpeg_get_max_scans()
-                                )));
-                            }
-
                             stream.reset();
                             continue 'eoi;
                         }
-                        Err(msg) => {
-                            if refuse {
-                                // the input ended before EOI
-                                return Err(stream.refusal(msg));
-                            }
-                            if self.options.strict_mode() {
-                                return Err(msg);
-                            }
-                            error!("{:?}", msg);
-                            break 'eoi;
+                        Err(e) => {
+                            return self.handle_progressive_inter_scan_error(
+                                e,
+                                block,
+                                output,
+                                preserve_progressive_scans,
+                                upsampler_scratch,
+                            );
                         }
                     }
                 }
                 Marker::RST(_n) => {
-                    self.handle_rst(stream)?;
+                    self.handle_rst(&mut stream)?;
                 }
                 _ => {
-                    self.parse_marker_inner(marker)?;
+                    if let Err(e) = self.parse_marker_inner(marker) {
+                        return self.handle_progressive_inter_scan_error(
+                            e,
+                            block,
+                            output,
+                            preserve_progressive_scans,
+                            upsampler_scratch,
+                        );
+                    }
                 }
             }
 
-            match get_marker(&mut self.stream, stream) {
+            match get_marker(&mut self.stream, &mut stream) {
                 Ok(marker_n) => {
                     marker = marker_n;
                 }
                 Err(e) => {
-                    if refuse {
-                        // the input ended before EOI
-                        return Err(stream.refusal(e));
-                    }
-                    if self.options.strict_mode() {
-                        return Err(e);
-                    }
-                    error!("{}", e);
-                    // If we can't get the marker, just break away
-                    // allows us to decode some corrupt images
-                    // e.g https://github.com/etemesi254/zune-image/issues/294
-                    break 'eoi;
+                    return self.handle_progressive_inter_scan_error(
+                        e,
+                        block,
+                        output,
+                        preserve_progressive_scans,
+                        upsampler_scratch,
+                    );
                 }
             }
         }
 
-        if refuse
-            && (stream.truncated() || dc_covered.count_ones() as usize != self.components.len())
-        {
+        self.reassemble_extended_xmp();
+        if self.refusing && self.components.iter().any(|c| !c.progressive_dc_seen) {
+            // A component is in no DC scan.
             return Err(DecodeErrors::Truncated);
         }
-        Ok(())
+        self.begin_band_output(block)?;
+        self.finish_progressive_decoding(block, output, upsampler_scratch)
     }
 
-    /// After a scan decoded without error: with truncated images refused,
-    /// stop if it read zero bits in place of data; note its components when
-    /// it was a first DC scan.
-    fn scan_done(&self, stream: &BitStream, covered: &mut u32) -> Result<(), DecodeErrors> {
-        if self.refuse_truncated && stream.truncated() {
-            return Err(DecodeErrors::Truncated);
+    fn decode_progressive_scan(
+        &mut self,
+        stream: &mut BitStream,
+        block: &mut [ProgressiveCoefficients; MAX_COMPONENTS],
+        scan_block: &mut [ProgressiveCoefficients; MAX_COMPONENTS],
+        output: &mut McuDecodeOutput<'_, '_>,
+        use_scratch_coefficients: bool,
+        upsampler_scratch: &mut Vec<i16>,
+    ) -> Result<bool, DecodeErrors> {
+        self.latch_quantization_tables()?;
+        self.progressive_scan_last_good_row = 0;
+        let dc_seen_before = self.capture_progressive_dc_seen();
+        if !use_scratch_coefficients {
+            // The default first decode attempt takes this path and updates the
+            // existing progressive buffers directly without cloning them.
+            let result = self.decode_progressive_scan_direct(stream, block, output.is_raw());
+            if result.is_err() {
+                self.restore_progressive_dc_seen(dc_seen_before);
+            }
+            return result;
         }
-        if self.spec_start == 0 && self.succ_high == 0 {
-            for &k in &self.z_order[..usize::from(self.num_scans)] {
-                *covered |= 1 << (k & 31);
+
+        // Incremental preservation was explicitly enabled for the first attempt,
+        // or this decoder is being retried. Clone only the components touched by
+        // the current scan so EOF or cancellation can discard partial updates.
+        let fine_resume = self.progressive_fine_resume();
+        if fine_resume.is_none() {
+            self.checkpoint_progressive_scan(self.progressive_completed_scans)?;
+        }
+        let mut touched_components = [false; MAX_COMPONENTS];
+        for scan_index in 0..usize::from(self.num_scans) {
+            let component = self.z_order[scan_index];
+            if component < MAX_COMPONENTS {
+                touched_components[component] = true;
             }
         }
+
+        for idx in 0..MAX_COMPONENTS {
+            if !touched_components[idx] {
+                scan_block[idx].values.clear();
+                scan_block[idx].nonzero.clear();
+                continue;
+            }
+
+            if fine_resume.is_none() {
+                reserve_progressive_coefficients(&mut scan_block[idx], block[idx].len()).ok_or(
+                    DecodeErrors::FormatStatic("Could not allocate progressive scan buffer"),
+                )?;
+                scan_block[idx].values.clone_from(&block[idx].values);
+                scan_block[idx].nonzero.clone_from(&block[idx].nonzero);
+            } else if scan_block[idx].len() != block[idx].len() {
+                return Err(DecodeErrors::FormatStatic(
+                    "Progressive resume scratch buffer has invalid length",
+                ));
+            }
+        }
+
+        let result = self.parse_entropy_coded_data(
+            stream,
+            scan_block,
+            fine_resume.as_ref(),
+            output.is_raw(),
+        );
+        let accepted_dc_seen = self.capture_progressive_dc_seen();
+        // DC presence commits and rolls back with the coefficient buffers.
+        self.restore_progressive_dc_seen(dc_seen_before);
+
+        if let Err(e) = result {
+            if matches!(e, DecodeErrors::Cancelled) {
+                return Err(e);
+            }
+            if e.is_recoverable_eof() && self.scan_eof_is_error() {
+                if fine_resume.is_some() {
+                    self.invalidate_progressive_fine_checkpoint();
+                }
+                self.finish_progressive_partial(block, output, upsampler_scratch)?;
+                return Err(e);
+            }
+            if self.stream.eof()? && self.scan_eof_is_error() {
+                if fine_resume.is_some() {
+                    self.invalidate_progressive_fine_checkpoint();
+                }
+                self.finish_progressive_partial(block, output, upsampler_scratch)?;
+                return Err(DecodeErrors::ExhaustedData);
+            }
+            if self.refusing {
+                return Err(stream.refusal(e));
+            }
+            if self.options.strict_mode() {
+                return Err(e);
+            }
+            error!("{e}");
+            // Match the direct path's best-effort non-strict output by keeping
+            // partial coefficients, including lenient non-incremental EOF.
+            for idx in 0..MAX_COMPONENTS {
+                if touched_components[idx] {
+                    core::mem::swap(&mut block[idx], &mut scan_block[idx]);
+                }
+            }
+            if fine_resume.is_some() {
+                self.invalidate_progressive_fine_checkpoint();
+            }
+            self.invalidate_progressive_scan_checkpoint();
+            self.restore_progressive_dc_seen(accepted_dc_seen);
+            self.accept_progressive_precision();
+            return Ok(false);
+        }
+        if stream.overread_by() > 0 {
+            if self.scan_eof_is_error() {
+                if fine_resume.is_some() {
+                    self.invalidate_progressive_fine_checkpoint();
+                }
+                self.finish_progressive_partial(block, output, upsampler_scratch)?;
+                return Err(DecodeErrors::ExhaustedData);
+            }
+            error!("{}", DecodeErrors::ExhaustedData);
+            for idx in 0..MAX_COMPONENTS {
+                if touched_components[idx] {
+                    core::mem::swap(&mut block[idx], &mut scan_block[idx]);
+                }
+            }
+            if fine_resume.is_some() {
+                self.invalidate_progressive_fine_checkpoint();
+            }
+            self.invalidate_progressive_scan_checkpoint();
+            self.restore_progressive_dc_seen(accepted_dc_seen);
+            self.accept_progressive_precision();
+            return Ok(false);
+        }
+
+        for idx in 0..MAX_COMPONENTS {
+            if touched_components[idx] {
+                core::mem::swap(&mut block[idx], &mut scan_block[idx]);
+            }
+        }
+        self.progressive_completed_scans += 1;
+        self.restore_progressive_dc_seen(accepted_dc_seen);
+        self.accept_progressive_precision();
+        self.invalidate_progressive_scan_checkpoint();
+        Ok(true)
+    }
+
+    fn decode_progressive_scan_direct(
+        &mut self,
+        stream: &mut BitStream,
+        block: &mut [ProgressiveCoefficients; MAX_COMPONENTS],
+        require_real_dc: bool,
+    ) -> Result<bool, DecodeErrors> {
+        let cursor = self.begin_band_scan(stream)?;
+        let result = self.parse_entropy_coded_data(stream, block, None, require_real_dc);
+        if let Some(cursor) = cursor {
+            self.keep_band_scan(cursor)?;
+        }
+
+        if let Err(e) = result {
+            if matches!(e, DecodeErrors::Cancelled) {
+                self.discard_progressive_partial();
+                return Err(e);
+            }
+            if e.is_recoverable_eof() && self.scan_eof_is_error() {
+                self.discard_progressive_partial();
+                return Err(e);
+            }
+            if self.stream.eof()? && self.scan_eof_is_error() {
+                self.discard_progressive_partial();
+                return Err(DecodeErrors::ExhaustedData);
+            }
+            if self.refusing {
+                return Err(stream.refusal(e));
+            }
+            if self.options.strict_mode() {
+                return Err(e);
+            }
+            error!("{e}");
+            self.accept_progressive_precision();
+            return Ok(false);
+        }
+        if stream.overread_by() > 0 {
+            if self.scan_eof_is_error() {
+                self.discard_progressive_partial();
+                return Err(DecodeErrors::ExhaustedData);
+            }
+            error!("{}", DecodeErrors::ExhaustedData);
+            self.accept_progressive_precision();
+            return Ok(false);
+        }
+
+        if self.refusing && stream.truncated() {
+            return Err(DecodeErrors::Truncated);
+        }
+
+        self.progressive_completed_scans += 1;
+        self.accept_progressive_precision();
+        Ok(true)
+    }
+
+    pub(crate) fn capture_progressive_dc_seen(&self) -> [bool; MAX_COMPONENTS] {
+        core::array::from_fn(|index| {
+            self.components
+                .get(index)
+                .is_some_and(|component| component.progressive_dc_seen)
+        })
+    }
+
+    fn restore_progressive_dc_seen(&mut self, seen: [bool; MAX_COMPONENTS]) {
+        for (component, seen) in self.components.iter_mut().zip(seen) {
+            component.progressive_dc_seen = seen;
+        }
+    }
+
+    fn accept_progressive_precision(&mut self) {
+        self.progressive_last_good_row = self.progressive_scan_last_good_row;
+        let first_scan = self
+            .components
+            .iter()
+            .all(|component| component.progressive_bits.iter().all(|&bits| bits == -1));
+        self.progressive_smoothing_first_scan = first_scan;
+        for &index in &self.z_order[..usize::from(self.num_scans)] {
+            let component = &mut self.components[index];
+            if first_scan {
+                component.progressive_previous_bits.fill(0);
+            } else {
+                component
+                    .progressive_previous_bits
+                    .copy_from_slice(&component.progressive_bits[..10]);
+            }
+            if let Some(bits) = component
+                .progressive_bits
+                .get_mut(usize::from(self.spec_start)..=usize::from(self.spec_end))
+            {
+                bits.fill(self.succ_low as i8);
+            }
+        }
+    }
+
+    fn handle_progressive_inter_scan_error(
+        &mut self,
+        error: DecodeErrors,
+        block: &[ProgressiveCoefficients; MAX_COMPONENTS],
+        output: &mut McuDecodeOutput<'_, '_>,
+        preserve_completed_scans: bool,
+        upsampler_scratch: &mut Vec<i16>,
+    ) -> Result<(), DecodeErrors> {
+        if matches!(error, DecodeErrors::Cancelled) {
+            return Err(error);
+        }
+        if error.is_recoverable_eof() && self.scan_eof_is_error() {
+            if preserve_completed_scans {
+                self.finish_progressive_partial(block, output, upsampler_scratch)?;
+            } else {
+                self.discard_progressive_partial();
+            }
+            return Err(error);
+        }
+        if self.options.strict_mode() || self.refusing {
+            return Err(error);
+        }
+        error!("{error}");
+        self.reassemble_extended_xmp();
+        self.finish_progressive_decoding(block, output, upsampler_scratch)
+    }
+
+    fn discard_progressive_partial(&mut self) {
+        self.invalidate_progressive_scan_checkpoint();
+        self.progressive_completed_scans = 0;
+        self.progressive_displayed_scans = 0;
+        self.progressive_render_incomplete = false;
+        self.pixels_decoded = 0;
+    }
+
+    fn finish_progressive_partial(
+        &mut self,
+        block: &[ProgressiveCoefficients; MAX_COMPONENTS],
+        output: &mut McuDecodeOutput<'_, '_>,
+        upsampler_scratch: &mut Vec<i16>,
+    ) -> Result<(), DecodeErrors> {
+        if self.progressive_completed_scans == 0 {
+            self.pixels_decoded = 0;
+            self.progressive_displayed_scans = 0;
+            return Ok(());
+        }
+
+        if self.progressive_displayed_scans != self.progressive_completed_scans {
+            self.finish_progressive_decoding(block, output, upsampler_scratch)?;
+            self.progressive_displayed_scans = self.progressive_completed_scans;
+        }
+        self.pixels_decoded = 0;
         Ok(())
     }
 
     /// Reset progressive parameters
-    fn reset_prog_params(&mut self, stream: &mut BitStream) {
+    pub(crate) fn reset_prog_params(&mut self, stream: &mut BitStream) {
         stream.reset();
-        self.components.iter_mut().for_each(|x| x.dc_pred = 0);
+        self.components.iter_mut().for_each(|x| {
+            x.dc_pred = 0;
+        });
 
         // Also reset JPEG restart intervals
         self.todo = if self.restart_interval != 0 {
@@ -285,25 +712,59 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         };
     }
 
-    #[allow(clippy::too_many_lines, clippy::cast_sign_loss)]
-    fn parse_entropy_coded_data<S: ProgStore>(
-        &mut self,
-        stream: &mut BitStream,
-        buffer: &mut S,
-    ) -> Result<(), DecodeErrors> {
-        let r = self.parse_entropy_coded_data_inner(stream, buffer);
-        stream.fast_end(&mut self.stream);
-        r
+    #[inline]
+    fn progressive_fine_checkpoints_enabled(&self) -> bool {
+        self.mcu_checkpoints_enabled
+            && self.spec_start == 0
+            && self.spec_end == 0
+            && self.succ_high == 0
     }
 
-    fn parse_entropy_coded_data_inner<S: ProgStore>(
+    fn progressive_fine_resume(&self) -> Option<ProgressiveFineCheckpoint> {
+        if self.progressive_fine_checkpoints_enabled() {
+            self.progressive_fine_checkpoint().cloned()
+        } else {
+            None
+        }
+    }
+
+    fn checkpoint_progressive_dc_first_row(
+        &mut self,
+        stream: &BitStream,
+        next_mcu_row: usize,
+    ) -> Result<(), DecodeErrors> {
+        if next_mcu_row % PROGRESSIVE_CHECKPOINT_ROW_INTERVAL == 0
+            && self.progressive_fine_checkpoints_enabled()
+            && stream.overread_by() == 0
+            && !stream.consumed_marker_padding()
+        {
+            self.checkpoint_progressive_fine_scan(next_mcu_row, 0, stream.save_state())?;
+        }
+        Ok(())
+    }
+
+    /// Parse a progressive scan's entropy-coded data into `buffer`.
+    ///
+    /// Unsafe progressive scans always start at MCU `(0, 0)`. First DC scans
+    /// may resume from a saved MCU boundary because they assign coefficients
+    /// once instead of read-modify-writing refinement data.
+    #[allow(clippy::too_many_lines, clippy::cast_sign_loss)]
+    fn parse_entropy_coded_data(
         &mut self,
         stream: &mut BitStream,
-        buffer: &mut S,
+        buffer: &mut [ProgressiveCoefficients; MAX_COMPONENTS],
+        fine_resume: Option<&ProgressiveFineCheckpoint>,
+        require_real_dc: bool,
     ) -> Result<(), DecodeErrors> {
         self.reset_prog_params(stream);
-        buffer.scan_start(self, stream)?;
-        let refine = self.spec_start != 0 && self.succ_high != 0;
+        if let Some(checkpoint) = fine_resume {
+            stream.restore_state(checkpoint.bitstream_state);
+            self.todo = checkpoint.todo;
+            for (i, comp) in self.components.iter_mut().enumerate().take(MAX_COMPONENTS) {
+                comp.dc_pred = checkpoint.dc_predictions[i];
+                comp.progressive_dc_seen = checkpoint.dc_seen[i];
+            }
+        }
 
         if usize::from(self.num_scans) > self.input_colorspace.num_components() {
             return Err(DecodeErrors::Format(format!(
@@ -312,6 +773,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 self.input_colorspace.num_components()
             )));
         }
+
         if self.num_scans == 1 {
             // Safety checks
             if self.spec_end != 0 && self.spec_start == 0 {
@@ -319,138 +781,36 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     "Can't merge DC and AC corrupt jpeg",
                 ));
             }
-            // non interleaved data, process one block at a time in trivial scanline order
 
             let k = self.z_order[0];
-
             if k >= self.components.len() {
                 return Err(DecodeErrors::Format(format!(
                     "Cannot find component {k}, corrupt image"
                 )));
             }
-            // For non-interleaved scans, iterate over the component's actual data-unit grid.
-            let component = &self.components[k];
 
-            let mcu_width =
-                (self.info.width as usize * component.horizontal_sample).div_ceil(self.h_max * 8);
-            let mcu_height =
-                (self.info.height as usize * component.vertical_sample).div_ceil(self.v_max * 8);
-
-            // A refine scan derives each block's nonzero map from its
-            // coefficients, one block row ahead of use.
-            let mut rowmap: Vec<u64> = if refine {
-                vec![0; mcu_width]
+            let rows = self.get_non_interleaved_dimensions(k).1;
+            // Dispatch depending on type
+            if self.spec_start == 0 {
+                if self.succ_high == 0 {
+                    let resume_position =
+                        fine_resume.map(|checkpoint| (checkpoint.mcu_row, checkpoint.mcu_col));
+                    let (resume_row, resume_col) = resume_position.unwrap_or((0, 0));
+                    self.parse_dc_first_non_interleaved(
+                        stream,
+                        buffer,
+                        k,
+                        resume_row..rows,
+                        resume_col,
+                        require_real_dc,
+                    )?;
+                } else {
+                    self.parse_dc_refine_non_interleaved(stream, buffer, k, 0..rows)?;
+                }
+            } else if self.succ_high == 0 {
+                self.parse_ac_first_non_interleaved(stream, buffer, k, 0..rows)?;
             } else {
-                Vec::new()
-            };
-            for i in 0..mcu_height {
-                if refine {
-                    let stride = self.components[k].width_stride / 8;
-                    for (j, m) in rowmap.iter_mut().enumerate() {
-                        *m = buffer.nz(k, 64 * (j + i * stride));
-                    }
-                }
-                for j in 0..mcu_width {
-                    if self.spec_start != 0 && self.succ_high == 0 && stream.eob_run > 0 {
-                        // handle EOB runs here.
-                        stream.eob_run -= 1;
-                    } else {
-                        stream.fast_begin_prog(&mut self.stream, refine);
-                        let start = 64 * (j + i * (self.components[k].width_stride / 8));
-
-                        let decoded = buffer.block(
-                            k,
-                            start,
-                            self.spec_start == 0,
-                            |data: &mut [i16; 64]| -> Result<(), DecodeErrors> {
-                                if self.spec_start == 0 {
-                                    let pos =
-                                        self.components[k].dc_huff_table & (MAX_COMPONENTS - 1);
-                                    let dc_table = self
-                                        .dc_huffman_tables
-                                        .get(pos)
-                                        .ok_or({
-                                            DecodeErrors::FormatStatic(
-                                                "No huffman table for DC component",
-                                            )
-                                        })?
-                                        .as_ref()
-                                        .ok_or({
-                                            DecodeErrors::FormatStatic(
-                                                "Huffman table at index  {} not initialized",
-                                            )
-                                        })?;
-
-                                    let dc_pred = &mut self.components[k].dc_pred;
-
-                                    if self.succ_high == 0 {
-                                        // first scan for this mcu
-                                        stream.decode_prog_dc_first_any(
-                                            &mut self.stream,
-                                            dc_table,
-                                            &mut data[0],
-                                            dc_pred,
-                                        )?;
-                                    } else {
-                                        // refining scans for this MCU
-                                        stream.decode_prog_dc_refine_any(
-                                            &mut self.stream,
-                                            &mut data[0],
-                                        )?;
-                                    }
-                                } else {
-                                    let pos = self.components[k].ac_huff_table;
-                                    let ac_table = self
-                                        .ac_huffman_tables
-                                        .get(pos)
-                                        .ok_or_else(|| {
-                                            DecodeErrors::Format(format!(
-                                                "No huffman table for component:{pos}"
-                                            ))
-                                        })?
-                                        .as_ref()
-                                        .ok_or_else(|| {
-                                            DecodeErrors::Format(format!(
-                                                "Huffman table at index  {pos} not initialized"
-                                            ))
-                                        })?;
-
-                                    if self.succ_high == 0 {
-                                        debug_assert!(stream.eob_run == 0, "EOB run is not zero");
-
-                                        stream.decode_mcu_ac_first_any(
-                                            &mut self.stream,
-                                            ac_table,
-                                            data,
-                                        )?;
-                                    } else {
-                                        // refinement scan
-                                        let mut unused = 0_u64;
-                                        let nz = rowmap.get_mut(j).unwrap_or(&mut unused);
-                                        stream.decode_mcu_ac_refine(
-                                            &mut self.stream,
-                                            ac_table,
-                                            data,
-                                            nz,
-                                        )?;
-                                    }
-                                    // Check for a marker.
-                                    // It can appear in stream CC https://github.com/etemesi254/zune-image/issues/300
-                                    // if let Some(marker) = stream.marker.take() {
-                                    //     self.parse_marker_inner(marker)?;
-                                    // }
-                                }
-                                Ok(())
-                            },
-                        );
-                        decoded.ok_or(DecodeErrors::FormatStatic("Slice to Small"))??;
-                    }
-
-                    // + EOB and investigate effect.
-                    self.todo -= 1;
-
-                    self.handle_rst_main(stream)?;
-                }
+                self.parse_ac_refine_non_interleaved(stream, buffer, k, 0..rows)?;
             }
         } else {
             if self.spec_end != 0 {
@@ -458,89 +818,121 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     "Can't merge dc and AC corrupt jpeg".to_string(),
                 ));
             }
-            // process scan n elements in order
 
-            // Do the error checking with allocs here.
-            // Make the one in the inner loop free of allocations.
+            // Verify components and tables for interleaved scans
             for k in 0..self.num_scans {
                 let n = self.z_order[k as usize];
-
                 if n >= self.components.len() {
                     return Err(DecodeErrors::Format(format!(
                         "Cannot find component {n}, corrupt image"
                     )));
                 }
-
                 let component = &mut self.components[n];
-                let _ = self
-                    .dc_huffman_tables
-                    .get(component.dc_huff_table)
-                    .ok_or_else(|| {
-                        DecodeErrors::Format(format!(
-                            "No huffman table for component:{}",
-                            component.dc_huff_table
-                        ))
-                    })?
-                    .as_ref()
-                    .ok_or_else(|| {
-                        DecodeErrors::Format(format!(
-                            "Huffman table at index  {} not initialized",
-                            component.dc_huff_table
-                        ))
-                    })?;
+                let _ = BitStream::get_dc_table(&mut self.entropy_tables, component.dc_huff_table)?;
             }
-            // Interleaved scan
 
-            // Components shall not be interleaved in progressive mode, except for
-            // the DC coefficients in the first scan for each component of a progressive frame.
-            for i in 0..self.mcu_y {
-                for j in 0..self.mcu_x {
-                    stream.fast_begin_prog(&mut self.stream, false);
-                    // process scan n elements in order
-                    for k in 0..self.num_scans {
-                        let n = self.z_order[k as usize];
-                        let component = &mut self.components[n];
-                        let huff_table = self
-                            .dc_huffman_tables
-                            .get(component.dc_huff_table)
-                            .ok_or({
-                                DecodeErrors::FormatStatic("No huffman table for component")
-                            })?
-                            .as_ref()
-                            .ok_or({
-                                DecodeErrors::FormatStatic("Huffman table at index not initialized")
-                            })?;
+            if self.succ_high == 0 {
+                let resume_position =
+                    fine_resume.map(|checkpoint| (checkpoint.mcu_row, checkpoint.mcu_col));
+                let (resume_row, resume_col) = resume_position.unwrap_or((0, 0));
+                self.parse_dc_first_interleaved(
+                    stream,
+                    buffer,
+                    resume_row..self.mcu_y,
+                    resume_col,
+                    require_real_dc,
+                )?;
+            } else {
+                self.parse_dc_refine_interleaved(stream, buffer, 0..self.mcu_y)?;
+            }
+        }
+        Ok(())
+    }
 
-                        for v_samp in 0..component.vertical_sample {
-                            for h_samp in 0..component.horizontal_sample {
-                                let x2 = j * component.horizontal_sample + h_samp;
-                                let y2 = i * component.vertical_sample + v_samp;
-                                let position = 64 * (x2 + y2 * component.width_stride / 8);
-                                let succ_high = self.succ_high;
-                                let reader = &mut self.stream;
-                                let dc_pred = &mut component.dc_pred;
+    #[inline(always)]
+    pub(crate) fn get_non_interleaved_dimensions(&self, k: usize) -> (usize, usize) {
+        let component = &self.components[k];
+        let mcu_width =
+            (self.info.width as usize * component.horizontal_sample).div_ceil(self.h_max * 8);
+        let mcu_height =
+            (self.info.height as usize * component.vertical_sample).div_ceil(self.v_max * 8);
+        (mcu_width, mcu_height)
+    }
 
-                                let Some(decoded) = buffer.dc(n, position, |data: &mut i16| {
-                                    if succ_high == 0 {
-                                        stream.decode_prog_dc_first_any(
-                                            reader, huff_table, data, dc_pred,
-                                        )
-                                    } else {
-                                        stream.decode_prog_dc_refine_any(reader, data)
-                                    }
-                                }) else {
-                                    // TODO: (CAE), this is another weird sub-sampling bug, so on fix
-                                    // remove this
-                                    return Err(DecodeErrors::FormatStatic("Invalid image"));
-                                };
-                                decoded?;
-                            }
-                        }
-                    }
-                    // We want wrapping subtraction here because it means
-                    // we get a higher number in the case this underflows
+    pub(crate) fn parse_dc_first_non_interleaved(
+        &mut self,
+        stream: &mut BitStream,
+        buffer: &mut [ProgressiveCoefficients; MAX_COMPONENTS],
+        k: usize,
+        rows: Range<usize>,
+        first_col: usize,
+        require_real_dc: bool,
+    ) -> Result<(), DecodeErrors> {
+        let (mcu_width, _) = self.get_non_interleaved_dimensions(k);
+        // Only tables 0 to 3 exist. Strict mode looks the selector up as written, so a
+        // higher one is an error; otherwise it wraps and the scan is still decoded.
+        let dc_pos = if self.options.strict_mode() {
+            self.components[k].dc_huff_table
+        } else {
+            self.components[k].dc_huff_table % MAX_COMPONENTS
+        };
+        let width_stride = self.components[k].width_stride / 8;
+        let first_row = rows.start;
+
+        let mut cancel = self.cancel_debounced(mcu_width);
+        for i in rows {
+            if progressive_input_available(stream) {
+                self.progressive_scan_last_good_row = i / self.components[k].vertical_sample;
+            }
+            if cancel.is_cancelled() {
+                return Err(DecodeErrors::Cancelled);
+            }
+            let start_col = if i == first_row { first_col } else { 0 };
+            for j in start_col..mcu_width {
+                // Like libjpeg's insufficient_data path, leave subsequent DC
+                // blocks untouched rather than decoding synthetic lookahead.
+                if !progressive_input_available(stream) {
+                    return Ok(());
+                }
+                let dc_pred_opt: Option<&mut i16> = buffer[k].dc(j + i * width_stride);
+
+                if let Some(dc_pred) = dc_pred_opt {
+                    self.decode_progressive_dc_first(stream, dc_pred, k, dc_pos, require_real_dc)?;
+
                     self.todo -= 1;
-                    // after every scan that's a mcu, count down restart markers.
+                    self.handle_rst_main(stream)?;
+                }
+            }
+            self.checkpoint_progressive_dc_first_row(stream, i + 1)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn parse_dc_refine_non_interleaved(
+        &mut self,
+        stream: &mut BitStream,
+        buffer: &mut [ProgressiveCoefficients; MAX_COMPONENTS],
+        k: usize,
+        rows: Range<usize>,
+    ) -> Result<(), DecodeErrors> {
+        let (mcu_width, _) = self.get_non_interleaved_dimensions(k);
+        let width_stride = self.components[k].width_stride / 8;
+        let component_buffer = &mut buffer[k];
+
+        let mut cancel = self.cancel_debounced(mcu_width);
+        for i in rows {
+            if progressive_input_available(stream) {
+                self.progressive_scan_last_good_row = i / self.components[k].vertical_sample;
+            }
+            if cancel.is_cancelled() {
+                return Err(DecodeErrors::Cancelled);
+            }
+            for j in 0..mcu_width {
+                let dc_pred_id: Option<&mut i16> = component_buffer.dc(j + i * width_stride);
+
+                if let Some(dc_pred) = dc_pred_id {
+                    stream.decode_prog_dc_refine(&mut self.stream, dc_pred)?;
+                    self.todo -= 1;
                     self.handle_rst_main(stream)?;
                 }
             }
@@ -548,16 +940,235 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         Ok(())
     }
 
+    pub(crate) fn parse_ac_first_non_interleaved(
+        &mut self,
+        stream: &mut BitStream,
+        buffer: &mut [ProgressiveCoefficients; MAX_COMPONENTS],
+        k: usize,
+        rows: Range<usize>,
+    ) -> Result<(), DecodeErrors> {
+        let (mcu_width, _) = self.get_non_interleaved_dimensions(k);
+        let ac_pos = self.components[k].ac_huff_table;
+        let coefficients = &mut buffer[k];
+        let width_stride = self.components[k].width_stride / 8;
+
+        let mut cancel = self.cancel_debounced(mcu_width);
+        for i in rows {
+            if progressive_input_available(stream) {
+                self.progressive_scan_last_good_row = i / self.components[k].vertical_sample;
+            }
+            if cancel.is_cancelled() {
+                return Err(DecodeErrors::Cancelled);
+            }
+            for j in 0..mcu_width {
+                if *stream.eob_run() > 0 {
+                    // handle EOB runs here.
+                    *stream.eob_run() -= 1;
+                } else {
+                    let index = j + i * width_stride;
+                    let (data, nonzero) = coefficients
+                        .block(index)
+                        .ok_or(DecodeErrors::FormatStatic("Slice to Small"))?;
+
+                    let ac_table = BitStream::get_ac_table(&mut self.entropy_tables, ac_pos)?;
+                    stream.decode_mcu_ac_first(&mut self.stream, ac_table, data, nonzero)?;
+                }
+
+                self.todo -= 1;
+                self.handle_rst_main(stream)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn parse_ac_refine_non_interleaved(
+        &mut self,
+        stream: &mut BitStream,
+        buffer: &mut [ProgressiveCoefficients; MAX_COMPONENTS],
+        k: usize,
+        rows: Range<usize>,
+    ) -> Result<(), DecodeErrors> {
+        let (mcu_width, _) = self.get_non_interleaved_dimensions(k);
+        let ac_pos = self.components[k].ac_huff_table;
+        let coefficients = &mut buffer[k];
+        let width_stride = self.components[k].width_stride / 8;
+
+        let mut cancel = self.cancel_debounced(mcu_width);
+        for i in rows {
+            if progressive_input_available(stream) {
+                self.progressive_scan_last_good_row = i / self.components[k].vertical_sample;
+            }
+            if cancel.is_cancelled() {
+                return Err(DecodeErrors::Cancelled);
+            }
+            for j in 0..mcu_width {
+                let index = j + i * width_stride;
+                let (data, nonzero) = coefficients
+                    .block(index)
+                    .ok_or(DecodeErrors::FormatStatic("Slice to Small"))?;
+
+                let ac_table = BitStream::get_ac_table(&mut self.entropy_tables, ac_pos)?;
+                stream.decode_mcu_ac_refine(&mut self.stream, ac_table, data, nonzero)?;
+
+                self.todo -= 1;
+                self.handle_rst_main(stream)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn parse_dc_first_interleaved(
+        &mut self,
+        stream: &mut BitStream,
+        buffer: &mut [ProgressiveCoefficients; MAX_COMPONENTS],
+        rows: Range<usize>,
+        first_col: usize,
+        require_real_dc: bool,
+    ) -> Result<(), DecodeErrors> {
+        let mut cancel = self.cancel_debounced(self.mcu_x);
+        let first_row = rows.start;
+        for i in rows {
+            if progressive_input_available(stream) {
+                self.progressive_scan_last_good_row = i;
+            }
+            if cancel.is_cancelled() {
+                return Err(DecodeErrors::Cancelled);
+            }
+            let start_col = if i == first_row { first_col } else { 0 };
+            for j in start_col..self.mcu_x {
+                for k in 0..self.num_scans {
+                    let n = self.z_order[k as usize];
+                    let component = &self.components[n];
+                    let (horizontal, vertical, stride, dc_pos) = (
+                        component.horizontal_sample,
+                        component.vertical_sample,
+                        component.width_stride,
+                        component.dc_huff_table,
+                    );
+                    for v_samp in 0..vertical {
+                        for h_samp in 0..horizontal {
+                            let x2 = j * horizontal + h_samp;
+                            let y2 = i * vertical + v_samp;
+                            let position = x2 + y2 * (stride / 8);
+
+                            let Some(data) = buffer[n].dc(position) else {
+                                return Err(DecodeErrors::FormatStatic("Invalid image"));
+                            };
+
+                            self.decode_progressive_dc_first(
+                                stream,
+                                data,
+                                n,
+                                dc_pos,
+                                require_real_dc,
+                            )?;
+                        }
+                    }
+                }
+                self.todo -= 1;
+                self.handle_rst_main(stream)?;
+            }
+            self.checkpoint_progressive_dc_first_row(stream, i + 1)?;
+        }
+        Ok(())
+    }
+
+    fn decode_progressive_dc_first(
+        &mut self,
+        stream: &mut BitStream,
+        value: &mut i16,
+        index: usize,
+        dc_pos: usize,
+        require_real_dc: bool,
+    ) -> Result<(), DecodeErrors> {
+        let dc_table = BitStream::get_dc_table(&mut self.entropy_tables, dc_pos)?;
+        let component = &mut self.components[index];
+        let mut prediction = component.dc_pred;
+        let mut decoded = *value;
+        stream.decode_prog_dc_first(
+            &mut self.stream,
+            dc_table,
+            &mut decoded,
+            &mut prediction,
+            !require_real_dc,
+        )?;
+        let seen = !stream.consumed_past_end() && !stream.consumed_marker_padding();
+        if require_real_dc && !seen {
+            return Err(DecodeErrors::ExhaustedData);
+        }
+        *value = decoded;
+        component.dc_pred = prediction;
+        component.progressive_dc_seen |= seen;
+        Ok(())
+    }
+
+    pub(crate) fn parse_dc_refine_interleaved(
+        &mut self,
+        stream: &mut BitStream,
+        buffer: &mut [ProgressiveCoefficients; MAX_COMPONENTS],
+        rows: Range<usize>,
+    ) -> Result<(), DecodeErrors> {
+        let mut cancel = self.cancel_debounced(self.mcu_x);
+        for i in rows {
+            if progressive_input_available(stream) {
+                self.progressive_scan_last_good_row = i;
+            }
+            if cancel.is_cancelled() {
+                return Err(DecodeErrors::Cancelled);
+            }
+            for j in 0..self.mcu_x {
+                for k in 0..self.num_scans {
+                    let n = self.z_order[k as usize];
+                    let component = &self.components[n];
+
+                    for v_samp in 0..component.vertical_sample {
+                        for h_samp in 0..component.horizontal_sample {
+                            let x2 = j * component.horizontal_sample + h_samp;
+                            let y2 = i * component.vertical_sample + v_samp;
+                            let position = x2 + y2 * (component.width_stride / 8);
+
+                            let Some(data) = buffer[n].dc(position) else {
+                                return Err(DecodeErrors::FormatStatic("Invalid image"));
+                            };
+
+                            stream.decode_prog_dc_refine(&mut self.stream, data)?;
+                        }
+                    }
+                }
+                self.todo -= 1;
+
+                // Progressive does not record per-RST checkpoints —
+                // refine scans do read-modify-write on `buffer` and
+                // mid-scan resume would re-apply partial deltas. On
+                // EOF the decoder falls back to scan-start replay.
+                self.handle_rst_main(stream)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Handle an RST marker mid-scan, if one is due. Used by the progressive
+    /// scan decoder, which does not record per-RST checkpoints and therefore
+    /// does not need to know whether a marker was actually consumed.
+    ///
+    /// The baseline decoder, which does checkpoint, calls
+    /// [`Self::handle_rst_main_with_status`] instead.
+    #[allow(clippy::used_underscore_binding)]
     pub(crate) fn handle_rst_main(&mut self, stream: &mut BitStream) -> Result<(), DecodeErrors> {
+        self.handle_rst_main_inner(stream).map(|_| ())
+    }
+
+    fn handle_rst_main_inner(&mut self, stream: &mut BitStream) -> Result<bool, DecodeErrors> {
         if self.todo == 0 {
-            stream.fast_end(&mut self.stream);
             stream.refill(&mut self.stream)?;
         }
 
+        let mut handled_restart = false;
+
         if self.todo == 0
             && self.restart_interval != 0
-            && stream.marker.is_none()
-            && !stream.seen_eoi
+            && stream.marker().is_none()
+            && !*stream.seen_eoi()
         {
             // if no marker and we are to reset RST, look for the marker, this matches
             // libjpeg-turbo behaviour and allows us to decode images in
@@ -572,57 +1183,101 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             // in the image and this would return an error, so for now
             // translate it to a warning, but return the image decoded up
             // until that point
-            if let Ok(marker) = marker {
-                let _end = self.stream.position()?;
-                stream.marker = Some(marker);
-                // NB some warnings may be false positives.
-                warn!(
-                    "{} Extraneous bytes before marker {:?}",
-                    _end - _start,
-                    marker
-                );
-            } else {
-                warn!("RST marker was not found, where expected, image may be garbled")
+            match marker {
+                Ok(marker) => {
+                    let _end = self.stream.position()?;
+                    handled_restart = matches!(marker, Marker::RST(_));
+                    stream.latch_marker(marker);
+                    // NB some warnings may be false positives.
+                    warn!(
+                        "{} Extraneous bytes before marker {:?}",
+                        _end - _start,
+                        marker
+                    );
+                }
+                Err(ref e) if e.is_recoverable_eof() => {
+                    return Err(DecodeErrors::ExhaustedData);
+                }
+                Err(_) => {
+                    warn!("RST marker was not found, where expected, image may be garbled");
+                }
             }
         }
         if self.todo == 0 {
-            self.handle_rst(stream)?
+            // Lookahead skipped above (marker was already latched by the
+            // bitstream refill); inspect the latched marker so the RST
+            // status reflects what `handle_rst` is about to consume.
+            handled_restart |= matches!(stream.marker(), Some(Marker::RST(_)));
+            self.handle_rst(stream)?;
         }
-        Ok(())
+        Ok(handled_restart)
     }
+
+    /// Variant of [`Self::handle_rst_main`] used by the baseline scan decoder
+    /// to detect whether the consumed marker was actually an RST. Returns
+    /// `true` when `todo` had wrapped to 0 *and* a real RST marker was found
+    /// at the entropy-segment boundary, signalling a safe place to take a
+    /// resumability checkpoint. Returns `false` otherwise.
+    ///
+    /// Only baseline calls this; progressive uses the lighter
+    /// [`Self::handle_rst_main`] above so its per-MCU codegen stays
+    /// bit-identical to the pre-PR shape.
+    ///
+    /// Equivalent to the pre-refactor logic that inspected the latched
+    /// marker slot *after* `handle_rst_main` returned: RST consumption
+    /// empties that slot, so "slot is `None` or RST after" matches
+    /// "latched marker was RST before" in every reachable state. The
+    /// `restart_interval == 0` branch never sets `todo = 0` (the scan loop
+    /// uses `0x7fff_ffff` as the sentinel), so the one corner case where
+    /// the two formulations could disagree — `todo == 0`, no marker, no
+    /// interval — is unreachable.
+    pub(crate) fn handle_rst_main_with_status(
+        &mut self,
+        stream: &mut BitStream,
+    ) -> Result<bool, DecodeErrors> {
+        let was_due = self.todo == 0;
+        let handled_restart = self.handle_rst_main_inner(stream)?;
+        Ok(was_due && handled_restart)
+    }
+    /// Whether coefficients the scans left out are estimated from the DC
+    /// coefficients around each block.
+    pub(crate) fn progressive_smoothing_enabled(&self) -> bool {
+        self.components.iter().all(|component| {
+            component.progressive_bits[0] >= 0
+                && SMOOTHING_COEFFICIENTS
+                    .iter()
+                    .all(|&index| component.quantization_table[index] != 0)
+        }) && self.components.iter().any(|component| {
+            component.progressive_bits[1..10]
+                .iter()
+                .any(|&bits| bits != 0)
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::needless_range_loop, clippy::cast_sign_loss)]
     fn finish_progressive_decoding(
         &mut self,
-        block: &[Vec<i16>; MAX_COMPONENTS],
-        pixels: &mut Sink<'_>,
+        block: &[ProgressiveCoefficients; MAX_COMPONENTS],
+        output: &mut McuDecodeOutput<'_, '_>,
+        upsampler_scratch_space: &mut Vec<i16>,
     ) -> Result<(), DecodeErrors> {
-        let mut f = self.finish_begin();
-        let mcu_height = f.mcu_height;
-
-        // dequantize, idct and color convert.
-        for i in 0..mcu_height {
-            // step is the number of pixels this iteration wil be handling
-            // Given by the number of mcu's height and the length of the component block
-            // Since the component block contains the whole channel as raw pixels
-            // we this evenly divides the pixels into MCU blocks
-            //
-            // For interleaved images, this gives us the exact pixels comprising a whole MCU
-            // block
-            let rows: [&[i16]; MAX_COMPONENTS] = core::array::from_fn(|position| {
-                let step = block[position].len() / mcu_height;
-                // where we will be reading our pixels from.
-                let start = i * step;
-                &block[position][start..start + step]
-            });
-            self.finish_row(i, &rows, &mut f, pixels)?;
+        // Raw output must not publish never-seen channels as neutral ones,
+        // even at final EOF. Preserve the packed decoder's legacy best-effort
+        // handling of malformed progressive scans.
+        if output.is_raw()
+            && self
+                .components
+                .iter()
+                .any(|component| !component.progressive_dc_seen)
+        {
+            return Err(DecodeErrors::ExhaustedData);
         }
-
-        debug!("Finished decoding image");
-
-        Ok(())
-    }
-
-    /// Set up the transform and colour conversion of MCU rows.
-    pub(crate) fn finish_begin(&mut self) -> FinishState {
+        // Rendering replaces the caller's output row by row. Until every row
+        // succeeds, the buffer may contain a mix of preview generations and
+        // must not be advertised as a displayable progressive frame.
+        self.progressive_displayed_scans = 0;
+        self.progressive_render_incomplete = true;
         // This function is complicated because we need to replicate
         // the function in mcu.rs
         //
@@ -652,89 +1307,139 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
         // Size of our output image(width*height)
         let is_hv = usize::from(self.is_interleaved);
-        // The widest component: the first need not be the full-size one
-        // (e.g. 1x1, 2x2, 1x1 sampling).
         let upsampler_scratch_size = is_hv
-            * self
-                .components
-                .iter()
-                .map(|c| c.width_stride)
-                .max()
-                .unwrap_or(0);
+            .checked_mul(
+                self.components
+                    .iter()
+                    .map(|x| x.width_stride)
+                    .max()
+                    .unwrap_or(0),
+            )
+            .and_then(|len| len.checked_mul(8))
+            .ok_or(DecodeErrors::FormatStatic(
+                "Upsampler scratch buffer size overflow",
+            ))?;
         let width = usize::from(self.info.width);
         let padded_width = calculate_padded_width(width, self.info.sample_ratio);
 
-        let upsampler_scratch_space = crate::worker::Scratch::new(upsampler_scratch_size);
-        let tmp = [0_i32; DCT_BLOCK];
+        try_resize_preserving(
+            upsampler_scratch_space,
+            upsampler_scratch_size,
+            0,
+            "Could not allocate upsampler scratch buffer",
+        )?;
+        let mut tmp = [0_i32; DCT_BLOCK];
 
-        self.set_fused(width, padded_width, true);
-        let (fused_u8, simd) = (self.fused_u8, self.simd);
-        let luma_up = self.luma_needs_upsample();
+        let raw_mode = output.wants_planes();
+        let smoothing_enabled = self.progressive_smoothing_enabled();
+        let mut bands = self.bands.take();
+
+        let luma_from_all = self.luma_from_all();
         for (pos, comp) in self.components.iter_mut().enumerate() {
             // Allocate only needed components.
             //
             // For special colorspaces i.e YCCK and CMYK, just allocate all of the needed
             // components.
-            if min(
-                self.options.jpeg_get_out_colorspace().num_components() - 1,
-                pos,
-            ) == pos
+            //
+            // Raw output needs every component regardless of output colorspace.
+            if raw_mode
+                || min(
+                    self.options.jpeg_get_out_colorspace().num_components() - 1,
+                    pos,
+                ) == pos
+                || luma_from_all
                 || self.input_colorspace == ColorSpace::YCCK
                 || self.input_colorspace == ColorSpace::CMYK
-                || luma_up
             {
                 // allocate enough space to hold a whole MCU width
                 // this means we should take into account sampling ratios
                 // `*8` is because each MCU spans 8 widths.
-                let len = comp.width_stride * comp.vertical_sample * 8;
+                let len = comp
+                    .width_stride
+                    .checked_mul(comp.vertical_sample)
+                    .and_then(|len| len.checked_mul(8))
+                    .ok_or(DecodeErrors::FormatStatic(
+                        "MCU raw coefficient buffer size overflow",
+                    ))?;
 
                 comp.needed = true;
-                if fused_u8 {
-                    comp.raw_u8 = vec![0; len];
-                } else {
-                    comp.raw_coeff = vec![0; len];
+                if comp.raw_coeff.len() != len {
+                    try_resize_preserving(
+                        &mut comp.raw_coeff,
+                        len,
+                        0,
+                        "Could not allocate MCU raw coefficient buffer",
+                    )?;
                 }
             } else {
                 comp.needed = false;
             }
         }
 
-        FinishState {
-            mcu_height,
-            width,
-            padded_width,
-            scratch: upsampler_scratch_space,
-            tmp,
-            fused_u8,
-            simd,
-            pixels_written: 0,
-        }
-    }
+        let mut pixels_written = 0;
+        let stripe_start = output.requested_output_stripe().unwrap_or(0);
+        let stripe_end = if output.requested_output_stripe().is_some() {
+            core::cmp::min(stripe_start + 1, mcu_height)
+        } else {
+            mcu_height
+        };
 
-    /// Dequantize, transform and colour convert MCU row `i`, whose
-    /// coefficients for each component are `rows`.
-    #[allow(clippy::needless_range_loop, clippy::cast_sign_loss)]
-    #[cfg_attr(
-        not(any(target_arch = "aarch64", target_arch = "x86_64")),
-        allow(unused_variables)
-    )]
-    pub(crate) fn finish_row(
-        &mut self,
-        i: usize,
-        rows: &[&[i16]; MAX_COMPONENTS],
-        f: &mut FinishState,
-        pixels: &mut Sink<'_>,
-    ) -> Result<(), DecodeErrors> {
-        let (fused_u8, simd) = (f.fused_u8, f.simd);
-        let mut tmp = f.tmp;
-        {
+        // dequantize, idct and color convert.
+        let mut cancel = self.cancel_debounced(self.mcu_x);
+        for i in stripe_start..stripe_end {
+            if cancel.is_cancelled() {
+                return Err(DecodeErrors::Cancelled);
+            }
+            if let Some(bands) = bands.as_deref_mut() {
+                self.decode_band(bands, i)?;
+            }
             'component: for (position, component) in &mut self.components.iter_mut().enumerate() {
                 if !component.needed {
                     continue 'component;
                 }
+                // In bands, `block` holds only the DC coefficients, and only
+                // when smoothing reads them.
+                let coefficients = match bands.as_deref() {
+                    Some(bands) => bands.row(position),
+                    None => &block[position],
+                };
                 let qt_table = &component.quantization_table;
+                let smoothing = smoothing_enabled.then(|| ProgressiveSmoothing {
+                    blocks: &block[position],
+                    unit: block[position].unit(),
+                    stride: component.width_stride / 8,
+                    width: (width * component.horizontal_sample).div_ceil(self.h_max * 8),
+                    height: (usize::from(self.info.height) * component.vertical_sample)
+                        .div_ceil(self.v_max * 8),
+                    vertical_sample: component.vertical_sample,
+                    imcu_rows: mcu_height,
+                    bits: if i > self.progressive_last_good_row {
+                        if self.progressive_smoothing_first_scan {
+                            &[-1; 10]
+                        } else {
+                            &component.progressive_previous_bits
+                        }
+                    } else {
+                        &component.progressive_bits[..10]
+                    },
+                    quantization: qt_table,
+                });
 
-                let slice = rows[position];
+                // step is the number of pixels this iteration wil be handling
+                // Given by the number of mcu's height and the length of the component block
+                // Since the component block contains the whole channel as raw pixels
+                // we this evenly divides the pixels into MCU blocks
+                //
+                // For interleaved images, this gives us the exact pixels comprising a whole MCU
+                // block
+                //
+                let step = component.width_stride * component.vertical_sample * 8;
+                // where we will be reading our pixels from.
+                let start = if bands.is_some() { 0 } else { i * step };
+
+                let slice = coefficients
+                    .get(start..start + step)
+                    .ok_or(DecodeErrors::FormatStatic("Component buffer too small"))?;
 
                 let temp_channel = &mut component.raw_coeff;
 
@@ -743,6 +1448,22 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 // Given to us by component.x
                 // iterate per effective pixels.
                 let mcu_x = component.width_stride / 8;
+
+                if let McuDecodeOutput::Scaled(scaled) = output {
+                    render_progressive_scaled_component(
+                        scaled,
+                        position,
+                        i,
+                        component.vertical_sample,
+                        mcu_x,
+                        slice,
+                        Some(&coefficients.nonzero),
+                        qt_table,
+                        smoothing.as_ref(),
+                        &mut tmp,
+                    )?;
+                    continue;
+                }
 
                 // iterate per every vertical sample.
                 for k in 0..component.vertical_sample {
@@ -758,55 +1479,21 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                 "Invalid slice , would panic, invalid image",
                             ));
                         };
-                        // The block's coefficients pick the transform: DC only,
-                        // top-left 4x4 (zigzag 0..=9), or full; each reads only
-                        // the coefficients it needs.
-                        let class = class_from_coeffs(qt_slice);
-                        let pos = component.idct_pos;
-                        component.idct_pos += 8;
-                        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-                        if fused_u8 {
-                            let sl = &mut component.raw_u8[pos..];
-                            let stride = component.width_stride;
-                            if class == 0 {
-                                idct_dc_only(
-                                    i32::from(qt_slice[0]).wrapping_mul(qt_table[0]),
-                                    sl,
-                                    stride,
-                                );
-                            } else {
-                                dequant_class(class, qt_slice, qt_table, &mut tmp);
-                                // SAFETY: `fused_u8` implies a supported `simd` tier.
-                                unsafe {
-                                    crate::idct::idct_u8(simd, class == 1, &mut tmp, sl, stride)
-                                };
-                            }
-                            continue;
+                        // dequantize
+                        for ((x, out), qt_val) in
+                            qt_slice.iter().zip(tmp.iter_mut()).zip(qt_table.iter())
+                        {
+                            *out = i32::from(*x) * qt_val;
+                        }
+                        if let Some(smoothing) = &smoothing {
+                            smoothing.apply(j, i * component.vertical_sample + k, &mut tmp);
                         }
                         // determine where to write.
-                        let sl = &mut temp_channel[pos..];
+                        let sl = &mut temp_channel[component.idct_pos..];
 
-                        if class == 0 {
-                            let dc = i32::from(qt_slice[0]).wrapping_mul(qt_table[0]);
-                            idct_dc_only(dc, sl, component.width_stride);
-                        } else if class == 1 {
-                            for r in 0..4 {
-                                for c in 0..4 {
-                                    tmp[r * 8 + c] =
-                                        i32::from(qt_slice[r * 8 + c]) * qt_table[r * 8 + c];
-                                }
-                            }
-                            (self.idct_4x4_func)(&mut tmp, sl, component.width_stride);
-                        } else {
-                            // dequantize
-                            for ((x, out), qt_val) in
-                                qt_slice.iter().zip(tmp.iter_mut()).zip(qt_table.iter())
-                            {
-                                *out = i32::from(*x) * qt_val;
-                            }
-                            // tmp now contains a dequantized block so idct it
-                            (self.idct_func)(&mut tmp, sl, component.width_stride);
-                        }
+                        component.idct_pos += 8;
+                        // tmp now contains a dequantized block so idct it
+                        (self.idct_func)(&mut tmp, sl, component.width_stride);
                     }
                     // after every write of 8, skip 7 since idct write stride wise 8 times.
                     //
@@ -818,20 +1505,63 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 }
                 component.idct_pos = 0;
             }
-        }
-        f.tmp = tmp;
 
-        // process that width up until it's impossible
-        self.post_process_into(
-            pixels,
-            i,
-            f.mcu_height,
-            f.width,
-            f.padded_width,
-            &mut f.pixels_written,
-            &mut f.scratch,
-        )
+            // process that width up until it's impossible
+            match output {
+                McuDecodeOutput::Scaled(_) => {}
+                McuDecodeOutput::Pixels(pixels) => self.post_process_into(
+                    pixels,
+                    i,
+                    mcu_height,
+                    width,
+                    padded_width,
+                    &mut pixels_written,
+                    upsampler_scratch_space,
+                )?,
+                McuDecodeOutput::RawPlanes(raw_planes) => {
+                    self.copy_raw_planes_for_mcu_stripe(i, raw_planes)?;
+                }
+                McuDecodeOutput::Scanlines(scanlines) => {
+                    let mut stripe_written = 0;
+                    self.post_process(
+                        scanlines.pixels,
+                        scanlines.stride,
+                        i,
+                        mcu_height,
+                        width,
+                        padded_width,
+                        &mut stripe_written,
+                        upsampler_scratch_space,
+                    )?;
+                    scanlines.rows_written = stripe_written / scanlines.stride;
+                }
+            }
+        }
+
+        if let Some(bands) = bands {
+            self.end_bands(bands)?;
+        }
+        output.mark_source_complete();
+
+        trace!("Finished decoding image");
+
+        self.progressive_render_incomplete = false;
+
+        return Ok(());
     }
+
+    pub(crate) fn render_buffered_progressive_stripe(
+        &mut self,
+        output: &mut McuDecodeOutput<'_, '_>,
+    ) -> Result<(), DecodeErrors> {
+        let block = core::mem::take(&mut self.progressive_mcus_buffer);
+        let mut upsampler_scratch = core::mem::take(&mut self.upsampler_scratch);
+        let result = self.finish_progressive_decoding(&block, output, &mut upsampler_scratch);
+        self.progressive_mcus_buffer = block;
+        self.upsampler_scratch = upsampler_scratch;
+        result
+    }
+
     pub(crate) fn reset_params(&mut self) {
         /*
         Apparently, grayscale images which can be down sampled exists, which is weird in the sense
@@ -843,82 +1573,13 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         */
         self.h_max = 1;
         self.v_max = 1;
+        self.mcu_width = 8;
+        self.mcu_height = 8;
         self.info.sample_ratio = SampleRatios::None;
         self.is_interleaved = false;
         self.components[0].vertical_sample = 1;
         self.components[0].width_stride = (self.info.width as usize).div_ceil(8) * 8;
         self.components[0].horizontal_sample = 1;
-    }
-}
-
-/// What `finish_begin` sets up for `finish_row`.
-pub(crate) struct FinishState {
-    pub(crate) mcu_height: usize,
-    width: usize,
-    padded_width: usize,
-    scratch: crate::worker::Scratch,
-    tmp: [i32; DCT_BLOCK],
-    fused_u8: bool,
-    simd: u8,
-    pixels_written: usize,
-}
-
-/// Where a progressive scan's coefficients are kept: the whole planes, or
-/// (`mcu_prog_band`) what a later scan's parse depends on.
-pub(crate) trait ProgStore {
-    /// `nz_from_block` of component `k`'s block at `start`, 0 when there is
-    /// no block there.
-    fn nz(&self, k: usize, start: usize) -> u64;
-    /// Run `f` on component `k`'s block at `start`, None when there is no
-    /// block there. `dc_only`: `f` changes only coefficient 0.
-    fn block<R>(
-        &mut self,
-        k: usize,
-        start: usize,
-        dc_only: bool,
-        f: impl FnOnce(&mut [i16; 64]) -> R,
-    ) -> Option<R>;
-    /// Run `f` on coefficient `position` (a block's first) of component
-    /// `k`, None when there is none.
-    fn dc<R>(&mut self, k: usize, position: usize, f: impl FnOnce(&mut i16) -> R) -> Option<R>;
-    /// A scan's entropy data starts: its parameters are set and its bit
-    /// reader and predictions are reset.
-    fn scan_start<T: ZByteReaderTrait>(
-        &mut self,
-        _d: &mut JpegDecoder<T>,
-        _stream: &BitStream,
-    ) -> Result<(), DecodeErrors> {
-        Ok(())
-    }
-}
-
-impl ProgStore for [Vec<i16>; MAX_COMPONENTS] {
-    #[inline(always)]
-    fn nz(&self, k: usize, start: usize) -> u64 {
-        match self[k].get(start..start + 64) {
-            Some(b) => crate::bitstream::nz_from_block(b.try_into().unwrap()),
-            None => 0,
-        }
-    }
-    #[inline(always)]
-    fn block<R>(
-        &mut self,
-        k: usize,
-        start: usize,
-        _dc_only: bool,
-        f: impl FnOnce(&mut [i16; 64]) -> R,
-    ) -> Option<R> {
-        let data: &mut [i16; 64] = self
-            .get_mut(k)
-            .unwrap()
-            .get_mut(start..start + 64)?
-            .try_into()
-            .unwrap();
-        Some(f(data))
-    }
-    #[inline(always)]
-    fn dc<R>(&mut self, k: usize, position: usize, f: impl FnOnce(&mut i16) -> R) -> Option<R> {
-        self[k].get_mut(position).map(f)
     }
 }
 
@@ -932,8 +1593,7 @@ pub fn get_marker<T>(
 where
     T: ZByteReaderTrait,
 {
-    if let Some(marker) = stream.marker {
-        stream.marker = None;
+    if let Some(marker) = stream.marker().take() {
         return Ok(marker);
     }
 
@@ -955,66 +1615,929 @@ where
             }
         }
     }
-    Err(DecodeErrors::ExhaustedData)
-}
-
-/// The transform of a block whose AC coefficients are all zero, as the full
-/// transforms compute it: `(dc + 4 + 1024) >> 3` clamped, on all 64 pixels.
-#[inline(always)]
-#[allow(clippy::cast_possible_truncation)]
-fn idct_dc_only<T: crate::sample::Sample>(dc: i32, out: &mut [T], stride: usize) {
-    let v = T::from_clamped((dc.wrapping_add(4).wrapping_add(1024) >> 3).clamp(0, 255) as i16);
-    let mut pos = 0;
-    for _ in 0..8 {
-        let mut tmp = [T::default(); 8];
-        out.get_mut(pos..pos + 8).unwrap_or(&mut tmp).fill(v);
-        pos += stride;
-    }
-}
-
-/// Transform class of a natural-order block from its coefficients: 0 when
-/// every AC coefficient is zero, 1 when all nonzero ones lie in the top-left
-/// 4x4, else 2.
-#[inline(always)]
-fn class_from_coeffs(q: &[i16]) -> u8 {
-    let q: &[i16; 64] = q.try_into().unwrap();
-    let w = {
-        let p = q.as_ptr().cast::<u64>();
-        // SAFETY: 16 unaligned u64 reads inside the 128-byte block.
-        move |i: usize| unsafe { p.add(i).read_unaligned() }
-    };
-    let outside =
-        w(1) | w(3) | w(5) | w(7) | (w(8) | w(9) | w(10) | w(11)) | (w(12) | w(13) | w(14) | w(15));
-    let inside = (w(0) & !0xFFFF_u64.to_le()) | w(2) | w(4) | w(6);
-    if outside != 0 {
-        2
-    } else if inside != 0 {
-        1
-    } else {
-        0
-    }
-}
-
-/// Dequantize what the transform of `class` reads into `tmp`.
-#[inline(always)]
-fn dequant_class(class: u8, qt_slice: &[i16], qt_table: &[i32; 64], tmp: &mut [i32; 64]) {
-    if class == 1 {
-        for r in 0..4 {
-            for c in 0..4 {
-                tmp[r * 8 + c] = i32::from(qt_slice[r * 8 + c]) * qt_table[r * 8 + c];
-            }
-        }
-    } else if class == 2 {
-        for ((x, out), qt_val) in qt_slice.iter().zip(tmp.iter_mut()).zip(qt_table.iter()) {
-            *out = i32::from(*x) * qt_val;
-        }
-    }
+    return Err(DecodeErrors::ExhaustedData);
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::JpegDecoder;
+    use core::cell::{Cell, RefCell};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::io::{self, BufRead, Read, Seek, SeekFrom};
+
     use crate::bytestream::ZCursor;
+    use crate::options::DecoderOptions;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use crate::JpegDecoder;
+    use crate::smoothing::ProgressiveSmoothing;
+
+    const DC_ONLY_SMOOTHING_HASH: u64 = 0xa007_fba6_4972_7faa;
+
+    struct GrowingInput {
+        data: Vec<u8>,
+        visible: Rc<Cell<usize>>,
+        position: usize,
+        read_position: Arc<AtomicUsize>,
+        absolute_seeks: Rc<RefCell<Vec<usize>>>,
+    }
+
+    impl GrowingInput {
+        fn new(data: Vec<u8>, visible: Rc<Cell<usize>>) -> Self {
+            Self {
+                data,
+                visible,
+                position: 0,
+                read_position: Arc::new(AtomicUsize::new(0)),
+                absolute_seeks: Rc::new(RefCell::new(Vec::new())),
+            }
+        }
+    }
+
+    impl Read for GrowingInput {
+        fn read(&mut self, destination: &mut [u8]) -> io::Result<usize> {
+            let source = self.fill_buf()?;
+            let len = source.len().min(destination.len());
+            destination[..len].copy_from_slice(&source[..len]);
+            self.consume(len);
+            Ok(len)
+        }
+    }
+
+    impl BufRead for GrowingInput {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            let end = self.visible.get().min(self.data.len());
+            Ok(&self.data[self.position.min(end)..end])
+        }
+
+        fn consume(&mut self, count: usize) {
+            self.position += count;
+            self.read_position.store(self.position, Ordering::Relaxed);
+        }
+    }
+
+    impl Seek for GrowingInput {
+        fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+            let (base, offset) = match from {
+                SeekFrom::Start(position) => (
+                    i64::try_from(position)
+                        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?,
+                    0,
+                ),
+                SeekFrom::End(offset) => (
+                    i64::try_from(self.visible.get())
+                        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?,
+                    offset,
+                ),
+                SeekFrom::Current(offset) => (
+                    i64::try_from(self.position)
+                        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?,
+                    offset,
+                ),
+            };
+            let position = base
+                .checked_add(offset)
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+            self.position = usize::try_from(position)
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            self.read_position.store(self.position, Ordering::Relaxed);
+            if matches!(from, SeekFrom::Start(_)) {
+                self.absolute_seeks.borrow_mut().push(self.position);
+            }
+            Ok(self.position as u64)
+        }
+    }
+
+    fn smoothing_jpeg(complete_ac: bool) -> Vec<u8> {
+        let mut data = vec![0xFF, 0xD8, 0xFF, 0xDB, 0, 67, 0];
+        data.extend_from_slice(&[1; 64]);
+        data.extend_from_slice(&[
+            0xFF, 0xC2, 0, 11, 8, 0, 19, 0, 22, 1, 1, 0x11, 0, 0xFF, 0xC4, 0, 30, 0,
+        ]);
+        data.extend_from_slice(&[0, 0, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        data.extend(0..11);
+        data.extend_from_slice(&[
+            0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 0, 0,
+            // DC coefficients: -512, -256, 0, -256, 0, 256, 0, 256, 512.
+            167, 254, 96, 19, 0, 151, 252, 192, 38, 1, 47, 249, 128, 76, 3,
+        ]);
+        if complete_ac {
+            data.extend_from_slice(&[0xFF, 0xC4, 0, 20, 0x10]);
+            data.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            data.extend_from_slice(&[0xFF, 0xDA, 0, 8, 1, 1, 0, 1, 63, 0, 0, 0x7F, 0xFF, 0xD9]);
+        }
+        data
+    }
+
+    fn noninterleaved_dc_jpeg(channels: u8, truncated_scan: bool, eoi: bool) -> Vec<u8> {
+        let mut data = vec![0xFF, 0xD8, 0xFF, 0xDB, 0, 67, 0];
+        data.extend_from_slice(&[1; 64]);
+        data.extend_from_slice(&[
+            0xFF, 0xC2, 0, 17, 8, 0, 8, 0, 8, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 0xFF, 0xC4, 0,
+            20, 0,
+        ]);
+        data.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8]);
+        for component in 1..=channels {
+            data.extend_from_slice(&[0xFF, 0xDA, 0, 8, 1, component, 0, 0, 0, 0, 0x40]);
+            if component != channels || !truncated_scan {
+                data.push(0x7F);
+            }
+        }
+        if eoi {
+            data.extend_from_slice(&[0xFF, 0xD9]);
+        }
+        data
+    }
+
+    #[test]
+    fn progressive_raw_rejects_empty_or_incomplete_component_dc() {
+        for bytes in 0..=1 {
+            for eoi in [false, true] {
+                let mut data = noninterleaved_dc_jpeg(3, false, false);
+                let last_sos = data
+                    .windows(2)
+                    .rposition(|marker| marker == [0xFF, 0xDA])
+                    .unwrap();
+                data.truncate(last_sos + 10 + bytes); // Single-component SOS, then entropy.
+                if eoi {
+                    data.extend_from_slice(&[0xFF, 0xD9]);
+                }
+                for api in 0..3 {
+                    for retry in [false, true] {
+                        let options = DecoderOptions::default().set_strict_mode(false);
+                        let mut decoder =
+                            JpegDecoder::new_with_options(ZCursor::new(&data), options);
+                        decoder.decode_headers().unwrap();
+                        let mut raw = decoder.raw_output();
+                        let mut planes = [[0xA5; 64]; 3];
+                        if retry {
+                            let [y, u, v] = &mut planes;
+                            let suspended = match api {
+                                0 => raw.decode_next_imcu_row(&mut [y, u, v], &[8; 3]).map(
+                                    |status| {
+                                        matches!(status, crate::RawImcuRowStatus::NeedMoreInput)
+                                    },
+                                ),
+                                1 => raw.decode_into_planes(&mut [y, u, v]).map(|_| false),
+                                _ => raw
+                                    .decode_into_planes_strided(&mut [y, u, v], &[8; 3])
+                                    .map(|_| false),
+                            };
+                            assert!(
+                                matches!(suspended, Ok(true))
+                                    || matches!(suspended, Err(ref error) if error.is_recoverable_eof())
+                            );
+                            assert_eq!(planes, [[0xA5; 64]; 3]);
+                        }
+                        raw.set_input_complete();
+                        let [y, u, v] = &mut planes;
+                        let result = match api {
+                            0 => raw
+                                .decode_next_imcu_row(&mut [y, u, v], &[8; 3])
+                                .map(|_| ()),
+                            1 => raw.decode_into_planes(&mut [y, u, v]),
+                            _ => raw.decode_into_planes_strided(&mut [y, u, v], &[8; 3]),
+                        };
+                        assert!(
+                            result.unwrap_err().is_recoverable_eof(),
+                            "bytes={bytes}, eoi={eoi}, api={api}, retry={retry}"
+                        );
+                        assert_eq!(planes, [[0xA5; 64]; 3]);
+                    }
+                }
+            }
+        }
+    }
+
+    fn assert_final_raw_replay(strided: bool) {
+        let data = smoothing_jpeg(false);
+        let options = DecoderOptions::default().set_strict_mode(false);
+        let mut decoder = JpegDecoder::new_with_options(ZCursor::new(&data), options);
+        decoder.decode_headers().unwrap();
+        let mut raw = decoder.raw_output();
+        let layout = raw.layout().unwrap();
+        let count = raw.num_components().unwrap();
+        let strides: Vec<_> = layout[..count].iter().map(|plane| plane.stride).collect();
+        let mut buffers: Vec<_> = layout[..count]
+            .iter()
+            .map(|plane| vec![0xA5; plane.byte_size])
+            .collect();
+        raw.set_input_complete();
+        {
+            let mut planes: Vec<_> = buffers.iter_mut().map(Vec::as_mut_slice).collect();
+            if strided {
+                raw.decode_into_planes_strided(&mut planes, &strides)
+                    .unwrap();
+            } else {
+                raw.decode_into_planes(&mut planes).unwrap();
+            }
+        }
+        let expected = buffers.clone();
+        raw.set_input_complete();
+        let mut short = [0xA5; 1];
+        assert!(
+            if strided {
+                raw.decode_into_planes_strided(&mut [&mut short], &strides)
+            } else {
+                raw.decode_into_planes(&mut [&mut short])
+            }
+            .is_err()
+        );
+        assert_eq!(short, [0xA5; 1]);
+
+        for reassert in [false, true] {
+            buffers.iter_mut().for_each(|plane| plane.fill(0xA5));
+            if reassert {
+                raw.set_input_complete();
+            }
+            let result = {
+                let mut planes: Vec<_> = buffers.iter_mut().map(Vec::as_mut_slice).collect();
+                if strided {
+                    raw.decode_into_planes_strided(&mut planes, &strides)
+                } else {
+                    raw.decode_into_planes(&mut planes)
+                }
+            };
+            assert!(
+                result.is_ok(),
+                "same-session final replay failed: {result:?}"
+            );
+            assert_eq!(buffers, expected);
+        }
+        drop(raw);
+        buffers.iter_mut().for_each(|plane| plane.fill(0xA5));
+        let mut raw = decoder.raw_output();
+        let mut planes: Vec<_> = buffers.iter_mut().map(Vec::as_mut_slice).collect();
+        assert!(
+            raw.decode_into_planes(&mut planes)
+                .unwrap_err()
+                .is_recoverable_eof()
+        );
+        assert!(
+            buffers
+                .iter()
+                .all(|plane| plane.iter().all(|&sample| sample == 0xA5))
+        );
+    }
+
+    #[test]
+    fn final_raw_input_survives_plain_replay() {
+        assert_final_raw_replay(false);
+    }
+
+    #[test]
+    fn final_raw_input_survives_strided_replay() {
+        assert_final_raw_replay(true);
+    }
+
+    #[test]
+    fn progressive_raw_rejects_partial_interleaved_dc() {
+        use crate::RawImcuRowStatus;
+
+        for bytes in 0..=4 {
+            for eoi in [false, true] {
+                let mut data = noninterleaved_dc_jpeg(3, false, false);
+                let sos = data.windows(2).position(|m| m == [0xFF, 0xDA]).unwrap();
+                data.truncate(sos);
+                data.extend_from_slice(&[0xFF, 0xDA, 0, 12, 3, 1, 0, 2, 0, 3, 0, 0, 0, 0]);
+                data.extend_from_slice(&[0x40, 0x20, 0x10, 0x1F][..bytes]);
+                if eoi {
+                    data.extend_from_slice(&[0xFF, 0xD9]);
+                }
+                let mut decoder = JpegDecoder::new_with_options(
+                    ZCursor::new(&data),
+                    DecoderOptions::default().set_strict_mode(false),
+                );
+                decoder.decode_headers().unwrap();
+                let mut raw = decoder.raw_output();
+                raw.set_input_complete();
+                let mut planes = [[0xA5; 64]; 3];
+                let [y, u, v] = &mut planes;
+                let result = raw.decode_next_imcu_row(&mut [y, u, v], &[8; 3]);
+                if bytes == 4 {
+                    assert!(matches!(result, Ok(RawImcuRowStatus::RowReady { .. })));
+                    assert_eq!(planes, [[144; 64]; 3]);
+                } else {
+                    assert!(
+                        result.unwrap_err().is_recoverable_eof(),
+                        "bytes={bytes}, eoi={eoi}"
+                    );
+                    assert_eq!(planes, [[0xA5; 64]; 3]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn progressive_raw_accepts_real_zero_dc() {
+        for eoi in [false, true] {
+            let mut data = noninterleaved_dc_jpeg(3, false, false);
+            let dht = data.windows(2).position(|m| m == [0xFF, 0xC4]).unwrap();
+            data[dht + 21] = 0; // DC symbol follows the table selector and sixteen counts.
+            let sos = data.windows(2).position(|m| m == [0xFF, 0xDA]).unwrap();
+            data.truncate(sos);
+            for component in 1..=3 {
+                data.extend_from_slice(&[0xFF, 0xDA, 0, 8, 1, component, 0, 0, 0, 0, 0x7F]);
+            }
+            if eoi {
+                data.extend_from_slice(&[0xFF, 0xD9]);
+            }
+            let mut decoder = JpegDecoder::new_with_options(
+                ZCursor::new(&data),
+                DecoderOptions::default().set_strict_mode(false),
+            );
+            decoder.decode_headers().unwrap();
+            let mut raw = decoder.raw_output();
+            raw.set_input_complete();
+            let mut planes = [[0xA5; 64]; 3];
+            let [y, u, v] = &mut planes;
+            raw.decode_into_planes(&mut [y, u, v]).unwrap();
+            assert_eq!(planes, [[128; 64]; 3]);
+        }
+    }
+
+    #[test]
+    fn final_raw_partial_dc_keeps_only_real_coefficients() {
+        let mut data = noninterleaved_dc_jpeg(3, false, false);
+        let sof = data.windows(2).position(|m| m == [0xFF, 0xC2]).unwrap();
+        data[sof + 8] = 16; // SOF width low byte: two blocks per row.
+        let sos = data.windows(2).position(|m| m == [0xFF, 0xDA]).unwrap();
+        data.truncate(sos);
+        for component in 1..=3 {
+            data.extend_from_slice(&[0xFF, 0xDA, 0, 8, 1, component, 0, 0, 0, 0]);
+            let bytes = if component == 3 { 2 } else { 3 };
+            data.extend_from_slice(&[0x40, 0x20, 0x3F][..bytes]);
+        }
+        let mut decoder = JpegDecoder::new_with_options(
+            ZCursor::new(&data),
+            DecoderOptions::default().set_strict_mode(false),
+        );
+        decoder.decode_headers().unwrap();
+        let mut planes = [[0xA5; 21 * 8]; 3];
+        {
+            let mut raw = decoder.raw_output();
+            raw.set_input_complete();
+            let [y, u, v] = &mut planes;
+            raw.decode_into_planes_strided(&mut [y, u, v], &[21; 3])
+                .unwrap();
+        }
+        // libjpeg-turbo afad69da, JDCT_ISLOW + block smoothing, using a
+        // complete DC-only control with coefficients [128,256], [128,256], [128,0].
+        for (plane, expected) in planes.iter().zip([
+            0x1c5b_fa61_a2d4_7385,
+            0x1c5b_fa61_a2d4_7385,
+            0x0715_bc2b_821e_5d7d,
+        ]) {
+            assert_eq!(logical_plane_hash(plane, 21, 16), expected);
+            assert!(plane.chunks_exact(21).all(|row| row[16..] == [0xA5; 5]));
+        }
+        assert!(
+            decoder
+                .components
+                .iter()
+                .all(|component| component.progressive_dc_seen)
+        );
+        assert_eq!(decoder.progressive_mcus_buffer[2][0], 128);
+        assert_eq!(decoder.progressive_mcus_buffer[2][64], 0);
+    }
+
+    #[test]
+    fn progressive_raw_dc_presence_rolls_back_at_recoverable_eof() {
+        let data = smoothing_jpeg(false);
+        let mut decoder = JpegDecoder::new_with_options(
+            ZCursor::new(&data),
+            DecoderOptions::default().set_strict_mode(false),
+        );
+        decoder.decode_headers().unwrap();
+        let layout = decoder.raw_output().layout().unwrap();
+        let mut plane = vec![0xA5; layout[0].byte_size];
+        {
+            let mut raw = decoder.raw_output();
+            assert!(
+                raw.decode_into_planes(&mut [&mut plane])
+                    .unwrap_err()
+                    .is_recoverable_eof()
+            );
+        }
+        assert!(!decoder.components[0].progressive_dc_seen);
+        assert!(plane.iter().all(|&sample| sample == 0xA5));
+        {
+            let mut raw = decoder.raw_output();
+            raw.set_input_complete();
+            raw.decode_into_planes(&mut [&mut plane]).unwrap();
+        }
+        assert!(decoder.components[0].progressive_dc_seen);
+        let logical_end = layout[0].stride * layout[0].height;
+        assert_eq!(
+            plane_hash(&plane[..logical_end], layout[0].stride),
+            DC_ONLY_SMOOTHING_HASH
+        );
+        assert!(
+            plane[..logical_end]
+                .chunks_exact(layout[0].stride)
+                .all(|row| row[22..].iter().all(|&sample| sample == 0xA5))
+        );
+        assert!(plane[logical_end..].iter().all(|&sample| sample == 0xA5));
+    }
+
+    #[test]
+    fn progressive_raw_dc_presence_rolls_back_on_cancellation() {
+        use crate::NeverCancel;
+        use crate::errors::DecodeErrors;
+
+        let data = smoothing_jpeg(false);
+        let sos = data.windows(2).position(|m| m == [0xFF, 0xDA]).unwrap();
+        // Three four-bit DC codes plus 10, 9, 9 residual bits form the first row.
+        let first_row_end = sos + 10 + (3_usize * 4 + 10 + 9 + 9).div_ceil(8);
+        let visible = Rc::new(Cell::new(data.len()));
+        let input = GrowingInput::new(data, visible);
+        let read_position = Arc::clone(&input.read_position);
+        let mut decoder =
+            JpegDecoder::new_with_options(input, DecoderOptions::default().set_strict_mode(false));
+        decoder.decode_headers().unwrap();
+        decoder.set_cancel(move || read_position.load(Ordering::Relaxed) >= first_row_end);
+        decoder.set_cancel_interval(1);
+        let layout = decoder.raw_output().layout().unwrap();
+        let mut plane = vec![0xA5; layout[0].byte_size];
+        let result = {
+            let mut raw = decoder.raw_output();
+            raw.set_input_complete();
+            raw.decode_into_planes(&mut [&mut plane])
+        };
+        assert!(matches!(result, Err(DecodeErrors::Cancelled)));
+        assert!(!decoder.progressive_render_incomplete);
+        assert!(
+            decoder.progressive_mcus_buffer[0]
+                .iter()
+                .chain(decoder.progressive_scan_buffer[0].iter())
+                .any(|&value| value != 0)
+        );
+        assert!(!decoder.components[0].progressive_dc_seen);
+        assert!(plane.iter().all(|&sample| sample == 0xA5));
+        decoder.set_cancel(NeverCancel);
+        let mut raw = decoder.raw_output();
+        raw.set_input_complete();
+        raw.decode_into_planes(&mut [&mut plane]).unwrap();
+        let logical_end = layout[0].stride * layout[0].height;
+        assert_eq!(
+            plane_hash(&plane[..logical_end], layout[0].stride),
+            DC_ONLY_SMOOTHING_HASH
+        );
+        assert!(
+            plane[..logical_end]
+                .chunks_exact(layout[0].stride)
+                .all(|row| row[22..].iter().all(|&sample| sample == 0xA5))
+        );
+        assert!(plane[logical_end..].iter().all(|&sample| sample == 0xA5));
+    }
+
+    #[test]
+    fn progressive_dc_presence_restores_before_raw_checkpoint_decode() {
+        use crate::bitstream::BitStream;
+        use crate::errors::DecodeErrors;
+
+        let data = include_bytes!("../tests/generated/progressive_grey_2x2_300x225.jpg").to_vec();
+        let scans: Vec<_> = data
+            .windows(2)
+            .enumerate()
+            .filter_map(|(offset, marker)| (marker == [0xFF, 0xDA]).then_some(offset))
+            .collect();
+        let dc_start = scans[0] + 10;
+        let visible = Rc::new(Cell::new(dc_start + (scans[1] - dc_start) / 2));
+        let input = GrowingInput::new(data, visible);
+        let mut decoder =
+            JpegDecoder::new_with_options(input, DecoderOptions::default().set_strict_mode(false));
+        decoder.set_incremental_mode(true);
+        decoder.decode_headers().unwrap();
+        let mut output = vec![0xA5; decoder.output_buffer_size().unwrap()];
+        assert!(
+            decoder
+                .decode_into(&mut output)
+                .unwrap_err()
+                .is_recoverable_eof()
+        );
+        assert!(output.iter().all(|&sample| sample == 0xA5));
+        let mut checkpoint = decoder.progressive_fine_checkpoint().unwrap().clone();
+        assert!(checkpoint.mcu_row >= super::PROGRESSIVE_CHECKPOINT_ROW_INTERVAL);
+        assert!(checkpoint.dc_seen[0]);
+        assert!(!decoder.components[0].progressive_dc_seen);
+        let mut coefficients = core::mem::take(&mut decoder.progressive_scan_buffer);
+        let expected = coefficients.clone();
+        decoder.set_cancel(|| true);
+        // No new DC is decoded: acceptance must be restored from the checkpoint.
+        for seen in [false, true] {
+            checkpoint.dc_seen[0] = seen;
+            decoder.components[0].progressive_dc_seen = !seen;
+            let mut stream =
+                BitStream::new_progressive(decoder.succ_low, decoder.spec_start, decoder.spec_end);
+            assert!(matches!(
+                decoder.parse_entropy_coded_data(
+                    &mut stream,
+                    &mut coefficients,
+                    Some(&checkpoint),
+                    true,
+                ),
+                Err(DecodeErrors::Cancelled)
+            ));
+            assert_eq!(decoder.components[0].progressive_dc_seen, seen);
+            assert_eq!(coefficients, expected);
+        }
+    }
+
+    #[test]
+    fn progressive_raw_replay_crosses_fine_checkpoint_row_boundary() {
+        let data = include_bytes!("../tests/generated/progressive_grey_2x2_300x225.jpg").to_vec();
+        let scans: Vec<_> = data
+            .windows(2)
+            .enumerate()
+            .filter_map(|(offset, marker)| (marker == [0xFF, 0xDA]).then_some(offset))
+            .collect();
+        let dc_start = scans[0] + 10;
+        let len = data.len();
+        let visible = Rc::new(Cell::new(dc_start + (scans[1] - dc_start) / 2));
+        let input = GrowingInput::new(data, Rc::clone(&visible));
+        let seeks = Rc::clone(&input.absolute_seeks);
+        let mut decoder =
+            JpegDecoder::new_with_options(input, DecoderOptions::default().set_strict_mode(false));
+        decoder.decode_headers().unwrap();
+        let layout = decoder.raw_output().layout().unwrap()[0];
+        assert!(layout.height > super::PROGRESSIVE_CHECKPOINT_ROW_INTERVAL * 8);
+        let stride = layout.width + 5;
+        let mut plane = vec![0xA5; stride * layout.height];
+        {
+            let mut raw = decoder.raw_output();
+            assert!(
+                raw.decode_into_planes_strided(&mut [&mut plane], &[stride])
+                    .unwrap_err()
+                    .is_recoverable_eof()
+            );
+        }
+        assert!(plane.iter().all(|&sample| sample == 0xA5));
+        assert!(
+            decoder.progressive_scan_last_good_row >= super::PROGRESSIVE_CHECKPOINT_ROW_INTERVAL
+        );
+        assert!(decoder.progressive_fine_checkpoint().is_none());
+        seeks.borrow_mut().clear();
+        visible.set(len);
+        decoder
+            .raw_output()
+            .decode_into_planes_strided(&mut [&mut plane], &[stride])
+            .unwrap();
+        assert!(
+            seeks
+                .borrow()
+                .first()
+                .is_some_and(|&position| position <= dc_start)
+        );
+        // libjpeg-turbo, slow integer transform.
+        assert_eq!(
+            logical_plane_hash(&plane, stride, layout.width),
+            0xa5b0_c018_1c16_9615
+        );
+        assert!(
+            plane
+                .chunks_exact(stride)
+                .all(|row| row[layout.width..] == [0xA5; 5])
+        );
+    }
+
+    #[test]
+    fn progressive_raw_output_requires_every_dc_component() {
+        use crate::RawImcuRowStatus;
+
+        // A final source can end mid first DC scan, or after a complete Y-only
+        // scan. Neither may publish absent Cb/Cr planes through raw output.
+        for (truncated_scan, eoi) in [(true, false), (false, false), (false, true)] {
+            let data = noninterleaved_dc_jpeg(1, truncated_scan, eoi);
+            let options = DecoderOptions::default().set_strict_mode(false);
+            let mut decoder = JpegDecoder::new_with_options(ZCursor::new(&data), options);
+            decoder.decode_headers().unwrap();
+            let mut raw = decoder.raw_output();
+            let mut planes = [[0xA5; 64]; 3];
+            let [y, u, v] = &mut planes;
+            assert_eq!(
+                raw.decode_next_imcu_row(&mut [y, u, v], &[8; 3]).unwrap(),
+                RawImcuRowStatus::NeedMoreInput,
+            );
+            raw.set_input_complete();
+            let [y, u, v] = &mut planes;
+            assert!(
+                raw.decode_next_imcu_row(&mut [y, u, v], &[8; 3])
+                    .unwrap_err()
+                    .is_recoverable_eof()
+            );
+            assert_eq!(planes, [[0xA5; 64]; 3]);
+        }
+
+        for (truncated_scan, eoi) in [(false, true), (false, false)] {
+            let data = noninterleaved_dc_jpeg(3, truncated_scan, eoi);
+            let mut decoder = JpegDecoder::new_with_options(
+                ZCursor::new(&data),
+                DecoderOptions::default().set_strict_mode(false),
+            );
+            decoder.decode_headers().unwrap();
+            let mut raw = decoder.raw_output();
+            raw.set_input_complete();
+            let mut planes = [[0xA5; 64]; 3];
+            let [y, u, v] = &mut planes;
+            assert!(matches!(
+                raw.decode_next_imcu_row(&mut [y, u, v], &[8; 3]).unwrap(),
+                RawImcuRowStatus::RowReady {
+                    rows_written: [8, 8, 8, 0]
+                },
+            ));
+            assert_eq!(planes, [[144; 64]; 3]);
+            assert_eq!(
+                raw.decode_next_imcu_row(&mut [&mut [], &mut [], &mut []], &[8; 3])
+                    .unwrap(),
+                RawImcuRowStatus::Complete,
+            );
+        }
+    }
+
+    #[test]
+    fn packed_progressive_dc_eof_preserves_suspension_frontier() {
+        use crate::colorspace::ColorSpace;
+
+        for (truncated, eoi) in [(false, true), (false, false), (true, false)] {
+            let data = noninterleaved_dc_jpeg(3, truncated, eoi);
+            let options = DecoderOptions::default()
+                .set_strict_mode(false)
+                .jpeg_set_out_colorspace(ColorSpace::RGB);
+            let mut decoder = JpegDecoder::new_with_options(ZCursor::new(&data), options);
+            let pixels = decoder.decode().unwrap();
+            assert_eq!(decoder.progressive_mcus_buffer[0][0], 128);
+            assert_eq!(decoder.progressive_mcus_buffer[1][0], 128);
+            assert_eq!(
+                decoder.progressive_mcus_buffer[2][0],
+                if eoi { 128 } else { 0 }
+            );
+            let expected = if eoi {
+                [166, 127, 172]
+            } else {
+                [144, 138, 172]
+            };
+            assert!(pixels.chunks_exact(3).all(|pixel| pixel == expected));
+        }
+    }
+
+    #[test]
+    fn scan_parameters_the_standard_forbids_are_refused() {
+        // Ss 0 with Se 63: DC and AC coefficients in one scan. Then Ss 1 with
+        // Se 0, and a refinement from Ah 3 to Al 1.
+        for parameters in [[0, 63, 0], [1, 0, 0], [0, 0, 0x31]] {
+            let mut data = noninterleaved_dc_jpeg(3, false, true);
+            let sos = data
+                .windows(2)
+                .position(|marker| marker == [0xFF, 0xDA])
+                .unwrap();
+            let at = sos + 5 + usize::from(data[sos + 4]) * 2;
+            data[at..at + 3].copy_from_slice(&parameters);
+            for strict in [false, true] {
+                let options = DecoderOptions::default().set_strict_mode(strict);
+                let mut decoder = JpegDecoder::new_with_options(ZCursor::new(&data), options);
+                assert!(
+                    matches!(decoder.decode(), Err(crate::DecodeErrors::SosError(_))),
+                    "{parameters:?}"
+                );
+            }
+        }
+    }
+
+    fn plane_hash(plane: &[u8], stride: usize) -> u64 {
+        logical_plane_hash(plane, stride, 22)
+    }
+
+    fn logical_plane_hash(plane: &[u8], stride: usize, width: usize) -> u64 {
+        plane
+            .chunks_exact(stride)
+            .flat_map(|row| row[..width].iter())
+            .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+                (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
+            })
+    }
+
+    #[test]
+    fn progressive_raw_smoothing_matches_libjpeg() {
+        // JDCT_ISLOW + do_block_smoothing, including a partial edge block in
+        // both dimensions. The two hashes are native libjpeg raw-plane goldens.
+        for (complete_ac, expected) in [
+            (false, DC_ONLY_SMOOTHING_HASH),
+            (true, 0xd39b_63bf_88b1_b6ed),
+        ] {
+            let data = smoothing_jpeg(complete_ac);
+            for options in [
+                DecoderOptions::default().set_use_unsafe(false),
+                DecoderOptions::default(),
+            ] {
+                let mut decoder = JpegDecoder::new_with_options(
+                    ZCursor::new(&data),
+                    options.set_strict_mode(false),
+                );
+                decoder.decode_headers().unwrap();
+                for _ in 0..2 {
+                    let mut raw = decoder.raw_output();
+                    raw.set_input_complete();
+                    let mut plane = [0xA5; 27 * 19];
+                    raw.decode_into_planes_strided(&mut [&mut plane], &[27])
+                        .unwrap();
+                    assert_eq!(plane_hash(&plane, 27), expected);
+                    for row in plane.chunks_exact(27) {
+                        assert_eq!(&row[22..], &[0xA5; 5]);
+                    }
+                }
+                for coefficients in decoder.progressive_mcus_buffer[0].chunks_exact(64) {
+                    assert!(coefficients[1..].iter().all(|&value| value == 0));
+                }
+                assert_eq!(decoder.components[0].progressive_bits[0], 0);
+                assert!(
+                    decoder.components[0].progressive_bits[1..]
+                        .iter()
+                        .all(|&bits| bits == if complete_ac { 0 } else { -1 })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn progressive_packed_smoothing_matches_libjpeg() {
+        for (complete_ac, expected) in [
+            (false, 0xa007_fba6_4972_7faa),
+            (true, 0xd39b_63bf_88b1_b6ed),
+        ] {
+            let data = smoothing_jpeg(complete_ac);
+            for options in [
+                DecoderOptions::default().set_use_unsafe(false),
+                DecoderOptions::default(),
+            ] {
+                let mut decoder = JpegDecoder::new_with_options(
+                    ZCursor::new(&data),
+                    options
+                        .set_strict_mode(false)
+                        .jpeg_set_out_colorspace(crate::colorspace::ColorSpace::Luma),
+                );
+                let pixels = decoder.decode().unwrap();
+                assert_eq!(pixels.len(), 22 * 19);
+                assert_eq!(plane_hash(&pixels, 22), expected);
+                assert!(
+                    decoder.progressive_mcus_buffer[0]
+                        .chunks_exact(64)
+                        .all(|block| block[1..].iter().all(|&value| value == 0))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reduced_progressive_dc_only_smoothing_matches_libjpeg() {
+        use crate::JpegScale;
+
+        let mut data = smoothing_jpeg(false);
+        // Isolate smoothing from the missing-EOI refill policy.
+        data.extend_from_slice(&[0xFF, 0xD9]);
+        let options = DecoderOptions::default()
+            .set_use_unsafe(false)
+            .set_strict_mode(false)
+            .jpeg_set_out_colorspace(crate::colorspace::ColorSpace::Luma);
+        // libjpeg-turbo afad69da, djpeg -dct int -scale 1/{2,4,8}.
+        for (scale, width, height, hash) in [
+            (JpegScale::Half, 11, 10, 0xe573_aa2a_fec2_1de8),
+            (JpegScale::Quarter, 6, 5, 0x059f_0191_f054_b098),
+            (JpegScale::Eighth, 3, 3, 0xba4d_ad14_3831_6b98),
+        ] {
+            let mut decoder =
+                JpegDecoder::new_with_options(ZCursor::new(&data), options.jpeg_set_scale(scale));
+            let pixels = decoder.decode().unwrap();
+            assert_eq!(decoder.output_dimensions(), Some((width, height)));
+            assert_eq!(pixels.len(), width * height);
+            assert_eq!(logical_plane_hash(&pixels, width, width), hash, "{scale:?}");
+            assert!(
+                decoder.progressive_mcus_buffer[0]
+                    .chunks_exact(64)
+                    .all(|block| block[1..].iter().all(|&value| value == 0))
+            );
+        }
+    }
+
+    #[test]
+    fn smoothing_preserves_known_coefficients_and_precision_bounds() {
+        let mut blocks = [0; 9 * 64];
+        for (block, dc) in [-512, -256, 0, -256, 0, 256, 0, 256, 512]
+            .into_iter()
+            .enumerate()
+        {
+            blocks[block * 64] = dc;
+        }
+        let original = blocks;
+        let quantization = [1; 64];
+        for (bits, expected) in [(0, 0), (2, -3), (-1, -86)] {
+            let mut precision = [2; 10];
+            precision[0] = 0;
+            precision[2] = bits;
+            let smoothing = ProgressiveSmoothing {
+                blocks: &blocks,
+                unit: 64,
+                stride: 3,
+                width: 3,
+                height: 3,
+                vertical_sample: 1,
+                imcu_rows: 3,
+                bits: &precision,
+                quantization: &quantization,
+            };
+            let mut output = [0; 64];
+            output[1] = 7;
+            smoothing.apply(1, 1, &mut output);
+            assert_eq!(output[1], 7);
+            assert_eq!(output[8], expected);
+            assert_eq!(output[0], 0);
+            assert_eq!(&output[24..], &[0; 40]);
+        }
+        assert_eq!(blocks, original);
+    }
+
+    #[test]
+    fn progressive_smoothing_retry_does_not_commit_estimates_or_precision() {
+        let data = smoothing_jpeg(true);
+        let len = data.len();
+        // Leave the AC scan one byte short, so its zero coefficients appear
+        // complete after lookahead but its precision must still be rolled back.
+        let visible = Rc::new(Cell::new(len - 3));
+        let input = GrowingInput::new(data, Rc::clone(&visible));
+        let mut decoder =
+            JpegDecoder::new_with_options(input, DecoderOptions::default().set_strict_mode(false));
+        decoder.decode_headers().unwrap();
+        let mut plane = [0xA5; 27 * 19];
+        {
+            let mut raw = decoder.raw_output();
+            assert!(
+                raw.decode_into_planes_strided(&mut [&mut plane], &[27])
+                    .unwrap_err()
+                    .is_recoverable_eof()
+            );
+        }
+        assert!(plane.iter().all(|&sample| sample == 0xA5));
+        assert_eq!(decoder.components[0].progressive_bits[0], 0);
+        assert!(
+            decoder.components[0].progressive_bits[1..]
+                .iter()
+                .all(|&bits| bits == -1)
+        );
+        visible.set(len);
+        decoder
+            .raw_output()
+            .decode_into_planes_strided(&mut [&mut plane], &[27])
+            .unwrap();
+        assert_eq!(plane_hash(&plane, 27), 0xd39b_63bf_88b1_b6ed);
+        assert_eq!(decoder.components[0].progressive_bits, [0; 64]);
+        for coefficients in decoder.progressive_mcus_buffer[0].chunks_exact(64) {
+            assert!(coefficients[1..].iter().all(|&value| value == 0));
+        }
+
+        // Non-interleaved color DC scans must remain suspended until every
+        // channel is available, then resume normally without a final-EOF hint.
+        let data = noninterleaved_dc_jpeg(3, false, true);
+        let len = data.len();
+        let scans: Vec<_> = data
+            .windows(2)
+            .enumerate()
+            .filter_map(|(offset, bytes)| (bytes == [0xFF, 0xDA]).then_some(offset))
+            .collect();
+        let visible = Rc::new(Cell::new(scans[0] + 11));
+        let input = GrowingInput::new(data, Rc::clone(&visible));
+        let mut decoder =
+            JpegDecoder::new_with_options(input, DecoderOptions::default().set_strict_mode(false));
+        decoder.decode_headers().unwrap();
+        let mut planes = [[0xA5; 64]; 3];
+        for end in [scans[0] + 11, scans[2]] {
+            visible.set(end);
+            let [y, u, v] = &mut planes;
+            assert_eq!(
+                decoder
+                    .raw_output()
+                    .decode_next_imcu_row(&mut [y, u, v], &[8; 3])
+                    .unwrap(),
+                crate::RawImcuRowStatus::NeedMoreInput,
+            );
+            assert_eq!(planes, [[0xA5; 64]; 3]);
+            assert_eq!(decoder.components[2].progressive_bits[0], -1);
+        }
+        visible.set(len);
+        let [y, u, v] = &mut planes;
+        let mut raw = decoder.raw_output();
+        assert!(matches!(
+            raw.decode_next_imcu_row(&mut [y, u, v], &[8; 3]).unwrap(),
+            crate::RawImcuRowStatus::RowReady {
+                rows_written: [8, 8, 8, 0]
+            },
+        ));
+        assert_eq!(planes, [[144; 64]; 3]);
+        assert_eq!(
+            raw.decode_next_imcu_row(&mut [&mut [], &mut [], &mut []], &[8; 3])
+                .unwrap(),
+            crate::RawImcuRowStatus::Complete,
+        );
+    }
 
     #[test]
     fn test_progressive_dri_420_color() {
@@ -1082,7 +2605,7 @@ mod tests {
     }
 
     #[test]
-    fn make_test() {
+    fn unknown_entropy_marker_returns_partial_output() {
         let data = ZCursor::new([
             255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 0, 2, 0, 28, 0, 28, 0, 0, 255, 219, 0,
             67, 0, 40, 28, 30, 20, 30, 25, 40, 35, 33, 35, 45, 43, 40, 48, 60, 100, 65, 60, 55, 55,
@@ -1113,5 +2636,93 @@ mod tests {
         ]);
         let mut decoder = JpegDecoder::new(data);
         decoder.decode().unwrap();
+    }
+
+    #[test]
+    fn progressive_coefficient_count_checks_overflow_and_isize_limit() {
+        assert_eq!(
+            super::progressive_coefficient_count(2, 3, 2, 4).unwrap(),
+            2 * 3 * 2 * 4 * super::DCT_BLOCK
+        );
+        assert!(super::progressive_coefficient_count(usize::MAX, 2, 1, 1).is_err());
+
+        let max_mcus = (isize::MAX as usize) / (super::DCT_BLOCK * core::mem::size_of::<i16>());
+        assert_eq!(
+            super::progressive_coefficient_count(max_mcus, 1, 1, 1).unwrap(),
+            max_mcus * super::DCT_BLOCK
+        );
+        let mut buffer = filled_coefficients();
+        let capacity = buffer.values.capacity();
+        assert!(
+            super::prepare_progressive_coefficients(&mut buffer, max_mcus + 1, 1, 1, 1, true)
+                .is_err()
+        );
+        assert_eq!(buffer, filled_coefficients());
+        assert_eq!(buffer.values.capacity(), capacity);
+    }
+
+    #[test]
+    fn progressive_coefficients_preserve_retries_and_reinitialize_fresh_decode() {
+        let mut buffer = filled_coefficients();
+        let capacity = buffer.values.capacity();
+        super::prepare_progressive_coefficients(&mut buffer, 1, 1, 1, 1, false).unwrap();
+        assert_eq!(buffer, filled_coefficients());
+        assert_eq!(buffer.values.capacity(), capacity);
+
+        super::prepare_progressive_coefficients(&mut buffer, 1, 1, 1, 1, true).unwrap();
+        assert_eq!(buffer.values, [0; super::DCT_BLOCK]);
+        assert_eq!(buffer.nonzero, [0]);
+        assert_eq!(buffer.values.capacity(), capacity);
+
+        buffer = filled_coefficients();
+        super::prepare_progressive_coefficients(&mut buffer, 2, 1, 1, 1, false).unwrap();
+        assert_eq!(buffer.values, [0; 2 * super::DCT_BLOCK]);
+        assert_eq!(buffer.nonzero, [0; 2]);
+        assert!(buffer.values.capacity() >= 2 * super::DCT_BLOCK);
+    }
+
+    fn filled_coefficients() -> super::ProgressiveCoefficients {
+        super::ProgressiveCoefficients {
+            values: vec![7; super::DCT_BLOCK],
+            nonzero: vec![!1],
+            ..super::ProgressiveCoefficients::default()
+        }
+    }
+
+    #[test]
+    fn progressive_nonzero_masks_match_coefficients() {
+        // The odd sizes store more blocks per row than their non-interleaved AC scans code.
+        let images: [&[u8]; 4] = [
+            include_bytes!("../tests/images/progressive_422_65x67.jpg"),
+            include_bytes!("../tests/images/progressive_440_65x65.jpg"),
+            include_bytes!("../tests/images/progressive_444_65x67.jpg"),
+            include_bytes!("../tests/images/progressive_restart_420.jpg"),
+        ];
+        for data in images {
+            // Incremental decoding goes through the scratch buffers, one-shot decoding does not.
+            let [direct, scratch] = [false, true].map(|incremental| {
+                let mut decoder = JpegDecoder::new(ZCursor::new(data));
+                decoder.set_incremental_mode(incremental);
+                decoder.decode().unwrap();
+                decoder.progressive_mcus_buffer
+            });
+            assert_eq!(direct, scratch);
+
+            let mut nonzero_blocks = 0;
+            for component in &direct {
+                assert_eq!(
+                    component.values.len(),
+                    component.nonzero.len() * super::DCT_BLOCK
+                );
+                for (block, &nonzero) in component.values.chunks_exact(64).zip(&component.nonzero) {
+                    let expected = (1..64)
+                        .filter(|&k| block[crate::misc::UN_ZIGZAG[k]] != 0)
+                        .fold(0_u64, |mask, k| mask | 1 << k);
+                    assert_eq!(nonzero, expected);
+                    nonzero_blocks += usize::from(nonzero != 0);
+                }
+            }
+            assert!(nonzero_blocks > 0);
+        }
     }
 }

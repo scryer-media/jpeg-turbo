@@ -17,8 +17,10 @@ use core::ops::{Add, AddAssign, BitOr, BitOrAssign, Mul, MulAssign, Sub};
 
 pub type VecType = int32x4x2_t;
 
+#[inline(always)]
 pub unsafe fn loadu(src: *const i32) -> VecType {
-    unsafe { vld1q_s32_x2(src as *const _) }
+    // SAFETY: the caller gives eight readable numbers.
+    unsafe { vld1q_s32_x2(src.cast()) }
 }
 
 /// An abstraction of an AVX ymm register that
@@ -32,6 +34,7 @@ pub struct YmmRegister {
 impl YmmRegister {
     #[inline]
     pub unsafe fn load(src: *const i32) -> Self {
+        // SAFETY: the caller gives eight readable numbers.
         unsafe { loadu(src).into() }
     }
 
@@ -45,8 +48,11 @@ impl YmmRegister {
         }
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub fn all_zero(self) -> bool {
+        // SAFETY: every AArch64 target this crate builds for has NEON; no memory is
+        // touched.
         unsafe {
             let both = vorrq_s32(self.mm256.0, self.mm256.1);
             let both_unsigned = vreinterpretq_u32_s32(both);
@@ -57,6 +63,8 @@ impl YmmRegister {
     #[inline]
     pub fn const_shl<const N: i32>(self) -> Self {
         // Ensure that we logically shift left
+        // SAFETY: every AArch64 target this crate builds for has NEON; no memory is
+        // touched.
         unsafe {
             let m0 = vreinterpretq_s32_u32(vshlq_n_u32::<N>(vreinterpretq_u32_s32(self.mm256.0)));
             let m1 = vreinterpretq_s32_u32(vshlq_n_u32::<N>(vreinterpretq_u32_s32(self.mm256.1)));
@@ -69,6 +77,8 @@ impl YmmRegister {
 
     #[inline]
     pub fn const_shra<const N: i32>(self) -> Self {
+        // SAFETY: every AArch64 target this crate builds for has NEON; no memory is
+        // touched.
         unsafe {
             let i0 = vshrq_n_s32::<N>(self.mm256.0);
             let i1 = vshrq_n_s32::<N>(self.mm256.1);
@@ -89,6 +99,8 @@ where
     #[inline]
     fn add(self, rhs: T) -> Self::Output {
         let rhs = rhs.into();
+        // SAFETY: every AArch64 target this crate builds for has NEON; no memory is
+        // touched.
         unsafe { self.map2(rhs, |a, b| vaddq_s32(a, b)) }
     }
 }
@@ -102,6 +114,8 @@ where
     #[inline]
     fn sub(self, rhs: T) -> Self::Output {
         let rhs = rhs.into();
+        // SAFETY: every AArch64 target this crate builds for has NEON; no memory is
+        // touched.
         unsafe { self.map2(rhs, |a, b| vsubq_s32(a, b)) }
     }
 }
@@ -126,6 +140,8 @@ where
     #[inline]
     fn mul(self, rhs: T) -> Self::Output {
         let rhs = rhs.into();
+        // SAFETY: every AArch64 target this crate builds for has NEON; no memory is
+        // touched.
         unsafe { self.map2(rhs, |a, b| vmulq_s32(a, b)) }
     }
 }
@@ -150,6 +166,8 @@ where
     #[inline]
     fn bitor(self, rhs: T) -> Self::Output {
         let rhs = rhs.into();
+        // SAFETY: every AArch64 target this crate builds for has NEON; no memory is
+        // touched.
         unsafe { self.map2(rhs, |a, b| vorrq_s32(a, b)) }
     }
 }
@@ -168,6 +186,8 @@ where
 impl From<i32> for YmmRegister {
     #[inline]
     fn from(val: i32) -> Self {
+        // SAFETY: every AArch64 target this crate builds for has NEON; no memory is
+        // touched.
         unsafe {
             let dup = vdupq_n_s32(val);
 
@@ -193,6 +213,7 @@ unsafe fn transpose4(
     v2: &mut int32x4_t,
     v3: &mut int32x4_t,
 ) {
+    // SAFETY: every AArch64 target this crate builds for has NEON; no memory is touched.
     unsafe {
         let w0 = vtrnq_s32(
             vreinterpretq_s32_s64(vtrn1q_s64(
@@ -239,6 +260,7 @@ pub unsafe fn transpose(
     v6: &mut YmmRegister,
     v7: &mut YmmRegister,
 ) {
+    // SAFETY: only registers behind references are read and written; the CPU has NEON.
     unsafe {
         use core::mem::swap;
 
@@ -283,9 +305,12 @@ mod tests {
 
     #[test]
     fn test_transpose() {
+        #[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
         fn get_val(i: usize, j: usize) -> i32 {
             ((i * 8) / (j + 1)) as i32
         }
+        // SAFETY: the arrays and the registers have the same size, which `transmute`
+        // checks, and any bits are a valid number.
         unsafe {
             let mut vals: [i32; 8 * 8] = [0; 8 * 8];
 

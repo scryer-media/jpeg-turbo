@@ -56,8 +56,27 @@ pub enum DecodeErrors {
     /// [`JpegDecoder::set_refuse_truncated`](crate::JpegDecoder::set_refuse_truncated)
     /// is on; otherwise such images decode with the missing part filled.
     Truncated,
+    /// Decoding was cancelled early by the cancel check.
+    ///
+    /// See [`JpegDecoder::set_cancel`](crate::JpegDecoder::set_cancel).
+    Cancelled,
 }
 impl std::error::Error for DecodeErrors {}
+
+impl DecodeErrors {
+    /// Returns `true` when this error indicates the reader ran out of
+    /// data, as opposed to a format or data-corruption error.
+    ///
+    /// Useful for incremental decoding: feed more bytes and retry.
+    #[must_use]
+    pub fn is_recoverable_eof(&self) -> bool {
+        match self {
+            DecodeErrors::ExhaustedData => true,
+            DecodeErrors::IoErrors(io) => io.is_recoverable_eof(),
+            _ => false,
+        }
+    }
+}
 
 impl From<&'static str> for DecodeErrors {
     fn from(data: &'static str) -> Self {
@@ -102,6 +121,7 @@ impl Debug for DecodeErrors {
             ),
             Self::IoErrors(error) => write!(f, "I/O errors {error:?}"),
             Self::Truncated => write!(f, "Image data ends before the last pixel"),
+            Self::Cancelled => write!(f, "Decoding cancelled by the cancel check"),
         }
     }
 }
@@ -125,6 +145,9 @@ pub enum UnsupportedSchemes {
     ProgressiveDctArithmetic,
     /// Lossless ( sequential), arithmetic coding
     LosslessArithmetic,
+    /// A component whose sampling factor does not divide the largest one of
+    /// the frame, so that its samples fall between pixels.
+    FractionalSampling,
 }
 
 impl Debug for UnsupportedSchemes {
@@ -152,6 +175,12 @@ impl Debug for UnsupportedSchemes {
                 write!(
                     f,
                     "The library cannot yet decode images encoded with Progressive DCT Arithmetic scheme"
+                )
+            }
+            Self::FractionalSampling => {
+                write!(
+                    f,
+                    "The library cannot decode images whose component sampling factors do not divide the largest one"
                 )
             }
             Self::LosslessArithmetic => {

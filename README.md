@@ -11,12 +11,15 @@ JPEG images for Rust: a decoder with no dependencies and no C in the build.
   a time.
 - Can refuse a picture whose data ends early, instead of filling the part that
   is missing.
+- Can decode at 1/2, 1/4 or 1/8 of the size, and to the component planes.
 - Reads ICC profiles, Exif, XMP and IPTC data.
 
 It does not write JPEG files. Lossless and arithmetic-coded files are refused
 with an error that says so.
 
-The crate is a fork of `zune-jpeg` and is not related to libjpeg-turbo.
+A complete file decodes to the samples libjpeg-turbo gives with its default
+settings. The crate is a fork of `zune-jpeg`, and is not made by the
+libjpeg-turbo project.
 
 ## Use
 
@@ -84,7 +87,7 @@ lists the `unsafe` code and what checks it.
 ## Processors
 
 The portable Rust code is complete on its own. On x86 and x86-64 there are also
-kernels for SSE2, SSE4.1 and AVX2, and on AArch64 for NEON. They are chosen when
+kernels for AVX2, and on AArch64 for NEON. They are chosen when
 the program runs.
 
 ## Moving from zune-jpeg
@@ -104,7 +107,10 @@ The [changelog](CHANGELOG.md) lists what is different.
 ## Licence
 
 `MIT OR Apache-2.0 OR Zlib`, at your option: [MIT](LICENSE-MIT),
-[Apache-2.0](LICENSE-APACHE), [Zlib](LICENSE-ZLIB).
+[Apache-2.0](LICENSE-APACHE), [Zlib](LICENSE-ZLIB). Three files come from
+libjpeg-turbo and keep its terms, the IJG licence and the zlib licence;
+[COPYRIGHT.md](COPYRIGHT.md) names them. This software is based in part on the
+work of the Independent JPEG Group.
 
 The code comes from [zune-image](https://github.com/etemesi254/zune-image) by
 Caleb Etemesi and contributors. [CONTRIBUTORS.md](CONTRIBUTORS.md) names the

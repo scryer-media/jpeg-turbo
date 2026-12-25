@@ -1,0 +1,362 @@
+/*
+ * Copyright (c) 2026.
+ *
+ * This software is free software;
+ *
+ * You can redistribute it or modify it under terms of the MIT, Apache License or Zlib license
+ */
+
+use jpeg_turbo::ColorSpace;
+use jpeg_turbo::DecodeErrors;
+use jpeg_turbo::DecoderOptions;
+use jpeg_turbo::JpegDecoder;
+use jpeg_turbo::ZCursor;
+
+const FIXTURES: [(&str, &[u8], (usize, usize)); 7] = [
+    (
+        "baseline 4:4:4",
+        include_bytes!("images/tiny_non_interleaved_444.jpg"),
+        (16, 16),
+    ),
+    (
+        "baseline 4:2:2",
+        include_bytes!("images/non_interleaved_422_64x64.jpg"),
+        (64, 64),
+    ),
+    (
+        "baseline 4:2:0",
+        include_bytes!("images/non_interleaved_420_64x64.jpg"),
+        (64, 64),
+    ),
+    (
+        "baseline odd-width SIMD tail",
+        include_bytes!("images/non_interleaved_422_65x65.jpg"),
+        (65, 65),
+    ),
+    (
+        "progressive 4:4:4 SIMD tail",
+        include_bytes!("images/noninterleaved-dc-table-3-160x120.jpg"),
+        (160, 120),
+    ),
+    (
+        "progressive 4:2:0",
+        include_bytes!("images/progressive_restart_420.jpg"),
+        (256, 256),
+    ),
+    (
+        "progressive odd-width SIMD tail",
+        include_bytes!("generated/progressive_mixed_533x800.jpg"),
+        (533, 800),
+    ),
+];
+
+fn decode(data: &[u8], colorspace: ColorSpace) -> (Vec<u8>, (usize, usize)) {
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(colorspace);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
+    let output = decoder.decode().unwrap();
+    (output, decoder.dimensions().unwrap())
+}
+
+fn decode_into(data: &[u8], colorspace: ColorSpace) -> (Vec<u8>, (usize, usize)) {
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(colorspace);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
+    decoder.decode_headers().unwrap();
+    let dimensions = decoder.dimensions().unwrap();
+    let mut output = vec![0; decoder.output_buffer_size().unwrap()];
+    decoder.decode_into(&mut output).unwrap();
+    (output, dimensions)
+}
+
+#[test]
+fn bgr_matches_rgb_with_red_and_blue_reversed() {
+    for (name, data, expected_dimensions) in FIXTURES {
+        let (rgb, rgb_dimensions) = decode(data, ColorSpace::RGB);
+        let (bgr, bgr_dimensions) = decode_into(data, ColorSpace::BGR);
+
+        assert_eq!(rgb_dimensions, expected_dimensions, "{name}");
+        assert_eq!(bgr_dimensions, expected_dimensions, "{name}");
+        assert_eq!(bgr.len(), rgb.len(), "{name}");
+        for (pixel_index, (rgb, bgr)) in rgb.chunks_exact(3).zip(bgr.chunks_exact(3)).enumerate() {
+            assert_eq!(bgr, [rgb[2], rgb[1], rgb[0]], "{name}: pixel {pixel_index}");
+        }
+    }
+}
+
+#[test]
+fn bgra_matches_rgba_with_red_and_blue_reversed_and_opaque_alpha() {
+    for (name, data, expected_dimensions) in FIXTURES {
+        let (rgba, rgba_dimensions) = decode_into(data, ColorSpace::RGBA);
+        let (bgra, bgra_dimensions) = decode(data, ColorSpace::BGRA);
+
+        assert_eq!(rgba_dimensions, expected_dimensions, "{name}");
+        assert_eq!(bgra_dimensions, expected_dimensions, "{name}");
+        assert_eq!(bgra.len(), rgba.len(), "{name}");
+        for (pixel_index, (rgba, bgra)) in
+            rgba.chunks_exact(4).zip(bgra.chunks_exact(4)).enumerate()
+        {
+            assert_eq!(
+                bgra,
+                [rgba[2], rgba[1], rgba[0], 255],
+                "{name}: pixel {pixel_index}"
+            );
+        }
+    }
+}
+
+#[test]
+fn luma_matches_y_of_ycbcr_for_vertically_sampled_images() {
+    // Grayscale output of a vertically sampled image must be its Y channel, not other rows.
+    let fixtures: [(&str, &[u8], (usize, usize)); 3] = [
+        (
+            "baseline non-interleaved 4:4:0",
+            include_bytes!("images/non_interleaved_440_64x64.jpg"),
+            (64, 64),
+        ),
+        (
+            "progressive 4:4:0",
+            include_bytes!("images/progressive_440_65x65.jpg"),
+            (65, 65),
+        ),
+        (
+            "progressive 4:2:0",
+            include_bytes!("images/progressive_restart_420.jpg"),
+            (256, 256),
+        ),
+    ];
+    for (name, data, expected_dimensions) in fixtures {
+        let (luma, luma_dimensions) = decode(data, ColorSpace::Luma);
+        let (ycbcr, _) = decode_into(data, ColorSpace::YCbCr);
+
+        assert_eq!(luma_dimensions, expected_dimensions, "{name}");
+        assert_eq!(luma.len() * 3, ycbcr.len(), "{name}");
+        for (pixel_index, (luma, ycbcr)) in luma.iter().zip(ycbcr.chunks_exact(3)).enumerate() {
+            assert_eq!(*luma, ycbcr[0], "{name}: pixel {pixel_index}");
+        }
+    }
+}
+
+#[test]
+fn luma_matches_y_of_ycbcr_for_truncated_vertically_sampled_images() {
+    let fixtures: [(&str, &[u8], Option<usize>); 3] = [
+        (
+            "baseline 4:2:0",
+            include_bytes!("generated/baseline_420_388x477.jpg"),
+            Some(include_bytes!("generated/baseline_420_388x477.jpg").len() / 2),
+        ),
+        (
+            "baseline 4:4:0",
+            include_bytes!("generated/baseline_440_200x144.jpg"),
+            Some(include_bytes!("generated/baseline_440_200x144.jpg").len() / 2),
+        ),
+        (
+            "baseline narrow 4:2:0",
+            include_bytes!("images/fancy_narrow_420_4x67.jpg"),
+            None,
+        ),
+    ];
+
+    for (name, jpeg, explicit_cut) in fixtures {
+        let cut = explicit_cut.unwrap_or_else(|| {
+            let mut pos = 2;
+            let entropy_start = loop {
+                assert_eq!(jpeg[pos], 0xff, "{name}: expected marker at {pos}");
+                let marker = jpeg[pos + 1];
+                let len = usize::from(u16::from_be_bytes([jpeg[pos + 2], jpeg[pos + 3]]));
+                if marker == 0xda {
+                    break pos + 2 + len;
+                }
+                pos += 2 + len;
+            };
+            entropy_start + (jpeg.len() - entropy_start) / 2
+        });
+        let truncated = &jpeg[..cut];
+        let (luma, luma_dimensions) = decode(truncated, ColorSpace::Luma);
+        let (ycbcr, ycbcr_dimensions) = decode_into(truncated, ColorSpace::YCbCr);
+        let (rgb, rgb_dimensions) = decode(truncated, ColorSpace::RGB);
+
+        assert_eq!(luma_dimensions, ycbcr_dimensions, "{name}");
+        assert_eq!(luma_dimensions, rgb_dimensions, "{name}");
+        assert_eq!(luma.len() * 3, ycbcr.len(), "{name}");
+        assert_eq!(rgb.len(), ycbcr.len(), "{name}");
+
+        for (pixel_index, (luma, ycbcr)) in luma.iter().zip(ycbcr.chunks_exact(3)).enumerate() {
+            assert_eq!(*luma, ycbcr[0], "{name}: pixel {pixel_index}");
+        }
+
+        // Verify RGB also flushed the delayed boundary rows rather than leaving them at 128.
+        let (width, _) = luma_dimensions;
+        let last_non_neutral_luma_row = luma
+            .chunks_exact(width)
+            .rposition(|row| row.iter().any(|&v| v != 128))
+            .expect("truncated image should have decoded rows");
+        let rgb_row = &rgb
+            [last_non_neutral_luma_row * width * 3..(last_non_neutral_luma_row + 1) * width * 3];
+        assert!(
+            rgb_row.iter().any(|&v| v != 128),
+            "{name}: RGB left delayed boundary row {last_non_neutral_luma_row} at neutral 128"
+        );
+    }
+}
+
+#[test]
+fn luma_matches_y_of_ycbcr_when_scan_ends_before_next_restart() {
+    let original = include_bytes!("images/scan_after_complete_scan.jpg");
+    // Trimmed variant removes extraneous bytes between row 5's entropy data (0x1437) and
+    // the following DAC+SOS markers (0x1b23) so `refill()` latches DAC directly instead of
+    // falling back to `get_marker()`.
+    let mut immediate_marker = Vec::with_capacity(0x1437 + (original.len() - 0x1b23));
+    immediate_marker.extend_from_slice(&original[..0x1437]);
+    immediate_marker.extend_from_slice(&original[0x1b23..]);
+
+    for (name, data) in [
+        ("get_marker fallback", original.as_slice()),
+        ("refill lookahead", immediate_marker.as_slice()),
+    ] {
+        let (luma, luma_dimensions) = decode(data, ColorSpace::Luma);
+        let (ycbcr, ycbcr_dimensions) = decode_into(data, ColorSpace::YCbCr);
+
+        assert_eq!(luma_dimensions, (65, 65), "{name}");
+        assert_eq!(ycbcr_dimensions, (65, 65), "{name}");
+        assert_eq!(luma.len() * 3, ycbcr.len(), "{name}");
+        for (pixel_index, (luma, ycbcr)) in luma.iter().zip(ycbcr.chunks_exact(3)).enumerate() {
+            assert_eq!(*luma, ycbcr[0], "{name}: pixel {pixel_index}");
+        }
+    }
+}
+
+#[test]
+fn unsupported_cmyk_output_is_an_error_for_vertically_subsampled_images() {
+    // 4:2:0: vertically subsampled chroma used to panic on carry-over of rows never decoded
+    let data = include_bytes!("images/non_interleaved_420_64x64.jpg");
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::CMYK);
+    let err = JpegDecoder::new_with_options(ZCursor::new(data.as_slice()), options)
+        .decode()
+        .expect_err("CMYK output from YCbCr is not implemented");
+    match err {
+        DecodeErrors::Format(msg) => {
+            assert_eq!(msg, "Unimplemented colorspace mapping from YCbCr to CMYK")
+        }
+        other => panic!("expected DecodeErrors::Format, got {other:?}"),
+    }
+}
+
+#[test]
+fn unsupported_cmyk_output_is_an_error_for_horizontally_sampled_components() {
+    // Interleaved, sampling 1x1, 2x1, 1x2: the 2x1 component is up-sampled horizontally while
+    // another one is sampled vertically. Its row carry-over used to run although CMYK output leaves
+    // it undecoded, and panicked on the empty buffer.
+    let data = include_bytes!("images/h_sampled_unused_component.jpg");
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::CMYK);
+    let err = JpegDecoder::new_with_options(ZCursor::new(data.as_slice()), options)
+        .decode()
+        .expect_err("CMYK output from YCbCr is not implemented");
+    match err {
+        DecodeErrors::Format(msg) => {
+            assert_eq!(msg, "Unimplemented colorspace mapping from YCbCr to CMYK")
+        }
+        other => panic!("expected DecodeErrors::Format, got {other:?}"),
+    }
+}
+
+#[test]
+fn generic_upsampling_preserves_delayed_boundary_rows() {
+    let data = include_bytes!("images/issue_482_mixed_sampling.jpg");
+    let reference = include_bytes!("images/issue_482_mixed_sampling.rgb");
+    let (actual, dimensions) = decode(data, ColorSpace::RGB);
+
+    assert_eq!(dimensions, (40, 24));
+    assert_eq!(actual.len(), reference.len());
+
+    let differences: Vec<u8> = actual
+        .iter()
+        .zip(reference)
+        .map(|(actual, reference)| actual.abs_diff(*reference))
+        .collect();
+    let max_difference = differences.iter().copied().max().unwrap_or(0);
+    let mean_difference = differences
+        .iter()
+        .map(|difference| f64::from(*difference))
+        .sum::<f64>()
+        / differences.len() as f64;
+
+    assert!(
+        max_difference <= 8,
+        "max channel difference {max_difference}"
+    );
+    assert!(
+        mean_difference < 3.0,
+        "mean channel difference {mean_difference}"
+    );
+
+    let row_bytes = 40 * 3;
+    let delayed_rows = &differences[14 * row_bytes..16 * row_bytes];
+    let delayed_max = delayed_rows.iter().copied().max().unwrap_or(0);
+    assert!(
+        delayed_max <= 8,
+        "delayed MCU-boundary rows differ by {delayed_max}"
+    );
+}
+
+fn two_component_fixture() -> Vec<u8> {
+    let data = include_bytes!("images/tiny_non_interleaved_444.jpg");
+    // SOF0 at offset 158 has 3 components; keep the first 2 and drop the 3rd scan (at offset 661).
+    let sof = 158;
+    let third_sos = 661;
+    assert_eq!(&data[sof..sof + 4], &[0xFF, 0xC0, 0x00, 0x11]);
+    assert_eq!(data[sof + 9], 3);
+    assert_eq!(&data[third_sos..third_sos + 2], &[0xFF, 0xDA]);
+
+    let mut out = Vec::with_capacity(data.len() - 30);
+    out.extend_from_slice(&data[..sof]);
+    out.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0E]);
+    out.extend_from_slice(&data[sof + 4..sof + 9]);
+    out.push(2);
+    out.extend_from_slice(&data[sof + 10..sof + 16]);
+    out.extend_from_slice(&data[sof + 19..third_sos]);
+    out.extend_from_slice(&[0xFF, 0xD9]);
+    out
+}
+
+#[test]
+fn multiband_two_component_rejects_mismatched_output_colorspaces() {
+    let data = two_component_fixture();
+
+    for out_cs in [ColorSpace::RGB, ColorSpace::RGBA, ColorSpace::Luma] {
+        let options = DecoderOptions::default().jpeg_set_out_colorspace(out_cs);
+        let err = JpegDecoder::new_with_options(ZCursor::new(data.as_slice()), options)
+            .decode()
+            .expect_err("MultiBand(2) must reject non-2-channel packed output");
+        match err {
+            DecodeErrors::Format(msg) => {
+                assert_eq!(
+                    msg,
+                    format!("Unimplemented colorspace mapping from MultiBand(2) to {out_cs:?}")
+                );
+            }
+            other => panic!("expected DecodeErrors::Format for {out_cs:?}, got {other:?}"),
+        }
+    }
+
+    // 2-channel packed outputs and raw plane decoding keep working.
+    for out_cs in [ColorSpace::MultiBand(
+        core::num::NonZeroU32::new(2).unwrap(),
+    )] {
+        let options = DecoderOptions::default().jpeg_set_out_colorspace(out_cs);
+        let pixels = JpegDecoder::new_with_options(ZCursor::new(data.as_slice()), options)
+            .decode()
+            .expect("MultiBand(2) should decode into 2-channel output");
+        assert_eq!(pixels.len(), 16 * 16 * 2);
+        assert!(pixels.iter().any(|&b| b != 0));
+    }
+
+    let mut raw_decoder = JpegDecoder::new(ZCursor::new(data.as_slice()));
+    raw_decoder.decode_headers().expect("decode_headers");
+    let mut raw = raw_decoder.raw_output();
+    let n = raw.num_components().expect("num_components");
+    assert_eq!(n, 2);
+    let layout = raw.layout().expect("raw layout");
+    let mut planes: Vec<Vec<u8>> = (0..n).map(|i| vec![0u8; layout[i].byte_size]).collect();
+    let mut refs: Vec<&mut [u8]> = planes.iter_mut().map(Vec::as_mut_slice).collect();
+    raw.decode_into_planes(&mut refs)
+        .expect("raw_output should still decode MultiBand(2)");
+}

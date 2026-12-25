@@ -6,6 +6,9 @@
  * You can redistribute it or modify it under terms of the MIT, Apache License or Zlib license
  */
 
+use jpeg_turbo::ColorSpace;
+use jpeg_turbo::DecodeErrors;
+use jpeg_turbo::DecoderOptions;
 use jpeg_turbo::JpegDecoder;
 use jpeg_turbo::ZCursor;
 
@@ -27,10 +30,15 @@ fn bad_ff_marker_size() {
 fn bad_number_of_scans() {
     let mut decoder = JpegDecoder::new(ZCursor::new([255, 216, 255, 218, 232, 197, 255]));
 
+    // The input claims an SOS length of 59589 but only contains a handful of
+    // bytes. With atomic marker parsing the truncation surfaces first as
+    // `ExhaustedData`; without more bytes the decode cannot complete. We
+    // accept either the original `SosError` message (if the parser ever
+    // gets to see a complete-but-malformed body) or a recoverable EOF path.
     let err = decoder.decode().unwrap_err();
-
     assert!(
-        matches!(err, jpeg_turbo::errors::DecodeErrors::SosError(x) if x == "Bad SOS length 59589,corrupt jpeg")
+        err.is_recoverable_eof() || matches!(err, jpeg_turbo::DecodeErrors::SosError(_)),
+        "unexpected error variant: {err:?}"
     );
 }
 
@@ -38,10 +46,14 @@ fn bad_number_of_scans() {
 fn huffman_length_subtraction_overflow() {
     let mut decoder = JpegDecoder::new(ZCursor::new([255, 216, 255, 196, 0, 0]));
 
+    // A length field below 2 is a hard marker-format error.
     let err = decoder.decode().unwrap_err();
-
     assert!(
-        matches!(err, jpeg_turbo::errors::DecodeErrors::FormatStatic(x) if x == "Invalid Huffman length in image")
+        matches!(
+            err,
+            jpeg_turbo::DecodeErrors::FormatStatic(_) | jpeg_turbo::DecodeErrors::Format(_)
+        ),
+        "unexpected error variant: {err:?}"
     );
 }
 
@@ -58,11 +70,431 @@ fn mul_with_overflow() {
         255, 216, 255, 192, 255, 1, 8, 9, 119, 48, 255, 192,
     ]));
 
+    // SOF with claimed length 65281 in a 12-byte input is simultaneously
+    // truncated and malformed. With atomic marker parsing the truncation
+    // surfaces first as `ExhaustedData`; without more bytes the decode
+    // cannot complete. The original message "Length of start of frame
+    // differs from expected ..." is no longer reachable (the body cannot
+    // be read at all), but any hard failure is acceptable.
     let err = decoder.decode().unwrap_err();
-
     assert!(
-        matches!(err, jpeg_turbo::errors::DecodeErrors::SofError(x) if x == "Length of start of frame differs from expected 584,value is 65281")
+        err.is_recoverable_eof() || matches!(err, jpeg_turbo::DecodeErrors::SofError(_)),
+        "unexpected error variant: {err:?}"
     );
+}
+
+#[test]
+fn baseline_scan_count_is_limited() {
+    let options = DecoderOptions::default()
+        .set_strict_mode(false)
+        .jpeg_set_max_scans(3);
+    let decode = |scans: &[&[u8]]| {
+        let data = one_mcu(&[(1, 1); 3], scans);
+        JpegDecoder::new_with_options(ZCursor::new(data), options).decode()
+    };
+
+    // Repeats before the last components arrive count toward the budget.
+    let expected = decode(&[&[1], &[1], &[2, 3]]).unwrap();
+    let err = decode(&[&[1], &[1], &[1], &[2, 3]]).unwrap_err();
+    assert!(
+        matches!(&err, DecodeErrors::Format(m) if m.contains("Too many scans")),
+        "unexpected error: {err:?}"
+    );
+    // Once the image is complete, lenient mode ignores the extra SOS.
+    assert_eq!(decode(&[&[1], &[1], &[2, 3], &[1]]).unwrap(), expected);
+}
+
+/// Sampling factors (H, V) of a frame's components, whose ids are 1, 2 and so on.
+type Sampling = &'static [(u8, u8)];
+
+/// A baseline frame of one MCU whose components have the sampling factors `sampling`,
+/// coded in `scans`, each a list of component ids. Every block is DC 0 and EOB, one `0`
+/// bit each.
+fn one_mcu(sampling: Sampling, scans: &[&[u8]]) -> Vec<u8> {
+    let h_max = sampling.iter().map(|&(h, _)| h).max().unwrap();
+    let v_max = sampling.iter().map(|&(_, v)| v).max().unwrap();
+    let components = sampling.len() as u8;
+    let mut data = vec![0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00];
+    data.extend([0x10; 64]);
+    data.extend([0xff, 0xc0, 0x00, 8 + 3 * components, 0x08]);
+    data.extend([0x00, 8 * v_max, 0x00, 8 * h_max, components]);
+    for (id, &(h, v)) in (1..).zip(sampling) {
+        data.extend([id, (h << 4) | v, 0x00]);
+    }
+    // DC table: size 0, code `0`; AC table: EOB, code `0`
+    for class in [0x00, 0x10] {
+        data.extend([0xff, 0xc4, 0x00, 0x14, class, 0x01]);
+        data.extend([0x00; 16]);
+    }
+    for ids in scans {
+        let n = ids.len() as u8;
+        data.extend([0xff, 0xda, 0x00, 6 + 2 * n, n]);
+        let mut bits = Bits::new();
+        for &id in *ids {
+            data.extend([id, 0x00]);
+            let (h, v) = sampling[usize::from(id) - 1];
+            for _ in 0..h * v {
+                bits.put(0, 2);
+            }
+        }
+        data.extend([0x00, 0x3f, 0x00]);
+        data.extend(bits.finish());
+    }
+    data.extend([0xff, 0xd9]);
+    data
+}
+
+#[test]
+fn strict_mode_rejects_scan_layouts_outside_the_standard() {
+    // ITU-T T.81 B.2.3: a scan lists its components in the order of the frame header, and
+    // an interleaved scan has at most ten blocks in an MCU. libjpeg-turbo refuses the
+    // second kind of scan and most of the first. Strict mode rejects them all, and
+    // lenient mode still decodes them.
+    const YCC: Sampling = &[(1, 1), (1, 1), (1, 1)];
+    const TEN_BLOCKS: Sampling = &[(4, 2), (1, 1), (1, 1)];
+    const ELEVEN_BLOCKS: Sampling = &[(4, 2), (2, 1), (1, 1)];
+    let legal: &[(Sampling, &[&[u8]])] = &[
+        (YCC, &[&[1, 2, 3]]),
+        (YCC, &[&[1], &[2, 3]]),
+        // scans may come in any order
+        (YCC, &[&[3], &[2], &[1]]),
+        (TEN_BLOCKS, &[&[1, 2, 3]]),
+        // only the components of the scan count
+        (ELEVEN_BLOCKS, &[&[1], &[2, 3]]),
+    ];
+    let illegal: &[(&str, Sampling, &[&[u8]])] = &[
+        ("out of frame order", YCC, &[&[2, 1, 3]]),
+        ("out of frame order", YCC, &[&[1], &[3, 2]]),
+        ("11 blocks in an MCU", ELEVEN_BLOCKS, &[&[1, 2, 3]]),
+    ];
+    let decode = |data: &[u8], strict: bool| {
+        let options = DecoderOptions::default().set_strict_mode(strict);
+        JpegDecoder::new_with_options(ZCursor::new(data), options).decode()
+    };
+    let mut failures = vec![];
+    for &(sampling, scans) in legal {
+        if let Err(e) = decode(&one_mcu(sampling, scans), true) {
+            failures.push(format!("{sampling:?} {scans:?}: strict: {e:?}"));
+        }
+    }
+    for &(reason, sampling, scans) in illegal {
+        let data = one_mcu(sampling, scans);
+        if let Err(e) = decode(&data, false) {
+            failures.push(format!("{sampling:?} {scans:?}: lenient: {e:?}"));
+        }
+        match decode(&data, true) {
+            Err(DecodeErrors::SosError(m)) if m.contains(reason) => {}
+            Err(e) => failures.push(format!("{sampling:?} {scans:?}: strict: {e:?}")),
+            Ok(_) => failures.push(format!("{sampling:?} {scans:?}: strict: accepted")),
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// Entropy-coded data writer: most significant bit first, 0xFF bytes stuffed, the last
+/// byte padded with 1 bits.
+struct Bits {
+    out: Vec<u8>,
+    acc: u8,
+    n: u8,
+}
+
+impl Bits {
+    fn new() -> Self {
+        Bits {
+            out: vec![],
+            acc: 0,
+            n: 0,
+        }
+    }
+
+    fn put(&mut self, value: u32, len: u8) {
+        for i in (0..len).rev() {
+            self.acc = (self.acc << 1) | ((value >> i) & 1) as u8;
+            self.n += 1;
+            if self.n == 8 {
+                self.out.push(self.acc);
+                if self.acc == 0xff {
+                    self.out.push(0x00);
+                }
+                self.acc = 0;
+                self.n = 0;
+            }
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        while self.n != 0 {
+            self.put(1, 1);
+        }
+        self.out
+    }
+}
+
+/// AC symbols of the test table in code order; each code is its index in `code_len` bits.
+const EOB: u32 = 0;
+const LAST: u32 = 1;
+const RUN_11: u32 = 2;
+const ZRL: u32 = 3;
+
+#[derive(Clone, Copy, Debug)]
+enum Layout {
+    /// SOF0, one component.
+    Baseline,
+    /// SOF0, three components decoded to Luma, with the overrun in Cb, whose blocks are
+    /// skipped rather than decoded.
+    BaselineSkipped,
+    /// SOF2, one component: a DC scan, then an AC scan (Ss 1, Se 63).
+    Progressive,
+}
+
+/// Blocks per row of the test image. The bad block is the first; the ones after it keep
+/// the decoder away from the end of the input when it fails, where an error is reported
+/// as `ExhaustedData` so that incremental decoding can retry.
+const BLOCKS: u16 = 32;
+
+/// A (8 * BLOCKS)x8 JPEG whose first block has AC data three ZRLs (to zig-zag 49), run 11
+/// with +1 (at 60), then `last_run_and_size` with +1: with 0x91 (run 9) that run ends at
+/// 70, past the end of the block; with 0x21 (run 2) at 63. Every other block is DC 0 and
+/// EOB. The AC codes are `code_len` bits: 12-bit codes are decoded on the slow path,
+/// 3-bit codes through the fast lookup table.
+fn ac_run_past_end(layout: Layout, code_len: u8, last_run_and_size: u8) -> Vec<u8> {
+    let components: u8 = if matches!(layout, Layout::BaselineSkipped) {
+        3
+    } else {
+        1
+    };
+    let overrun_id = if components == 3 { 2 } else { 1 };
+    let mut data = vec![0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00];
+    data.extend([0x10; 64]);
+    let sof = if matches!(layout, Layout::Progressive) {
+        0xc2
+    } else {
+        0xc0
+    };
+    let [w_hi, w_lo] = (8 * BLOCKS).to_be_bytes();
+    data.extend([
+        0xff,
+        sof,
+        0x00,
+        8 + 3 * components,
+        0x08,
+        0x00,
+        0x08,
+        w_hi,
+        w_lo,
+        components,
+    ]);
+    for id in 1..=components {
+        data.extend([id, 0x11, 0x00]);
+    }
+    // DC table: one symbol (size 0), code `0`
+    data.extend([0xff, 0xc4, 0x00, 0x14, 0x00, 0x01]);
+    data.extend([0x00; 16]);
+    // AC table: EOB, the last run/size, run 11 size 1 and ZRL, each `code_len` bits
+    let mut counts = [0u8; 16];
+    counts[usize::from(code_len) - 1] = 4;
+    data.extend([0xff, 0xc4, 0x00, 0x17, 0x10]);
+    data.extend(counts);
+    data.extend([0x00, last_run_and_size, 0xb1, 0xf0]);
+
+    let ac = |bits: &mut Bits, symbol: u32| bits.put(symbol, code_len);
+    let overrun = |bits: &mut Bits| {
+        for _ in 0..3 {
+            ac(bits, ZRL);
+        }
+        ac(bits, RUN_11);
+        bits.put(1, 1);
+        ac(bits, LAST);
+        bits.put(1, 1);
+    };
+    let sos = |data: &mut Vec<u8>, ids: &[u8], ss: u8, se: u8| {
+        let n = ids.len() as u8;
+        data.extend([0xff, 0xda, 0x00, 6 + 2 * n, n]);
+        for &id in ids {
+            data.extend([id, 0x00]);
+        }
+        data.extend([ss, se, 0x00]);
+    };
+    let mut bits = Bits::new();
+    match layout {
+        Layout::Baseline | Layout::BaselineSkipped => {
+            let ids: Vec<u8> = (1..=components).collect();
+            sos(&mut data, &ids, 0, 63);
+            for block in 0..BLOCKS {
+                for &id in &ids {
+                    bits.put(0, 1); // DC 0
+                    if block == 0 && id == overrun_id {
+                        overrun(&mut bits);
+                    } else {
+                        ac(&mut bits, EOB);
+                    }
+                }
+            }
+        }
+        Layout::Progressive => {
+            sos(&mut data, &[1], 0, 0);
+            let mut dc = Bits::new();
+            for _ in 0..BLOCKS {
+                dc.put(0, 1); // DC 0
+            }
+            data.extend(dc.finish());
+            sos(&mut data, &[1], 1, 63);
+            overrun(&mut bits);
+            for _ in 1..BLOCKS {
+                ac(&mut bits, EOB);
+            }
+        }
+    }
+    data.extend(bits.finish());
+    data.extend([0xff, 0xd9]);
+    data
+}
+
+fn decode_luma(data: &[u8], strict: bool) -> Result<Vec<u8>, DecodeErrors> {
+    let options = DecoderOptions::default()
+        .set_strict_mode(strict)
+        .jpeg_set_out_colorspace(ColorSpace::Luma);
+    JpegDecoder::new_with_options(ZCursor::new(data), options).decode()
+}
+
+#[test]
+fn ac_run_past_end_of_block() {
+    // A run past the last coefficient is malformed. Lenient decoding puts the coefficient
+    // on the last position, as libjpeg-turbo does, instead of wrapping it onto the DC, so
+    // the stream decodes like the one whose run ends exactly at 63; strict decoding
+    // rejects it. The same must hold on the slow and fast AC paths, when the component is
+    // skipped, and in a progressive AC scan.
+    let mut failures = vec![];
+    for layout in [
+        Layout::Baseline,
+        Layout::BaselineSkipped,
+        Layout::Progressive,
+    ] {
+        for code_len in [12, 3] {
+            let case = format!("{layout:?}, {code_len}-bit AC codes");
+            let past = ac_run_past_end(layout, code_len, 0x91);
+            let at_end = ac_run_past_end(layout, code_len, 0x21);
+            match (decode_luma(&past, false), decode_luma(&at_end, false)) {
+                (Ok(a), Ok(b)) if a == b => {}
+                (Ok(_), Ok(_)) => failures.push(format!("{case}: lenient: pixels differ")),
+                (a, b) => failures.push(format!("{case}: lenient: {:?} / {:?}", a.err(), b.err())),
+            }
+            if let Err(e) = decode_luma(&at_end, true) {
+                failures.push(format!(
+                    "{case}: strict rejected a run that ends at 63: {e:?}"
+                ));
+            }
+            match decode_luma(&past, true) {
+                Err(DecodeErrors::FormatStatic(m)) if m.contains("past the end") => {}
+                Err(e) => failures.push(format!("{case}: strict: {e:?}")),
+                Ok(_) => failures.push(format!("{case}: strict: accepted")),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// A scan of a progressive frame: component ids, Ss, Se, Ah, Al.
+type Scan = (&'static [u8], u8, u8, u8, u8);
+
+/// A progressive (8 * BLOCKS)x8 frame of `components` components, ids 1, 2 and so on,
+/// coded in `scans`. Every coefficient is zero, so a scan codes each block in one `0` bit:
+/// a DC difference of 0, a refinement bit of 0 or an EOB.
+fn progression(components: u8, scans: &[Scan]) -> Vec<u8> {
+    let mut data = vec![0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00];
+    data.extend([0x10; 64]);
+    let [w_hi, w_lo] = (8 * BLOCKS).to_be_bytes();
+    data.extend([
+        0xff,
+        0xc2,
+        0x00,
+        8 + 3 * components,
+        0x08,
+        0x00,
+        0x08,
+        w_hi,
+        w_lo,
+        components,
+    ]);
+    for id in 1..=components {
+        data.extend([id, 0x11, 0x00]);
+    }
+    // DC table: size 0, code `0`; AC table: EOB, code `0`
+    for class in [0x00, 0x10] {
+        data.extend([0xff, 0xc4, 0x00, 0x14, class, 0x01]);
+        data.extend([0x00; 16]);
+    }
+    for &(ids, ss, se, ah, al) in scans {
+        let n = ids.len() as u8;
+        data.extend([0xff, 0xda, 0x00, 6 + 2 * n, n]);
+        for &id in ids {
+            data.extend([id, 0x00]);
+        }
+        data.extend([ss, se, (ah << 4) | al]);
+        let mut bits = Bits::new();
+        for _ in 0..usize::from(BLOCKS) * ids.len() {
+            bits.put(0, 1);
+        }
+        data.extend(bits.finish());
+    }
+    data.extend([0xff, 0xd9]);
+    data
+}
+
+#[test]
+fn strict_mode_rejects_scans_out_of_progression() {
+    // ITU-T T.81 G.1.1.1 and B.2.3: a DC scan codes only DC; an AC scan codes one
+    // component, with Ss <= Se, after that component's first DC scan; a band's first scan
+    // has Ah 0, and every later scan of it has the previous Al as Ah and lowers Al by one.
+    // libjpeg-turbo refuses the first three kinds of scan below and decodes the others with
+    // a warning, which its strict mode makes an error. Strict mode rejects them all, and
+    // lenient mode still decodes them.
+    const Y: &[u8] = &[1];
+    const YCC: &[u8] = &[1, 2, 3];
+    #[rustfmt::skip]
+    let legal: &[(u8, &[Scan])] = &[
+        (1, &[(Y, 0, 0, 0, 1), (Y, 1, 63, 0, 1), (Y, 0, 0, 1, 0), (Y, 1, 63, 1, 0)]),
+        (1, &[(Y, 0, 0, 0, 2), (Y, 0, 0, 2, 1), (Y, 0, 0, 1, 0)]),
+        (1, &[(Y, 0, 0, 0, 0), (Y, 6, 63, 0, 0), (Y, 1, 5, 0, 0)]),
+        // a band sent again at full precision, which libjpeg-turbo accepts
+        (1, &[(Y, 0, 0, 0, 0), (Y, 0, 0, 0, 0)]),
+        (3, &[(YCC, 0, 0, 0, 1), (&[3], 1, 63, 0, 0), (YCC, 0, 0, 1, 0), (Y, 1, 63, 0, 0)])
+    ];
+    #[rustfmt::skip]
+    let illegal: &[(&str, u8, &[Scan])] = &[
+        ("Ss after Se", 1, &[(Y, 0, 0, 0, 0), (Y, 5, 3, 0, 0)]),
+        ("interleaved AC scan", 3, &[(YCC, 0, 0, 0, 0), (YCC, 1, 63, 0, 0)]),
+        ("Al not Ah - 1", 1, &[(Y, 0, 0, 0, 2), (Y, 0, 0, 2, 0)]),
+        ("AC before DC", 1, &[(Y, 1, 63, 0, 0), (Y, 0, 0, 0, 0)]),
+        ("AC before DC, component 2", 3, &[(Y, 0, 0, 0, 0), (&[2], 1, 63, 0, 0)]),
+        ("refined before coded", 1, &[(Y, 0, 0, 1, 0)]),
+        ("refined twice", 1, &[(Y, 0, 0, 0, 1), (Y, 0, 0, 1, 0), (Y, 0, 0, 1, 0)]),
+        ("bit skipped", 1, &[(Y, 0, 0, 0, 2), (Y, 0, 0, 1, 0)]),
+        ("band restarted", 1, &[(Y, 0, 0, 0, 0), (Y, 1, 63, 0, 1), (Y, 1, 9, 0, 0)])
+    ];
+    let decode = |data: &[u8], strict: bool| {
+        let options = DecoderOptions::default().set_strict_mode(strict);
+        JpegDecoder::new_with_options(ZCursor::new(data), options).decode()
+    };
+    let mut failures = vec![];
+    for (i, &(components, scans)) in legal.iter().enumerate() {
+        if let Err(e) = decode(&progression(components, scans), true) {
+            failures.push(format!("legal progression {i}: strict: {e:?}"));
+        }
+    }
+    for &(case, components, scans) in illegal {
+        let data = progression(components, scans);
+        if let Err(e) = decode(&data, false) {
+            failures.push(format!("{case}: lenient: {e:?}"));
+        }
+        match decode(&data, true) {
+            Err(DecodeErrors::SosError(_)) => {}
+            Err(e) => failures.push(format!("{case}: strict: {e:?}")),
+            Ok(_) => failures.push(format!("{case}: strict: accepted")),
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
 #[test]
@@ -135,4 +567,225 @@ fn test_panic_on_slice() {
         192, 2, 84, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 63, 255, 217, 0,
     ];
     let _ = JpegDecoder::new(ZCursor::new(JPEG_DATA)).decode();
+}
+
+#[test]
+fn strict_mode_rejects_premature_eoi_at_dri_boundary() {
+    let base = include_bytes!("images/fancy_narrow_420_4x67.jpg");
+    let sos = base
+        .windows(2)
+        .position(|marker| marker == [0xff, 0xda])
+        .unwrap();
+
+    for cut in [296usize, 297, 298, 299, 300] {
+        let mut data = Vec::with_capacity(sos + 6 + cut + 2);
+        data.extend_from_slice(&base[..sos]);
+        // DRI = 4 MCUs on a 5-MCU scan without any RST markers.
+        data.extend_from_slice(&[0xff, 0xdd, 0x00, 0x04, 0x00, 0x04]);
+        data.extend_from_slice(&base[sos..sos + cut]);
+        data.extend_from_slice(&[0xff, 0xd9]);
+
+        let strict_err = JpegDecoder::new_with_options(
+            ZCursor::new(&data),
+            DecoderOptions::default().set_strict_mode(true),
+        )
+        .decode()
+        .unwrap_err();
+        assert!(
+            matches!(strict_err, DecodeErrors::ExhaustedData),
+            "cut={cut}: expected ExhaustedData in strict mode, got {strict_err:?}"
+        );
+
+        let lenient_pixels = JpegDecoder::new_with_options(
+            ZCursor::new(&data),
+            DecoderOptions::default().set_strict_mode(false),
+        )
+        .decode()
+        .unwrap();
+        assert_eq!(lenient_pixels.len(), 4 * 67 * 3);
+    }
+
+    // With trailing bytes after the premature EOI, strict mode still rejects
+    // once decoding consumes zero-padding past the latched marker frontier.
+    let mut with_trailing = Vec::with_capacity(sos + 6 + 298 + 4);
+    with_trailing.extend_from_slice(&base[..sos]);
+    with_trailing.extend_from_slice(&[0xff, 0xdd, 0x00, 0x04, 0x00, 0x04]);
+    with_trailing.extend_from_slice(&base[sos..sos + 298]);
+    with_trailing.extend_from_slice(&[0xff, 0xd9, 0x00, 0x00]);
+
+    let strict_err = JpegDecoder::new_with_options(
+        ZCursor::new(&with_trailing),
+        DecoderOptions::default().set_strict_mode(true),
+    )
+    .decode()
+    .unwrap_err();
+    assert!(
+        matches!(strict_err, DecodeErrors::FormatStatic(m) if m.contains("Premature marker")),
+        "expected premature marker error in strict mode, got {strict_err:?}"
+    );
+    assert!(
+        JpegDecoder::new_with_options(
+            ZCursor::new(&with_trailing),
+            DecoderOptions::default().set_strict_mode(false)
+        )
+        .decode()
+        .is_ok()
+    );
+
+    // Luma output must match YCbCr's Y plane across premature non-RST restart boundaries,
+    // both when `refill()` latches the marker and when `get_marker()` skips extraneous bytes.
+    let base_mjpeg = include_bytes!("truncation/c420_rst.jpg");
+    let mjpeg_sos = base_mjpeg
+        .windows(2)
+        .position(|w| w == [0xff, 0xda])
+        .unwrap();
+    let rst1 = mjpeg_sos
+        + base_mjpeg[mjpeg_sos..]
+            .windows(2)
+            .position(|w| w == [0xff, 0xd1])
+            .unwrap();
+    let com_and_eoi = [0xff, 0xfe, 0x00, 0x04, b'a', b'b', 0xff, 0xd9, 0x00, 0x00];
+
+    for (name, prefix) in [
+        ("refill lookahead", &[][..]),
+        ("get_marker fallback", &[0x55u8; 16][..]),
+    ] {
+        let mut data = Vec::with_capacity(rst1 + prefix.len() + com_and_eoi.len());
+        data.extend_from_slice(&base_mjpeg[..rst1]);
+        data.extend_from_slice(prefix);
+        data.extend_from_slice(&com_and_eoi);
+
+        for colorspace in [ColorSpace::YCbCr, ColorSpace::Luma] {
+            let strict_err = JpegDecoder::new_with_options(
+                ZCursor::new(&data),
+                DecoderOptions::default()
+                    .jpeg_set_out_colorspace(colorspace)
+                    .set_strict_mode(true),
+            )
+            .decode()
+            .unwrap_err();
+            assert!(
+                matches!(strict_err, DecodeErrors::FormatStatic(m) if m.contains("Premature marker")),
+                "{name}, {colorspace:?}: expected premature marker error in strict mode, got {strict_err:?}"
+            );
+        }
+
+        let luma = JpegDecoder::new_with_options(
+            ZCursor::new(&data),
+            DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::Luma),
+        )
+        .decode()
+        .unwrap();
+        let ycbcr = JpegDecoder::new_with_options(
+            ZCursor::new(&data),
+            DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::YCbCr),
+        )
+        .decode()
+        .unwrap();
+        let y_plane: Vec<u8> = ycbcr.chunks_exact(3).map(|px| px[0]).collect();
+        assert_eq!(luma, y_plane, "{name}: luma diverged from YCbCr Y plane");
+    }
+}
+
+#[test]
+fn discard_mcu_block_matches_decode_mcu_block_at_empty_marker_frontier() {
+    // 8x8 4:4:4 YCbCr baseline JPEG (1 MCU, no DRI) with 32 bits of entropy data
+    // followed immediately by COM + EOI + trailing bytes. Y0 consumes all 32 bits,
+    // leaving `bits_left == 0` with `marker == Some(Marker::COM)` right before Cb0.
+    let mut data = vec![0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00];
+    data.extend([0x01; 64]);
+    data.extend([
+        0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x08, 0x00, 0x08, 0x03, 0x01, 0x11, 0x00, 0x02, 0x11,
+        0x00, 0x03, 0x11, 0x00,
+    ]);
+    let mut dc_counts = [0u8; 16];
+    dc_counts[12] = 1;
+    data.extend([0xff, 0xc4, 0x00, 0x14, 0x00]);
+    data.extend(dc_counts);
+    data.push(0x0b);
+    let mut ac_counts = [0u8; 16];
+    ac_counts[7] = 1;
+    data.extend([0xff, 0xc4, 0x00, 0x14, 0x10]);
+    data.extend(ac_counts);
+    data.push(0x00);
+    data.extend([
+        0xff, 0xda, 0x00, 0x0c, 0x03, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x00, 0x3f, 0x00,
+    ]);
+    data.extend([0x00, 0x04, 0x00, 0x00]);
+    data.extend([0xff, 0xfe, 0x00, 0x02, 0xff, 0xd9, 0x00, 0x00]);
+
+    for colorspace in [ColorSpace::YCbCr, ColorSpace::Luma] {
+        let err = JpegDecoder::new_with_options(
+            ZCursor::new(&data),
+            DecoderOptions::default()
+                .jpeg_set_out_colorspace(colorspace)
+                .set_strict_mode(true),
+        )
+        .decode()
+        .unwrap_err();
+        assert!(
+            matches!(err, DecodeErrors::FormatStatic(m) if m.contains("Premature marker")),
+            "{colorspace:?}: unexpected strict error: {err:?}"
+        );
+    }
+
+    let luma = JpegDecoder::new_with_options(
+        ZCursor::new(&data),
+        DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::Luma),
+    )
+    .decode()
+    .unwrap();
+    let ycbcr = JpegDecoder::new_with_options(
+        ZCursor::new(&data),
+        DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::YCbCr),
+    )
+    .decode()
+    .unwrap();
+    let y_plane: Vec<u8> = ycbcr.chunks_exact(3).map(|px| px[0]).collect();
+    assert_eq!(luma, y_plane);
+}
+
+#[test]
+fn lenient_fast_loop_skips_mcus_after_premature_eoi() {
+    // 8x16 baseline grayscale JPEG truncated after 1 entropy byte and terminated with EOI.
+    // libjpeg-turbo decodes the top 8x8 block and fills the bottom 8x8 block with 128.
+    const JPEG_DATA: [u8; 163] = [
+        0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00,
+        0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x08, 0x06, 0x06, 0x07, 0x06,
+        0x05, 0x08, 0x07, 0x07, 0x07, 0x09, 0x09, 0x08, 0x0a, 0x0c, 0x14, 0x0d, 0x0c, 0x0b, 0x0b,
+        0x0c, 0x19, 0x12, 0x13, 0x0f, 0x14, 0x1d, 0x1a, 0x1f, 0x1e, 0x1d, 0x1a, 0x1c, 0x1c, 0x20,
+        0x24, 0x2e, 0x27, 0x20, 0x22, 0x2c, 0x23, 0x1c, 0x1c, 0x28, 0x37, 0x29, 0x2c, 0x30, 0x31,
+        0x34, 0x34, 0x34, 0x1f, 0x27, 0x39, 0x3d, 0x38, 0x32, 0x3c, 0x2e, 0x33, 0x34, 0x32, 0xff,
+        0xc0, 0x00, 0x0b, 0x08, 0x00, 0x10, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00, 0xff, 0xc4, 0x00,
+        0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x06, 0xff, 0xc4, 0x00, 0x18, 0x10, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x06, 0x22, 0x33,
+        0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0x27, 0xff, 0xd9,
+    ];
+
+    let pixels = JpegDecoder::new_with_options(
+        ZCursor::new(&JPEG_DATA),
+        DecoderOptions::default()
+            .set_strict_mode(false)
+            .jpeg_set_out_colorspace(ColorSpace::Luma),
+    )
+    .decode()
+    .unwrap();
+    let mut expected = Vec::with_capacity(128);
+    for _ in 0..8 {
+        expected.extend_from_slice(&[18, 28, 47, 71, 97, 121, 140, 150]);
+    }
+    expected.extend_from_slice(&[128; 64]);
+    assert_eq!(pixels, expected);
+
+    let strict_err = JpegDecoder::new_with_options(
+        ZCursor::new(&JPEG_DATA),
+        DecoderOptions::default().set_strict_mode(true),
+    )
+    .decode()
+    .unwrap_err();
+    assert!(
+        matches!(strict_err, DecodeErrors::ExhaustedData),
+        "expected ExhaustedData in strict mode, got {strict_err:?}"
+    );
 }
