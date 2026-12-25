@@ -49,7 +49,7 @@
 
 use std::sync::Arc;
 
-use crate::bit_window::{BitWindow, CLEAR_BYTES};
+use crate::bit_window::{BitWindow, CLEAR_BYTES, has_ff_byte};
 use crate::bytestream::{ZByteIoError, ZByteReaderTrait, ZReader};
 use crate::log::warn;
 
@@ -587,6 +587,25 @@ impl BitStream {
         // leave this local bitstream changed; the caller drops it and retries
         // from the decoder's scan checkpoint.
         let minimum_bits = (usize::BITS - 7) as u8;
+        if minimum_bits == 57 && self.bits_left < minimum_bits {
+            // The same bytes at once, if there is no 0xFF among them.
+            let next = reader.window().first_chunk::<8>();
+            if let Some(next) = next.map(|next| u64::from_be_bytes(*next))
+                && !has_ff_byte(next)
+            {
+                let count = (64 - self.bits_left) / 8;
+                reader.take_window(usize::from(count))?;
+                self.aligned_buffer = if self.bits_left == 0 {
+                    next
+                } else {
+                    self.buffer << (64 - self.bits_left) | next >> self.bits_left
+                };
+                self.bits_left += count * 8;
+                self.buffer = self.aligned_buffer >> (64 - self.bits_left);
+                self.aligned_buffer = self.buffer << (64 - self.bits_left);
+                return Ok(());
+            }
+        }
         while self.bits_left < minimum_bits {
             if !self.refill_byte::<T, true>(reader)? {
                 break;
@@ -1865,11 +1884,29 @@ impl BitStream {
             }
         }
 
-        if self.get_bit() == 1 {
-            *block = block.wrapping_add(self.successive_low_mask);
-        }
+        let bit = self.get_bit() == 1;
+        self.refine_dc(block, bit);
 
         Ok(())
+    }
+
+    /// Adds the next bit of a DC coefficient.
+    #[inline(always)]
+    pub(crate) fn refine_dc(&self, value: &mut i16, bit: bool) {
+        *value = value.wrapping_add(self.successive_low_mask * i16::from(bit));
+    }
+
+    /// The next `count` bits from the top down, if so many are held, and there
+    /// was no marker and no end of the data.
+    #[inline(always)]
+    pub(crate) fn take_held_bits(&mut self, count: usize) -> Option<u64> {
+        if count >= 64 || count > usize::from(self.bits_left) || !self.is_undisturbed() {
+            return None;
+        }
+        let bits = self.aligned_buffer;
+        self.aligned_buffer <<= count;
+        self.bits_left -= count as u8;
+        Some(bits)
     }
 
     pub(crate) fn decode_mcu_ac_first<T>(

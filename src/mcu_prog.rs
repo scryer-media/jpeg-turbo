@@ -30,6 +30,21 @@ use crate::smoothing::{ProgressiveSmoothing, SMOOTHING_COEFFICIENTS};
 
 const PROGRESSIVE_CHECKPOINT_ROW_INTERVAL: usize = 8;
 
+/// The most blocks an MCU has: sixteen of each component.
+const MAX_MCU_BLOCKS: usize = 16 * MAX_COMPONENTS;
+
+/// A block of the MCUs in one row of a DC scan.
+#[derive(Clone, Copy, Default)]
+struct DcUnit {
+    component: usize,
+    /// The Huffman table, in the first scan.
+    table: usize,
+    /// The place of the block among those of the component in the first MCU, and
+    /// how much further on it is in each one after that.
+    first: usize,
+    step: usize,
+}
+
 fn progressive_input_available(stream: &BitStream) -> bool {
     // Refill appends zero bytes for lookahead once reads pass physical EOF.
     // Real bits still buffered ahead of those synthetic bytes belong to this scan.
@@ -888,20 +903,17 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 return Err(DecodeErrors::Cancelled);
             }
             let start_col = if i == first_row { first_col } else { 0 };
-            for j in start_col..mcu_width {
-                // Like libjpeg's insufficient_data path, leave subsequent DC
-                // blocks untouched rather than decoding synthetic lookahead.
-                if !progressive_input_available(stream) {
-                    return Ok(());
-                }
-                let dc_pred_opt: Option<&mut i16> = buffer[k].dc(j + i * width_stride);
-
-                if let Some(dc_pred) = dc_pred_opt {
-                    self.decode_progressive_dc_first(stream, dc_pred, k, dc_pos, require_real_dc)?;
-
-                    self.todo -= 1;
-                    self.handle_rst_main(stream)?;
-                }
+            let units = [DcUnit {
+                component: k,
+                table: dc_pos,
+                first: i * width_stride,
+                step: 1,
+            }];
+            // Like libjpeg's insufficient_data path, leave subsequent DC
+            // blocks untouched rather than decoding synthetic lookahead.
+            let cols = start_col..mcu_width;
+            if !self.decode_dc_first_row(stream, buffer, &units, cols, require_real_dc, true)? {
+                return Ok(());
             }
             self.checkpoint_progressive_dc_first_row(stream, i + 1)?;
         }
@@ -917,7 +929,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     ) -> Result<(), DecodeErrors> {
         let (mcu_width, _) = self.get_non_interleaved_dimensions(k);
         let width_stride = self.components[k].width_stride / 8;
-        let component_buffer = &mut buffer[k];
 
         let mut cancel = self.cancel_debounced(mcu_width);
         for i in rows {
@@ -927,15 +938,13 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             if cancel.is_cancelled() {
                 return Err(DecodeErrors::Cancelled);
             }
-            for j in 0..mcu_width {
-                let dc_pred_id: Option<&mut i16> = component_buffer.dc(j + i * width_stride);
-
-                if let Some(dc_pred) = dc_pred_id {
-                    stream.decode_prog_dc_refine(&mut self.stream, dc_pred)?;
-                    self.todo -= 1;
-                    self.handle_rst_main(stream)?;
-                }
-            }
+            let units = [DcUnit {
+                component: k,
+                table: 0,
+                first: i * width_stride,
+                step: 1,
+            }];
+            self.decode_dc_refine_row(stream, buffer, &units, mcu_width)?;
         }
         Ok(())
     }
@@ -979,7 +988,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     let index = j + i * width_stride;
                     let (data, nonzero) = coefficients
                         .block(index)
-                        .ok_or(DecodeErrors::FormatStatic("Slice to Small"))?;
+                        .ok_or_else(|| DecodeErrors::FormatStatic("Slice to Small"))?;
 
                     let ac_table = BitStream::get_ac_table(&mut self.entropy_tables, ac_pos)?;
                     stream.decode_mcu_ac_first(&mut self.stream, ac_table, data, nonzero)?;
@@ -1028,7 +1037,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 let index = j + i * width_stride;
                 let (data, nonzero) = coefficients
                     .block(index)
-                    .ok_or(DecodeErrors::FormatStatic("Slice to Small"))?;
+                    .ok_or_else(|| DecodeErrors::FormatStatic("Slice to Small"))?;
 
                 let ac_table = BitStream::get_ac_table(&mut self.entropy_tables, ac_pos)?;
                 stream.decode_mcu_ac_refine(&mut self.stream, ac_table, data, nonzero)?;
@@ -1081,70 +1090,132 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 return Err(DecodeErrors::Cancelled);
             }
             let start_col = if i == first_row { first_col } else { 0 };
-            for j in start_col..self.mcu_x {
-                for k in 0..self.num_scans {
-                    let n = self.z_order[k as usize];
-                    let component = &self.components[n];
-                    let (horizontal, vertical, stride, dc_pos) = (
-                        component.horizontal_sample,
-                        component.vertical_sample,
-                        component.width_stride,
-                        component.dc_huff_table,
-                    );
-                    for v_samp in 0..vertical {
-                        for h_samp in 0..horizontal {
-                            let x2 = j * horizontal + h_samp;
-                            let y2 = i * vertical + v_samp;
-                            let position = x2 + y2 * (stride / 8);
-
-                            let Some(data) = buffer[n].dc(position) else {
-                                return Err(DecodeErrors::FormatStatic("Invalid image"));
-                            };
-
-                            self.decode_progressive_dc_first(
-                                stream,
-                                data,
-                                n,
-                                dc_pos,
-                                require_real_dc,
-                            )?;
-                        }
-                    }
-                }
-                self.todo -= 1;
-                self.handle_rst_main(stream)?;
-            }
+            let (units, count) = self.dc_units(i)?;
+            let cols = start_col..self.mcu_x;
+            self.decode_dc_first_row(
+                stream,
+                buffer,
+                &units[..count],
+                cols,
+                require_real_dc,
+                false,
+            )?;
             self.checkpoint_progressive_dc_first_row(stream, i + 1)?;
         }
         Ok(())
     }
 
-    fn decode_progressive_dc_first(
+    /// The blocks of an MCU of this scan in MCU row `row`, and how many.
+    fn dc_units(&self, row: usize) -> Result<([DcUnit; MAX_MCU_BLOCKS], usize), DecodeErrors> {
+        let mut units = [DcUnit::default(); MAX_MCU_BLOCKS];
+        let mut count = 0;
+        for &n in &self.z_order[..usize::from(self.num_scans)] {
+            let component = &self.components[n];
+            for v in 0..component.vertical_sample {
+                for h in 0..component.horizontal_sample {
+                    *units
+                        .get_mut(count)
+                        .ok_or_else(|| DecodeErrors::FormatStatic("Invalid image"))? = DcUnit {
+                        component: n,
+                        table: component.dc_huff_table,
+                        first: (row * component.vertical_sample + v) * (component.width_stride / 8)
+                            + h,
+                        step: component.horizontal_sample,
+                    };
+                    count += 1;
+                }
+            }
+        }
+        Ok((units, count))
+    }
+
+    /// Decodes the MCUs `cols` of a row in the first scan of the DC
+    /// coefficients. With `stop_when_dry`, returns `false` at the first MCU
+    /// that the data does not reach.
+    fn decode_dc_first_row(
         &mut self,
         stream: &mut BitStream,
-        value: &mut i16,
-        index: usize,
-        dc_pos: usize,
+        buffer: &mut [ProgressiveCoefficients; MAX_COMPONENTS],
+        units: &[DcUnit],
+        mut cols: Range<usize>,
         require_real_dc: bool,
-    ) -> Result<(), DecodeErrors> {
-        let dc_table = BitStream::get_dc_table(&mut self.entropy_tables, dc_pos)?;
-        let component = &mut self.components[index];
-        let mut prediction = component.dc_pred;
-        let mut decoded = *value;
-        stream.decode_prog_dc_first(
-            &mut self.stream,
-            dc_table,
-            &mut decoded,
-            &mut prediction,
-            !require_real_dc,
-        )?;
-        let seen = !stream.consumed_past_end() && !stream.consumed_marker_padding();
-        if require_real_dc && !seen {
-            return Err(DecodeErrors::ExhaustedData);
+        stop_when_dry: bool,
+    ) -> Result<bool, DecodeErrors> {
+        while !cols.is_empty() {
+            let run = cols.start..cols.end.min(cols.start.saturating_add(self.todo));
+            cols.start = run.end;
+            for col in run {
+                if stop_when_dry && !progressive_input_available(stream) {
+                    return Ok(false);
+                }
+                for unit in units {
+                    let value = buffer[unit.component]
+                        .dc(unit.first + col * unit.step)
+                        .ok_or_else(|| DecodeErrors::FormatStatic("Invalid image"))?;
+                    let table = BitStream::get_dc_table(&mut self.entropy_tables, unit.table)?;
+                    let component = &mut self.components[unit.component];
+                    let mut prediction = component.dc_pred;
+                    let mut decoded = *value;
+                    stream.decode_prog_dc_first(
+                        &mut self.stream,
+                        table,
+                        &mut decoded,
+                        &mut prediction,
+                        !require_real_dc,
+                    )?;
+                    if require_real_dc || !component.progressive_dc_seen {
+                        let seen = !stream.consumed_past_end() && !stream.consumed_marker_padding();
+                        if require_real_dc && !seen {
+                            return Err(DecodeErrors::ExhaustedData);
+                        }
+                        component.progressive_dc_seen |= seen;
+                    }
+                    *value = decoded;
+                    component.dc_pred = prediction;
+                }
+                self.todo -= 1;
+            }
+            self.handle_rst_main(stream)?;
         }
-        *value = decoded;
-        component.dc_pred = prediction;
-        component.progressive_dc_seen |= seen;
+        Ok(true)
+    }
+
+    /// Decodes a row of `count` MCUs in a scan that adds a bit to the DC
+    /// coefficients.
+    fn decode_dc_refine_row(
+        &mut self,
+        stream: &mut BitStream,
+        buffer: &mut [ProgressiveCoefficients; MAX_COMPONENTS],
+        units: &[DcUnit],
+        count: usize,
+    ) -> Result<(), DecodeErrors> {
+        let mut col = 0;
+        while col < count {
+            let run = col..count.min(col.saturating_add(self.todo));
+            col = run.end;
+            for col in run {
+                // Most often the bits for all blocks are there.
+                let mut bits = stream.take_held_bits(units.len());
+                for unit in units {
+                    let value = buffer[unit.component]
+                        .dc(unit.first + col * unit.step)
+                        .ok_or_else(|| DecodeErrors::FormatStatic("Invalid image"))?;
+                    match &mut bits {
+                        Some(bits) => {
+                            stream.refine_dc(value, *bits >> 63 != 0);
+                            *bits <<= 1;
+                        }
+                        None => stream.decode_prog_dc_refine(&mut self.stream, value)?,
+                    }
+                }
+                self.todo -= 1;
+            }
+            // Progressive does not record per-RST checkpoints: refine scans do
+            // read-modify-write on `buffer` and mid-scan resume would re-apply
+            // partial deltas. On EOF the decoder falls back to scan-start
+            // replay.
+            self.handle_rst_main(stream)?;
+        }
         Ok(())
     }
 
@@ -1162,33 +1233,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             if cancel.is_cancelled() {
                 return Err(DecodeErrors::Cancelled);
             }
-            for j in 0..self.mcu_x {
-                for k in 0..self.num_scans {
-                    let n = self.z_order[k as usize];
-                    let component = &self.components[n];
-
-                    for v_samp in 0..component.vertical_sample {
-                        for h_samp in 0..component.horizontal_sample {
-                            let x2 = j * component.horizontal_sample + h_samp;
-                            let y2 = i * component.vertical_sample + v_samp;
-                            let position = x2 + y2 * (component.width_stride / 8);
-
-                            let Some(data) = buffer[n].dc(position) else {
-                                return Err(DecodeErrors::FormatStatic("Invalid image"));
-                            };
-
-                            stream.decode_prog_dc_refine(&mut self.stream, data)?;
-                        }
-                    }
-                }
-                self.todo -= 1;
-
-                // Progressive does not record per-RST checkpoints —
-                // refine scans do read-modify-write on `buffer` and
-                // mid-scan resume would re-apply partial deltas. On
-                // EOF the decoder falls back to scan-start replay.
-                self.handle_rst_main(stream)?;
-            }
+            let (units, count) = self.dc_units(i)?;
+            self.decode_dc_refine_row(stream, buffer, &units[..count], self.mcu_x)?;
         }
         Ok(())
     }
@@ -1491,10 +1537,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 let step = component.width_stride * component.vertical_sample * 8;
                 // where we will be reading our pixels from.
                 let start = if bands.is_some() { 0 } else { i * step };
+                let start_block = start / DCT_BLOCK;
 
                 let slice = coefficients
                     .get(start..start + step)
-                    .ok_or(DecodeErrors::FormatStatic("Component buffer too small"))?;
+                    .ok_or_else(|| DecodeErrors::FormatStatic("Component buffer too small"))?;
 
                 let temp_channel = &mut component.raw_coeff;
 
@@ -1534,21 +1581,41 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                 "Invalid slice , would panic, invalid image",
                             ));
                         };
-                        // dequantize
-                        for ((x, out), qt_val) in
-                            qt_slice.iter().zip(tmp.iter_mut()).zip(qt_table.iter())
-                        {
-                            *out = i32::from(*x) * qt_val;
-                        }
-                        if let Some(smoothing) = &smoothing {
-                            smoothing.apply(j, i * component.vertical_sample + k, &mut tmp);
-                        }
+                        // The coefficients that are not zero, by zigzag index. With
+                        // smoothing, zeros become others.
+                        let mask = match &smoothing {
+                            None => coefficients
+                                .nonzero
+                                .get(start_block + k * mcu_x + j)
+                                .copied()
+                                .unwrap_or(u64::MAX),
+                            Some(_) => u64::MAX,
+                        };
+                        let idct = if mask & !1 == 0 {
+                            tmp[0] = i32::from(qt_slice[0]) * qt_table[0];
+                            self.idct_1x1_func
+                        } else {
+                            // dequantize
+                            for ((x, out), qt_val) in
+                                qt_slice.iter().zip(tmp.iter_mut()).zip(qt_table.iter())
+                            {
+                                *out = i32::from(*x) * qt_val;
+                            }
+                            if let Some(smoothing) = &smoothing {
+                                smoothing.apply(j, i * component.vertical_sample + k, &mut tmp);
+                            }
+                            if mask < 1 << 10 {
+                                self.idct_4x4_func
+                            } else {
+                                self.idct_func
+                            }
+                        };
                         // determine where to write.
                         let sl = &mut temp_channel[component.idct_pos..];
 
                         component.idct_pos += 8;
                         // tmp now contains a dequantized block so idct it
-                        (self.idct_func)(&mut tmp, sl, component.width_stride);
+                        idct(&mut tmp, sl, component.width_stride);
                     }
                     // after every write of 8, skip 7 since idct write stride wise 8 times.
                     //

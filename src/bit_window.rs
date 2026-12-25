@@ -186,7 +186,7 @@ impl<'a> BitWindow<'a> {
 
 /// Whether one of the eight bytes is 0xFF.
 #[inline(always)]
-const fn has_ff_byte(bytes: u64) -> bool {
+pub(crate) const fn has_ff_byte(bytes: u64) -> bool {
     // A byte carries into its neighbour only if it is 0xFF, so the answer for
     // all of them is exact.
     bytes & !bytes.wrapping_add(0x0101_0101_0101_0101) & 0x8080_8080_8080_8080 != 0
