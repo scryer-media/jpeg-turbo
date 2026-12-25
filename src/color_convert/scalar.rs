@@ -100,7 +100,7 @@ pub(crate) fn ycbcr_to_rgb_row_scalar<const CHANNELS: usize, const BGRA: bool>(
         );
     }
 
-    if width % 16 != 0 {
+    if !width.is_multiple_of(16) {
         let start = width - 16;
         ycbcr_to_rgb_block16::<CHANNELS, BGRA>(
             y_slice[start..width].try_into().unwrap(),

@@ -196,16 +196,13 @@ unsafe fn upsample_vertical_filtered<const ROUND: bool>(
 
     // Upsample the remainder. This may have some overlap, but that's fine.
     // Edition upgrade will fix this nested awfulness.
-    if let Some(rest) = input.last_chunk::<16>() {
-        if let Some(rest_near) = in_near.last_chunk::<16>() {
-            if let Some(rest_far) = in_far.last_chunk::<16>() {
-                if let Some(mut rest_top) = out_top.last_chunk_mut::<16>() {
-                    if let Some(mut rest_bottom) = out_bottom.last_chunk_mut::<16>() {
-                        upsample16(rest, rest_near, rest_far, &mut rest_top, &mut rest_bottom);
-                    }
-                }
-            }
-        }
+    if let Some(rest) = input.last_chunk::<16>()
+        && let Some(rest_near) = in_near.last_chunk::<16>()
+        && let Some(rest_far) = in_far.last_chunk::<16>()
+        && let Some(rest_top) = out_top.last_chunk_mut::<16>()
+        && let Some(rest_bottom) = out_bottom.last_chunk_mut::<16>()
+    {
+        upsample16(rest, rest_near, rest_far, rest_top, rest_bottom);
     }
 }
 

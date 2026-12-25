@@ -32,9 +32,9 @@ impl Add for YmmRegister {
         // SAFETY: a value of this type is only made by kernels that need AVX2, so the CPU
         // has it.
         unsafe {
-            return YmmRegister {
+            YmmRegister {
                 mm256: _mm256_add_epi32(self.mm256, rhs.mm256),
-            };
+            }
         }
     }
 }
@@ -49,9 +49,9 @@ impl Add<i32> for YmmRegister {
         unsafe {
             let tmp = _mm256_set1_epi32(rhs);
 
-            return YmmRegister {
+            YmmRegister {
                 mm256: _mm256_add_epi32(self.mm256, tmp),
-            };
+            }
         }
     }
 }
@@ -64,9 +64,9 @@ impl Sub for YmmRegister {
         // SAFETY: a value of this type is only made by kernels that need AVX2, so the CPU
         // has it.
         unsafe {
-            return YmmRegister {
+            YmmRegister {
                 mm256: _mm256_sub_epi32(self.mm256, rhs.mm256),
-            };
+            }
         }
     }
 }

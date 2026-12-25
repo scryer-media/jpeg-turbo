@@ -117,12 +117,12 @@ where
     }
 
     for (chunk_index, chunk) in bytes.chunks_mut(MARKER_BODY_CANCEL_CHUNK_SIZE).enumerate() {
-        if chunk_index > 0 {
-            if let Err(error) = decoder.check_cancelled() {
-                bytes.clear();
-                decoder.marker_body_scratch = bytes;
-                return Err(error);
-            }
+        if chunk_index > 0
+            && let Err(error) = decoder.check_cancelled()
+        {
+            bytes.clear();
+            decoder.marker_body_scratch = bytes;
+            return Err(error);
         }
         if let Err(error) = decoder.stream.read_exact_bytes(chunk) {
             bytes.clear();

@@ -30,7 +30,7 @@ use crate::errors::DecodeErrors;
 #[inline]
 fn blinn_8x8(in_val: u8, y: u8) -> u8 {
     let t = i32::from(in_val) * i32::from(y) + 128;
-    return ((t + (t >> 8)) >> 8) as u8;
+    ((t + (t >> 8)) >> 8) as u8
 }
 
 #[allow(
@@ -562,7 +562,7 @@ fn color_convert_ycbcr(
                 &mut 0,
             );
         }
-        if width % 16 != 0 {
+        if !width.is_multiple_of(16) {
             //we have more pixels in the end that can't be handled by the main loop.
             //move pointer back a little bit to get last 16 bytes,
             //color convert, and overwrite

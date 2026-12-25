@@ -1125,16 +1125,16 @@ where
                 "converted scanline staging size overflow",
             ))?;
         let mut staging = core::mem::take(&mut self.decoder.scanline_state.staging);
-        if staging.len() != staging_len {
-            if let Err(error) = try_resize_preserving(
+        if staging.len() != staging_len
+            && let Err(error) = try_resize_preserving(
                 &mut staging,
                 staging_len,
                 0,
                 "Could not allocate scanline staging buffer",
-            ) {
-                self.decoder.scanline_state.staging = staging;
-                return Err(error);
-            }
+            )
+        {
+            self.decoder.scanline_state.staging = staging;
+            return Err(error);
         }
         let result = self.decode_scanline_stripe(&mut staging, row_bytes);
         self.decoder.scanline_state.staging = staging;
@@ -1977,12 +1977,12 @@ where
                 self.options.max_height()
             )));
         }
-        if let Some(resolved) = self.resolved_dnl_height() {
-            if resolved != height {
-                return Err(DecodeErrors::Format(format!(
-                    "DNL height changed from {resolved} to {height} during replay"
-                )));
-            }
+        if let Some(resolved) = self.resolved_dnl_height()
+            && resolved != height
+        {
+            return Err(DecodeErrors::Format(format!(
+                "DNL height changed from {resolved} to {height} during replay"
+            )));
         }
         Ok(())
     }
@@ -2401,7 +2401,7 @@ where
             return None;
         }
 
-        return self.info.try_clone();
+        self.info.try_clone()
     }
 
     /// Return the number of bytes required to hold a decoded image frame
@@ -3413,11 +3413,9 @@ where
         let mut data =
             try_vec_with_capacity(total_len, "Could not allocate ICC profile buffer").ok()?;
         // assemble the data now
-        for chunk in marker_present.get(1..=num_markers)? {
-            if let Some(ch) = chunk {
-                try_extend_from_slice(&mut data, &ch.data, "Could not allocate ICC profile buffer")
-                    .ok()?;
-            }
+        for ch in marker_present.get(1..=num_markers)?.iter().flatten() {
+            try_extend_from_slice(&mut data, &ch.data, "Could not allocate ICC profile buffer")
+                .ok()?;
         }
 
         Some(data)
@@ -3435,7 +3433,7 @@ where
     ///    2. The image headers haven't been decoded
     #[must_use]
     pub fn exif(&self) -> Option<&Vec<u8>> {
-        return self.info.exif_data.as_ref();
+        self.info.exif_data.as_ref()
     }
     /// Return the XMP data for the file
     ///
@@ -3465,7 +3463,7 @@ where
     ///
     /// ```
     pub fn xmp(&self) -> Option<&Vec<u8>> {
-        return self.info.xmp_data.as_ref();
+        self.info.xmp_data.as_ref()
     }
     /// Return the IPTC data for the file
     ///
@@ -3479,7 +3477,7 @@ where
     ///    2. The image headers haven't been decoded
     #[must_use]
     pub fn iptc(&self) -> Option<&Vec<u8>> {
-        return self.info.iptc_data.as_ref();
+        self.info.iptc_data.as_ref()
     }
     /// Get the output colorspace the image pixels will be decoded into
     ///
@@ -3503,11 +3501,11 @@ where
     ///- `None
     #[must_use]
     pub fn output_colorspace(&self) -> Option<ColorSpace> {
-        return if self.headers_decoded {
+        if self.headers_decoded {
             Some(self.options.jpeg_get_out_colorspace())
         } else {
             None
-        };
+        }
     }
 
     fn ensure_supported_encoding(&self) -> Result<(), DecodeErrors> {
@@ -3724,11 +3722,11 @@ where
                 for comp in &mut self.components {
                     comp.dc_pred = 0;
                 }
-                if !self.is_progressive {
-                    if let Some(state) = self.scan_state.as_deref_mut() {
-                        state.baseline_components_seen = [false; MAX_COMPONENTS];
-                        state.baseline_scans_seen = 0;
-                    }
+                if !self.is_progressive
+                    && let Some(state) = self.scan_state.as_deref_mut()
+                {
+                    state.baseline_components_seen = [false; MAX_COMPONENTS];
+                    state.baseline_scans_seen = 0;
                 }
             }
             if checkpoint_view.is_none() && !had_progressive_view {
@@ -4278,12 +4276,12 @@ where
         mcu_stripe_index: usize,
         sink: &mut RawPlanesSink<'_, '_>,
     ) -> Result<(), DecodeErrors> {
-        if let Some(requested_stripe) = sink.requested_stripe {
-            if requested_stripe != mcu_stripe_index {
-                return Err(DecodeErrors::FormatStatic(
-                    "raw iMCU-row output advanced out of sequence",
-                ));
-            }
+        if let Some(requested_stripe) = sink.requested_stripe
+            && requested_stripe != mcu_stripe_index
+        {
+            return Err(DecodeErrors::FormatStatic(
+                "raw iMCU-row output advanced out of sequence",
+            ));
         }
 
         for (idx, comp) in self.components.iter().enumerate() {
@@ -4423,7 +4421,9 @@ where
             if luma_only && position > 0 {
                 break;
             }
-            if self.h_max % comp.horizontal_sample != 0 || self.v_max % comp.vertical_sample != 0 {
+            if !self.h_max.is_multiple_of(comp.horizontal_sample)
+                || !self.v_max.is_multiple_of(comp.vertical_sample)
+            {
                 return Err(DecodeErrors::Unsupported(
                     UnsupportedSchemes::FractionalSampling,
                 ));
@@ -4485,11 +4485,11 @@ where
     /// -  None : The image headers haven't been decoded
     #[must_use]
     pub const fn dimensions(&self) -> Option<(usize, usize)> {
-        return if self.headers_decoded {
+        if self.headers_decoded {
             Some((self.info.width as usize, self.info.height as usize))
         } else {
             None
-        };
+        }
     }
 
     /// Dimensions of packed output from [`Self::decode`] or [`Self::decode_into`],
@@ -5027,7 +5027,7 @@ mod planar_layout_helpers {
             let amplitude = u16::try_from(if dc > 0 { dc } else { 511 + dc }).unwrap();
             let mut bits = vec![0_u8];
             bits.extend((0..9).rev().map(|shift| ((amplitude >> shift) & 1) as u8));
-            bits.extend(core::iter::repeat(0).take(zero_runs));
+            bits.extend(std::iter::repeat_n(0, zero_runs));
             bits.extend_from_slice(&[1, 0]);
             while bits.len() % 8 != 0 {
                 bits.push(1);

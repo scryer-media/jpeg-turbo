@@ -212,7 +212,7 @@ fn a_truncated_scan_publishes_only_rows_the_data_held() {
         );
         let stable = decoder.decoded_output_bytes().unwrap_or(0);
         assert!(
-            &out[..stable] == &full[..stable],
+            out[..stable] == full[..stable],
             "cutoff {cutoff}: the stable prefix differs from the final decode"
         );
         let scanlines = decoder.decoded_scanlines().unwrap_or(0);

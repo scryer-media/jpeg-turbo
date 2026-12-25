@@ -75,76 +75,6 @@ fn prepare_baseline_coefficients(
     Ok(())
 }
 
-#[cfg(test)]
-mod coefficient_buffer_tests {
-
-    use super::{DCT_BLOCK, baseline_coefficient_count, prepare_baseline_coefficients};
-
-    #[test]
-    fn checked_geometry_counts_all_sampling_factors() {
-        assert_eq!(
-            baseline_coefficient_count(2, 3, 2, 4).unwrap(),
-            48 * DCT_BLOCK
-        );
-    }
-
-    #[test]
-    fn element_and_i32_byte_extent_overflows_are_rejected() {
-        for (width, height, horizontal, vertical) in [
-            (usize::MAX, 1, 1, 2),
-            (usize::MAX, 1, 2, 1),
-            (2, usize::MAX, 1, 1),
-            (usize::MAX / DCT_BLOCK + 1, 1, 1, 1),
-            // The element count fits usize, but its i32 byte extent does not.
-            (usize::MAX / DCT_BLOCK, 1, 1, 1),
-        ] {
-            let error =
-                baseline_coefficient_count(width, height, horizontal, vertical).unwrap_err();
-            assert!(!error.is_recoverable_eof());
-        }
-    }
-
-    #[test]
-    fn allocation_layout_boundary_is_checked_before_touching_existing_storage() {
-        let max_bytes = usize::try_from(isize::MAX).unwrap();
-        let max_mcus = max_bytes / core::mem::size_of::<i32>() / DCT_BLOCK;
-        assert_eq!(
-            baseline_coefficient_count(max_mcus, 1, 1, 1).unwrap(),
-            max_mcus * DCT_BLOCK
-        );
-        // This byte extent fits usize but exceeds Vec's isize allocation limit.
-        let mut buffer = vec![7; DCT_BLOCK];
-        let capacity = buffer.capacity();
-        assert!(prepare_baseline_coefficients(&mut buffer, max_mcus + 1, 1, 1, 1, false).is_err());
-        assert_eq!(buffer, [7; DCT_BLOCK]);
-        assert_eq!(buffer.capacity(), capacity);
-    }
-
-    #[test]
-    fn reservations_preserve_retries_and_reinitialize_fresh_or_changed_geometry() {
-        let mut buffer = vec![7; DCT_BLOCK];
-        let capacity = buffer.capacity();
-        prepare_baseline_coefficients(&mut buffer, 1, 1, 1, 1, true).unwrap();
-        assert_eq!(buffer, [7; DCT_BLOCK]);
-        assert_eq!(buffer.capacity(), capacity);
-
-        prepare_baseline_coefficients(&mut buffer, 1, 1, 1, 1, false).unwrap();
-        assert_eq!(buffer, [0; DCT_BLOCK]);
-        assert_eq!(buffer.capacity(), capacity);
-
-        buffer.fill(7);
-        prepare_baseline_coefficients(&mut buffer, 2, 1, 1, 1, true).unwrap();
-        assert_eq!(buffer, [0; 2 * DCT_BLOCK]);
-        assert!(buffer.capacity() >= 2 * DCT_BLOCK);
-
-        let capacity = buffer.capacity();
-        buffer.fill(7);
-        prepare_baseline_coefficients(&mut buffer, 1, 1, 1, 1, true).unwrap();
-        assert_eq!(buffer, [0; DCT_BLOCK]);
-        assert_eq!(buffer.capacity(), capacity);
-    }
-}
-
 struct McuWidthContext<'a> {
     mcu_width: usize,
     // Current MCU row, used when indexing progressive scratch buffers and checkpoints.
@@ -781,10 +711,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 if overread_rejected {
                     return Err(DecodeErrors::ExhaustedData);
                 }
-                if pull_stripe {
-                    if let McuContinuation::Terminate(reason) = &terminate {
-                        return Err(reason.raw_error());
-                    }
+                if pull_stripe && let McuContinuation::Terminate(reason) = &terminate {
+                    return Err(reason.raw_error());
                 }
 
                 if i + 1 == scan_mcu_height
@@ -807,13 +735,13 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     let final_pull_row =
                         output.requested_raw_stripe().is_some() && i + 1 == scan_mcu_height;
                     if pull_row_ready && self.pending_dnl_height.is_none() {
-                        if final_pull_row {
-                            if let McuContinuation::InterScanMarker(marker) = &terminate {
-                                // `check_stream_marker_after_mcu_width` removes the marker before
-                                // returning it. Keep it in the final-row checkpoint so a suspended
-                                // trailing marker sequence can replay from this exact boundary.
-                                *stream.marker() = Some(*marker);
-                            }
+                        if final_pull_row
+                            && let McuContinuation::InterScanMarker(marker) = &terminate
+                        {
+                            // `check_stream_marker_after_mcu_width` removes the marker before
+                            // returning it. Keep it in the final-row checkpoint so a suspended
+                            // trailing marker sequence can replay from this exact boundary.
+                            *stream.marker() = Some(*marker);
                         }
                         let dc_predictions = core::array::from_fn(|idx| {
                             self.components
@@ -890,14 +818,13 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                             && !self.is_interleaved
                             && !self.dnl_image
                             && stream.remaining_mcus_are_neutral()
+                            && let McuDecodeOutput::Pixels(pixels) = output
                         {
-                            if let McuDecodeOutput::Pixels(pixels) = output {
-                                self.fill_neutral_tail(pixels, &mut pixels_written, &mut cancel)?;
-                                self.mark_baseline_scan_components_complete(
-                                    &scan_components[..scan_component_count],
-                                );
-                                return Ok(());
-                            }
+                            self.fill_neutral_tail(pixels, &mut pixels_written, &mut cancel)?;
+                            self.mark_baseline_scan_components_complete(
+                                &scan_components[..scan_component_count],
+                            );
+                            return Ok(());
                         }
                     }
                     McuContinuation::AnotherSos if self.dnl_image => {
@@ -997,17 +924,17 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                             }
                             // Hit EOI
                             InterScanEnd::Eoi => {
-                                if all_components_in_first_scan {
-                                    if let McuDecodeOutput::Pixels(pixels) = output {
-                                        self.flush_into(
-                                            pixels,
-                                            has_delayed_rows,
-                                            width,
-                                            padded_width,
-                                            &mut pixels_written,
-                                            upsampler_scratch_space,
-                                        )?;
-                                    }
+                                if all_components_in_first_scan
+                                    && let McuDecodeOutput::Pixels(pixels) = output
+                                {
+                                    self.flush_into(
+                                        pixels,
+                                        has_delayed_rows,
+                                        width,
+                                        padded_width,
+                                        &mut pixels_written,
+                                        upsampler_scratch_space,
+                                    )?;
                                 }
                                 break;
                             }
@@ -1242,15 +1169,13 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             }
         }
 
-        if all_components_in_first_scan {
-            if let Some(final_stripe) = mcu_height.checked_sub(1) {
-                if let McuDecodeOutput::RawPlanes(raw_planes) = output {
-                    if raw_planes.requested_stripe == Some(final_stripe) {
-                        self.copy_raw_planes_for_mcu_stripe(final_stripe, raw_planes)?;
-                        self.invalidate_scan_checkpoint();
-                    }
-                }
-            }
+        if all_components_in_first_scan
+            && let Some(final_stripe) = mcu_height.checked_sub(1)
+            && let McuDecodeOutput::RawPlanes(raw_planes) = output
+            && raw_planes.requested_stripe == Some(final_stripe)
+        {
+            self.copy_raw_planes_for_mcu_stripe(final_stripe, raw_planes)?;
+            self.invalidate_scan_checkpoint();
         }
 
         trace!("Finished decoding image");
@@ -1402,7 +1327,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
         output.mark_source_complete();
 
-        return Ok(());
+        Ok(())
     }
 
     pub(crate) fn render_buffered_baseline_stripe(
@@ -1421,21 +1346,20 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     ) -> Result<McuContinuation, DecodeErrors> {
         let is_one_by_one = self.num_scans == 1 || !self.scan_subsampled;
 
-        if !PROGRESSIVE {
-            if let Some(scaled) = context.scaled.as_deref_mut() {
-                if let Some(result) = self.try_decode_mcu_width_scaled_fast(
-                    context.stream,
-                    context.tmp,
-                    scaled,
-                    context.mcu_width,
-                    context.mcu_row,
-                    context.start_col,
-                    context.is_last_row,
-                    !is_one_by_one,
-                ) {
-                    return result;
-                }
-            }
+        if !PROGRESSIVE
+            && let Some(scaled) = context.scaled.as_deref_mut()
+            && let Some(result) = self.try_decode_mcu_width_scaled_fast(
+                context.stream,
+                context.tmp,
+                scaled,
+                context.mcu_width,
+                context.mcu_row,
+                context.start_col,
+                context.is_last_row,
+                !is_one_by_one,
+            )
+        {
+            return result;
         }
 
         // The definition of MCU depends on the sampling factor of involved scans. When components
@@ -2954,7 +2878,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             && comps.len() == 3
             && width >= 32
             && width == padded_width
-            && width % 16 == 0
+            && width.is_multiple_of(16)
             && self.coeff == 1
             && self.v_max == 2
             && self.h_max == 2
@@ -3381,5 +3305,75 @@ impl TerminationReason {
             Self::UnexpectedMarker => "Unexpected marker during raw output",
         };
         DecodeErrors::FormatStatic(message)
+    }
+}
+
+#[cfg(test)]
+mod coefficient_buffer_tests {
+
+    use super::{DCT_BLOCK, baseline_coefficient_count, prepare_baseline_coefficients};
+
+    #[test]
+    fn checked_geometry_counts_all_sampling_factors() {
+        assert_eq!(
+            baseline_coefficient_count(2, 3, 2, 4).unwrap(),
+            48 * DCT_BLOCK
+        );
+    }
+
+    #[test]
+    fn element_and_i32_byte_extent_overflows_are_rejected() {
+        for (width, height, horizontal, vertical) in [
+            (usize::MAX, 1, 1, 2),
+            (usize::MAX, 1, 2, 1),
+            (2, usize::MAX, 1, 1),
+            (usize::MAX / DCT_BLOCK + 1, 1, 1, 1),
+            // The element count fits usize, but its i32 byte extent does not.
+            (usize::MAX / DCT_BLOCK, 1, 1, 1),
+        ] {
+            let error =
+                baseline_coefficient_count(width, height, horizontal, vertical).unwrap_err();
+            assert!(!error.is_recoverable_eof());
+        }
+    }
+
+    #[test]
+    fn allocation_layout_boundary_is_checked_before_touching_existing_storage() {
+        let max_bytes = usize::try_from(isize::MAX).unwrap();
+        let max_mcus = max_bytes / core::mem::size_of::<i32>() / DCT_BLOCK;
+        assert_eq!(
+            baseline_coefficient_count(max_mcus, 1, 1, 1).unwrap(),
+            max_mcus * DCT_BLOCK
+        );
+        // This byte extent fits usize but exceeds Vec's isize allocation limit.
+        let mut buffer = vec![7; DCT_BLOCK];
+        let capacity = buffer.capacity();
+        assert!(prepare_baseline_coefficients(&mut buffer, max_mcus + 1, 1, 1, 1, false).is_err());
+        assert_eq!(buffer, [7; DCT_BLOCK]);
+        assert_eq!(buffer.capacity(), capacity);
+    }
+
+    #[test]
+    fn reservations_preserve_retries_and_reinitialize_fresh_or_changed_geometry() {
+        let mut buffer = vec![7; DCT_BLOCK];
+        let capacity = buffer.capacity();
+        prepare_baseline_coefficients(&mut buffer, 1, 1, 1, 1, true).unwrap();
+        assert_eq!(buffer, [7; DCT_BLOCK]);
+        assert_eq!(buffer.capacity(), capacity);
+
+        prepare_baseline_coefficients(&mut buffer, 1, 1, 1, 1, false).unwrap();
+        assert_eq!(buffer, [0; DCT_BLOCK]);
+        assert_eq!(buffer.capacity(), capacity);
+
+        buffer.fill(7);
+        prepare_baseline_coefficients(&mut buffer, 2, 1, 1, 1, true).unwrap();
+        assert_eq!(buffer, [0; 2 * DCT_BLOCK]);
+        assert!(buffer.capacity() >= 2 * DCT_BLOCK);
+
+        let capacity = buffer.capacity();
+        buffer.fill(7);
+        prepare_baseline_coefficients(&mut buffer, 1, 1, 1, 1, true).unwrap();
+        assert_eq!(buffer, [0; DCT_BLOCK]);
+        assert_eq!(buffer.capacity(), capacity);
     }
 }

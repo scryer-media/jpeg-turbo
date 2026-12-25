@@ -214,7 +214,7 @@ impl BitStream {
         let k = (self.aligned_buffer >> 63) as u8;
         // discard a bit
         self.drop_bits_unpadded(1);
-        return k;
+        k
     }
 
     /// Peek `look_ahead` bits ahead without discarding them from the buffer
@@ -457,7 +457,7 @@ impl BitStream {
         // Update DC prediction
         *dc_prediction = dc_prediction.wrapping_add(symbol);
 
-        return Ok(true);
+        Ok(true)
     }
 
     /// Like `decode_dc` but we do not need the result of the component, we only want to remove it
@@ -485,7 +485,7 @@ impl BitStream {
             let _ = self.get_bits(symbol as u8);
         }
 
-        return Ok(true);
+        Ok(true)
     }
 }
 
@@ -619,7 +619,7 @@ impl BitStream {
                 if i32::from(self.bits_left) < length {
                     self.refill_progressive_dc(reader)?;
                 }
-                let code = self.peek_bits::<16>() as i32;
+                let code = self.peek_bits::<16>();
                 if code < table.maxcode[length as usize] {
                     symbol = i32::from(
                         table.values[(((code >> (16 - length)) + table.offset[length as usize])
@@ -1005,7 +1005,7 @@ impl BitStream {
                 self.buffer << (64 - self.bits_left)
             };
         }
-        return Ok(true);
+        Ok(true)
     }
 
     #[allow(
@@ -1423,7 +1423,7 @@ impl BitStream {
             }
         }
 
-        return self.finish_block(64);
+        self.finish_block(64)
     }
 
     /// Decode a DC block
@@ -1447,7 +1447,7 @@ impl BitStream {
             self.decode_dc(reader, dc_table, dc_prediction)?;
         }
         *block = (*dc_prediction as i16).wrapping_mul(self.successive_low_mask);
-        return Ok(());
+        Ok(())
     }
     #[inline]
     pub(crate) fn decode_prog_dc_refine<T>(
@@ -1670,7 +1670,7 @@ impl BitStream {
             self.eob_run -= 1;
         }
 
-        return Ok(true);
+        Ok(true)
     }
 
     pub(crate) fn update_progressive_params(
@@ -1747,7 +1747,7 @@ fn huff_extend(x: i32, s: i32) -> i32 {
 const fn has_zero(v: u32) -> bool {
     // Retrieved from Stanford bithacks
     // @ https://graphics.stanford.edu/~seander/bithacks.html#ZeroInWord
-    return !((((v & 0x7F7F_7F7F) + 0x7F7F_7F7F) | v) | 0x7F7F_7F7F) != 0;
+    !((((v & 0x7F7F_7F7F) + 0x7F7F_7F7F) | v) | 0x7F7F_7F7F) != 0
 }
 
 const fn has_byte(b: u32, val: u8) -> bool {

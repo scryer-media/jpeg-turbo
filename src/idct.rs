@@ -79,7 +79,7 @@ pub fn choose_idct_func(options: &DecoderOptions) -> IDCTPtr {
     }
     debug!("Using scalar integer IDCT");
     // use generic one
-    return idct_int;
+    idct_int
 }
 
 /// Choose a function to implement 4x4 IDCT.

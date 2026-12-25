@@ -315,7 +315,7 @@ pub unsafe fn ycbcr_h2v2_pair_neon<const CHANNELS: usize, const SWAP_RB: bool>(
     let chroma_w = width / 2;
     assert!(
         width >= 32
-            && width % 16 == 0
+            && width.is_multiple_of(16)
             && y_top.len() >= width
             && y_bot.len() >= width
             && cb_in.len() >= chroma_w

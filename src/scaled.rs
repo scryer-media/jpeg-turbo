@@ -199,8 +199,8 @@ impl ScaledOutput {
             // Match native component-size selection: e.g. half-scale 4:2:0
             // reconstructs 4x4 luma and 8x8 chroma, requiring no upsampling.
             while block_size < 8
-                && (h_max * minimum) % (component.horizontal_sample * block_size * 2) == 0
-                && (v_max * minimum) % (component.vertical_sample * block_size * 2) == 0
+                && (h_max * minimum).is_multiple_of(component.horizontal_sample * block_size * 2)
+                && (v_max * minimum).is_multiple_of(component.vertical_sample * block_size * 2)
             {
                 block_size *= 2;
             }
@@ -365,14 +365,14 @@ impl ScaledPlane {
         match (self.horizontal_expand, self.vertical_expand) {
             (1, 2) if self.fancy => {
                 let source_y = y / 2;
-                let ay = (if y % 2 == 0 {
+                let ay = (if y.is_multiple_of(2) {
                     source_y.saturating_sub(1)
                 } else {
                     source_y + 1
                 })
                 .min(self.height - 1);
                 let adj_row = &self.samples[ay * self.stride..][..self.width];
-                let bias = if y % 2 == 0 { 1 } else { 2 };
+                let bias = if y.is_multiple_of(2) { 1 } else { 2 };
                 let width = dst_width.min(self.width);
                 for x in 0..width {
                     dst[x] = (3 * src_row[x] + adj_row[x] + bias) >> 2;
@@ -409,7 +409,7 @@ impl ScaledPlane {
             }
             (2, 2) if self.fancy && self.width > 2 => {
                 let source_y = y / 2;
-                let ay = (if y % 2 == 0 {
+                let ay = (if y.is_multiple_of(2) {
                     source_y.saturating_sub(1)
                 } else {
                     source_y + 1
@@ -465,27 +465,33 @@ impl ScaledPlane {
         let source_x = x / self.horizontal_expand;
         let source_y = y / self.vertical_expand;
         let current = self.at(source_x, source_y);
-        let adjacent_x = if x % 2 == 0 {
+        let adjacent_x = if x.is_multiple_of(2) {
             source_x.saturating_sub(1)
         } else {
             source_x + 1
         };
-        let adjacent_y = if y % 2 == 0 {
+        let adjacent_y = if y.is_multiple_of(2) {
             source_y.saturating_sub(1)
         } else {
             source_y + 1
         };
         match (self.horizontal_expand, self.vertical_expand) {
             (2, 1) if self.fancy && self.width > 2 => {
-                (3 * current + self.at(adjacent_x, source_y) + if x % 2 == 0 { 1 } else { 2 }) >> 2
+                (3 * current
+                    + self.at(adjacent_x, source_y)
+                    + if x.is_multiple_of(2) { 1 } else { 2 })
+                    >> 2
             }
             (1, 2) if self.fancy => {
-                (3 * current + self.at(source_x, adjacent_y) + if y % 2 == 0 { 1 } else { 2 }) >> 2
+                (3 * current
+                    + self.at(source_x, adjacent_y)
+                    + if y.is_multiple_of(2) { 1 } else { 2 })
+                    >> 2
             }
             (2, 2) if self.fancy && self.width > 2 => {
                 let near = 3 * current + self.at(source_x, adjacent_y);
                 let far = 3 * self.at(adjacent_x, source_y) + self.at(adjacent_x, adjacent_y);
-                (3 * near + far + if x % 2 == 0 { 8 } else { 7 }) >> 4
+                (3 * near + far + if x.is_multiple_of(2) { 8 } else { 7 }) >> 4
             }
             _ => current,
         }

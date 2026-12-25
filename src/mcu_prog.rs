@@ -733,7 +733,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         stream: &BitStream,
         next_mcu_row: usize,
     ) -> Result<(), DecodeErrors> {
-        if next_mcu_row % PROGRESSIVE_CHECKPOINT_ROW_INTERVAL == 0
+        if next_mcu_row.is_multiple_of(PROGRESSIVE_CHECKPOINT_ROW_INTERVAL)
             && self.progressive_fine_checkpoints_enabled()
             && stream.overread_by() == 0
             && !stream.consumed_marker_padding()
@@ -1547,7 +1547,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
         self.progressive_render_incomplete = false;
 
-        return Ok(());
+        Ok(())
     }
 
     pub(crate) fn render_buffered_progressive_stripe(
@@ -1615,7 +1615,7 @@ where
             }
         }
     }
-    return Err(DecodeErrors::ExhaustedData);
+    Err(DecodeErrors::ExhaustedData)
 }
 
 #[cfg(test)]

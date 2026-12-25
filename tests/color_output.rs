@@ -338,9 +338,8 @@ fn multiband_two_component_rejects_mismatched_output_colorspaces() {
     }
 
     // 2-channel packed outputs and raw plane decoding keep working.
-    for out_cs in [ColorSpace::MultiBand(
-        core::num::NonZeroU32::new(2).unwrap(),
-    )] {
+    {
+        let out_cs = ColorSpace::MultiBand(core::num::NonZeroU32::new(2).unwrap());
         let options = DecoderOptions::default().jpeg_set_out_colorspace(out_cs);
         let pixels = JpegDecoder::new_with_options(ZCursor::new(data.as_slice()), options)
             .decode()

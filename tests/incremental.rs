@@ -2293,7 +2293,7 @@ fn pending_dnl_rejects_rows_beyond_buffered_entropy() {
             .windows(2)
             .rposition(|marker| marker == [0xFF, 0xD9])
             .unwrap();
-        candidate.splice(eoi..eoi, core::iter::repeat(0).take(trailing_bytes));
+        candidate.splice(eoi..eoi, std::iter::repeat_n(0, trailing_bytes));
         let options = DecoderOptions::default()
             .set_max_height(usize::from(declared_height))
             .jpeg_set_out_colorspace(ColorSpace::Luma)
@@ -3999,10 +3999,10 @@ fn assert_split_at_recovers(data: &[u8], cutoff_offset: usize, label: &str) {
     // If headers completed at cutoff, try to decode scan.
     if decoder.info().is_some() {
         let mut out = vec![0u8; decoder.output_buffer_size().unwrap()];
-        if let Err(ref e) = decoder.decode_into(&mut out) {
-            if !e.is_recoverable_eof() {
-                panic!("{label}: unexpected scan error at cutoff {cutoff_offset}: {e:?}");
-            }
+        if let Err(ref e) = decoder.decode_into(&mut out)
+            && !e.is_recoverable_eof()
+        {
+            panic!("{label}: unexpected scan error at cutoff {cutoff_offset}: {e:?}");
         }
     }
 
