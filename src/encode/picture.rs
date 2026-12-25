@@ -17,6 +17,7 @@ use super::{
     huffman::{Codes, Counts, Table},
     jpegli::{self, DeadZone},
     markers::{self, Sampling},
+    masks::{Base, Vectors},
     parallel,
     quant::{IMAGE_MAGICK, Quantizer},
     samples,
@@ -156,8 +157,10 @@ impl Component {
         if super::kernels::has_avx2() {
             #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
             fn wide(this: &mut Component, quantizer: &Quantizer, plain: bool, deringing: bool) {
-                let two = |samples: &[u8], line| {
-                    super::kernels::x86::forward_two(samples, line, deringing)
+                let widest = super::kernels::Avx512::get();
+                let two = |samples: &[u8], line| match widest {
+                    Some(widest) => widest.forward_two(samples, line, deringing),
+                    None => super::kernels::x86::forward_two(samples, line, deringing),
                 };
                 this.transform_with(quantizer, plain, deringing, Some(two));
             }
@@ -308,20 +311,40 @@ fn code<S: Sink>(scan: &Scan, components: &[Component], coder: &mut Coder, sink:
         sink: &mut S,
     ) {
         #[cfg(target_arch = "x86_64")]
-        if super::kernels::has_avx2() {
-            #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
-            fn wide<const KIND: u8, S: Sink>(
+        if KIND != entropy::DC_ALONE
+            && let Some(vectors) = super::kernels::Avx512::get()
+        {
+            #[target_feature(
+                enable = "avx2,bmi1,bmi2,lzcnt,popcnt,avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2"
+            )]
+            fn widest<const KIND: u8, S: Sink>(
+                vectors: super::kernels::Avx512,
                 scan: &Scan,
                 components: &[Component],
                 coder: &mut Coder,
                 sink: &mut S,
             ) {
-                code_with::<KIND, S>(scan, components, coder, sink);
+                code_with::<KIND, S>(vectors, scan, components, coder, sink);
             }
             // SAFETY: the CPU has these features.
-            return unsafe { wide::<KIND, S>(scan, components, coder, sink) };
+            return unsafe { widest::<KIND, S>(vectors, scan, components, coder, sink) };
         }
-        code_with::<KIND, S>(scan, components, coder, sink);
+        #[cfg(target_arch = "x86_64")]
+        if let Some(vectors) = super::kernels::Avx2::get() {
+            #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+            fn wide<const KIND: u8, S: Sink>(
+                vectors: super::kernels::Avx2,
+                scan: &Scan,
+                components: &[Component],
+                coder: &mut Coder,
+                sink: &mut S,
+            ) {
+                code_with::<KIND, S>(vectors, scan, components, coder, sink);
+            }
+            // SAFETY: the CPU has these features.
+            return unsafe { wide::<KIND, S>(vectors, scan, components, coder, sink) };
+        }
+        code_with::<KIND, S>(Base, scan, components, coder, sink);
     }
     match scan.kind() {
         entropy::SEQUENTIAL => of::<{ entropy::SEQUENTIAL }, S>(scan, components, coder, sink),
@@ -334,6 +357,7 @@ fn code<S: Sink>(scan: &Scan, components: &[Component], coder: &mut Coder, sink:
 /// `KIND` is that of the scan.
 #[inline(always)]
 fn code_with<const KIND: u8, S: Sink>(
+    vectors: impl Vectors,
     scan: &Scan,
     components: &[Component],
     coder: &mut Coder,
@@ -346,7 +370,7 @@ fn code_with<const KIND: u8, S: Sink>(
         for row in rows.take(component.blocks_high) {
             for block in &row[..component.blocks_wide] {
                 coder.unit(sink, &mut state);
-                coder.block::<KIND, S>(scan.first, block, sink, &mut state);
+                coder.block::<KIND, S>(vectors, scan.first, block, sink, &mut state);
             }
         }
         sink.put_back(state);
@@ -365,7 +389,13 @@ fn code_with<const KIND: u8, S: Sink>(
                 for row in y * component.vertical..(y + 1) * component.vertical {
                     let at = row * component.stride + x * component.horizontal;
                     for block in &component.blocks[at..at + component.horizontal] {
-                        coder.block::<KIND, S>(scan.first + number, block, sink, &mut state);
+                        coder.block::<KIND, S>(
+                            vectors,
+                            scan.first + number,
+                            block,
+                            sink,
+                            &mut state,
+                        );
                     }
                 }
             }
@@ -1098,25 +1128,27 @@ fn count_plain<const KIND: u8>(
     counter: &mut Counter,
 ) {
     #[cfg(target_arch = "x86_64")]
-    if super::kernels::has_avx2() {
+    if let Some(vectors) = super::kernels::Avx2::get() {
         #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
         fn wide<const KIND: u8>(
+            vectors: super::kernels::Avx2,
             options: &EncodeOptions<'_>,
             scan: &Scan,
             component: &Component,
             quantizer: &Quantizer,
             counter: &mut Counter,
         ) {
-            count_plain_with::<KIND>(options, scan, component, quantizer, counter);
+            count_plain_with::<KIND>(vectors, options, scan, component, quantizer, counter);
         }
         // SAFETY: the CPU has these features.
-        return unsafe { wide::<KIND>(options, scan, component, quantizer, counter) };
+        return unsafe { wide::<KIND>(vectors, options, scan, component, quantizer, counter) };
     }
-    count_plain_with::<KIND>(options, scan, component, quantizer, counter);
+    count_plain_with::<KIND>(Base, options, scan, component, quantizer, counter);
 }
 
 #[inline(always)]
 fn count_plain_with<const KIND: u8>(
+    vectors: impl Vectors,
     options: &EncodeOptions<'_>,
     scan: &Scan,
     component: &Component,
@@ -1130,7 +1162,7 @@ fn count_plain_with<const KIND: u8>(
         for block in &row[..component.blocks_wide] {
             coder.unit(counter, &mut state);
             let levels = quantizer.quantize(block);
-            coder.block::<KIND, _>(scan.first, &levels, counter, &mut state);
+            coder.block::<KIND, _>(vectors, scan.first, &levels, counter, &mut state);
         }
     }
     coder.finish(counter, &mut state);

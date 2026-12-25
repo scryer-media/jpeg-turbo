@@ -13,7 +13,7 @@ use super::{
     Block,
     entropy::{MAX_RUN, Scan, category},
     huffman::Counts,
-    masks::present,
+    masks::{Base, Symbols, Vectors},
 };
 
 /// Where the coefficients may be divided: the last one of the first scan.
@@ -116,19 +116,25 @@ impl Tally {
 
     pub(super) fn blocks(&mut self, blocks: &[Block]) {
         #[cfg(target_arch = "x86_64")]
-        if super::kernels::has_avx2() {
+        if let Some(vectors) = super::kernels::Avx512::get() {
+            // SAFETY: the CPU has these features.
+            return unsafe { widest(self, vectors, blocks) };
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(vectors) = super::kernels::Avx2::get() {
             #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
-            fn wide(this: &mut Tally, blocks: &[Block]) {
-                this.blocks_with(blocks);
+            fn wide(this: &mut Tally, vectors: super::kernels::Avx2, blocks: &[Block]) {
+                this.blocks_with(vectors, blocks);
             }
             // SAFETY: the CPU has these features.
-            return unsafe { wide(self, blocks) };
+            return unsafe { wide(self, vectors, blocks) };
         }
-        self.blocks_with(blocks);
+        self.blocks_with(Base, blocks);
     }
 
     #[inline(always)]
-    fn blocks_with(&mut self, blocks: &[Block]) {
+    fn blocks_with(&mut self, vectors: impl Vectors, blocks: &[Block]) {
+        let mut symbols = Symbols::NONE;
         for block in blocks {
             if self.interval > 0 {
                 if self.left == 0 {
@@ -137,7 +143,7 @@ impl Tally {
                 }
                 self.left -= 1;
             }
-            self.block(block);
+            self.block(vectors, block, &mut symbols);
         }
     }
 
@@ -153,9 +159,10 @@ impl Tally {
         self.runs.iter_mut().for_each(Runs::end);
     }
 
+    /// `symbols` is room for those of a block.
     #[inline(always)]
-    fn block(&mut self, block: &Block) {
-        let all = present(block, self.low) & !1;
+    fn block<V: Vectors>(&mut self, vectors: V, block: &Block, symbols: &mut Symbols) {
+        let all = vectors.present(block, self.low) & !1;
         if all == 0 {
             self.empty += 1;
             return;
@@ -163,21 +170,34 @@ impl Tally {
         self.add_empty();
 
         // The symbols in the scan of all coefficients.
-        let mut symbols = [0_u8; 64];
-        let mut left = all;
-        let mut next = 1;
-        while left != 0 {
-            let at = left.trailing_zeros() as usize & 63;
-            left &= left - 1;
-            let zeros = at - next;
-            next = at + 1;
-            let magnitude = i32::from(block[at].unsigned_abs() >> self.low);
-            let symbol = (zeros % 16 * 16) as u8 | category(magnitude) as u8;
-            symbols[at] = symbol;
-            let part = &mut self.parts[usize::from(PART[at]) % PARTS];
-            part[usize::from(symbol)] += 1;
-            if zeros > 15 {
-                part[0xF0] += zeros as u32 / 16;
+        let bits_of = |at: usize| category(i32::from(block[at].unsigned_abs() >> self.low));
+        let number = all.count_ones();
+        if number >= V::MANY {
+            let mut long = vectors.symbols(block, all, self.low, &PART, symbols);
+            let parts = self.parts.as_flattened_mut();
+            for &index in &symbols.index[..number as usize] {
+                parts[usize::from(index)] += 1;
+            }
+            while long != 0 {
+                let at = long.trailing_zeros() as usize & 63;
+                long &= long - 1;
+                let index = symbols.index[at] | 0xFF;
+                parts[usize::from(index) - 0x0F] += u32::from(symbols.zeros[at] / 16);
+            }
+        } else {
+            let mut left = all;
+            let mut next = 1;
+            while left != 0 {
+                let at = left.trailing_zeros() as usize & 63;
+                left &= left - 1;
+                let zeros = at - next;
+                next = at + 1;
+                let symbol = (zeros % 16 * 16) as u8 | bits_of(at) as u8;
+                let part = &mut self.parts[usize::from(PART[at]) % PARTS];
+                part[usize::from(symbol)] += 1;
+                if zeros > 15 {
+                    part[0xF0] += zeros as u32 / 16;
+                }
             }
         }
 
@@ -202,10 +222,10 @@ impl Tally {
                 // The DC coefficient stands for none before it.
                 let previous = 63 - (front | 1).leading_zeros() as usize;
                 if previous != division {
-                    let symbol = symbols[first & 63];
+                    let bits = bits_of(first & 63) as u8;
                     let behind = &mut self.behind[number];
                     let mut change = |zeros: usize, by: u32| {
-                        let symbol = (zeros % 16 * 16) as u8 | symbol & 15;
+                        let symbol = (zeros % 16 * 16) as u8 | bits;
                         let count = &mut behind[usize::from(symbol)];
                         *count = count.wrapping_add(by);
                         let count = &mut behind[0xF0];
@@ -264,6 +284,15 @@ impl Tally {
         }
         Some(counts.map(u64::from))
     }
+}
+
+/// [`Tally::blocks`] for a CPU with AVX-512.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(
+    enable = "avx2,bmi1,bmi2,lzcnt,popcnt,avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2"
+)]
+pub(super) fn widest(tally: &mut Tally, vectors: impl Vectors, blocks: &[Block]) {
+    tally.blocks_with(vectors, blocks);
 }
 
 #[cfg(test)]
@@ -330,6 +359,7 @@ mod tests {
                     for block in &blocks {
                         coder.unit(&mut counter, &mut state);
                         coder.block::<{ super::super::entropy::FIRST_AC }, _>(
+                            Base,
                             0,
                             block,
                             &mut counter,

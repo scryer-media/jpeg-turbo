@@ -219,7 +219,17 @@ fn cpu_levels() -> Vec<(&'static str, bool)> {
     {
         use std::arch::is_x86_feature_detected as has;
         let avx2 = has!("avx2") && has!("bmi1") && has!("bmi2") && has!("lzcnt");
-        vec![("sse2", true), ("avx2", avx2)]
+        let avx512 = has!("popcnt")
+            && has!("avx512f")
+            && has!("avx512bw")
+            && has!("avx512vl")
+            && has!("avx512vbmi")
+            && has!("avx512vbmi2");
+        vec![
+            ("sse2", true),
+            ("avx2", avx2),
+            ("avx512icl", avx2 && avx512),
+        ]
     }
     #[cfg(not(target_arch = "x86_64"))]
     {

@@ -193,6 +193,9 @@ mod tests {
                     let left = forward_bytes(&rows, 11, or_white);
                     let right = (!or_white || !is_white).then_some(right);
                     assert_eq!(two, [left, right]);
+                    if let Some(widest) = kernels::Avx512::get() {
+                        assert_eq!(widest.forward_two(&wide, 23, or_white), two);
+                    }
                 }
             }
         };

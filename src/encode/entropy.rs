@@ -37,7 +37,7 @@
 use super::{
     Block,
     bits::{AC, DC, Sink},
-    masks::{nonzero, present, refined},
+    masks::Vectors,
 };
 
 /// The longest run of blocks without coefficients that one symbol can say.
@@ -157,9 +157,11 @@ impl Coder {
     }
 
     /// The next block, which is of `component`. `KIND` is that of the scan.
+    /// `vectors` finds the coefficients that matter.
     #[inline(always)]
     pub(super) fn block<const KIND: u8, S: Sink>(
         &mut self,
+        vectors: impl Vectors,
         component: usize,
         block: &Block,
         sink: &mut S,
@@ -169,10 +171,10 @@ impl Coder {
             DC_ALONE => self.dc(component, block, sink, state),
             SEQUENTIAL => {
                 self.dc(component, block, sink, state);
-                sequential_ac(AC + usize::from(component > 0), block, sink, state);
+                sequential_ac(vectors, AC + usize::from(component > 0), block, sink, state);
             }
-            FIRST_AC => self.first_ac(block, sink, state),
-            _ => self.refine_ac(block, sink, state),
+            FIRST_AC => self.first_ac(vectors, block, sink, state),
+            _ => self.refine_ac(vectors, block, sink, state),
         }
     }
 
@@ -209,10 +211,16 @@ impl Coder {
 
     /// A first scan of AC coefficients.
     #[inline(always)]
-    fn first_ac<S: Sink>(&mut self, block: &Block, sink: &mut S, state: &mut S::State) {
+    fn first_ac<S: Sink>(
+        &mut self,
+        vectors: impl Vectors,
+        block: &Block,
+        sink: &mut S,
+        state: &mut S::State,
+    ) {
         let Scan { from, to, low, .. } = self.scan;
         // Towards zero, unlike the DC coefficient.
-        let mut present = present(block, low) & self.range;
+        let mut present = vectors.present(block, low) & self.range;
         if present != 0 {
             self.finish(sink, state);
         }
@@ -234,9 +242,15 @@ impl Coder {
 
     /// A scan that adds one bit to AC coefficients.
     #[inline(always)]
-    fn refine_ac<S: Sink>(&mut self, block: &Block, sink: &mut S, state: &mut S::State) {
+    fn refine_ac<S: Sink>(
+        &mut self,
+        vectors: impl Vectors,
+        block: &Block,
+        sink: &mut S,
+        state: &mut S::State,
+    ) {
         let Scan { from, to, low, .. } = self.scan;
-        let refined = refined(block, low);
+        let refined = vectors.refined(block, low);
         let mut present = refined.present & self.range;
         // The last coefficient that was zero until now, or the DC coefficient,
         // which is not in the scan, when there is none.
@@ -289,8 +303,14 @@ impl Coder {
 
 /// The AC coefficients of a block in a sequential scan.
 #[inline(always)]
-fn sequential_ac<S: Sink>(table: usize, block: &Block, sink: &mut S, state: &mut S::State) {
-    let mut present = nonzero(block) & !1;
+fn sequential_ac<S: Sink>(
+    vectors: impl Vectors,
+    table: usize,
+    block: &Block,
+    sink: &mut S,
+    state: &mut S::State,
+) {
+    let mut present = vectors.nonzero(block) & !1;
     let mut next = 1;
     while present != 0 {
         let at = present.trailing_zeros() & 63;

@@ -189,6 +189,8 @@ pack! {
     packed_to_16, "vpackssdw";
     /// 32 bits with a sign to 16 without one.
     packed_to_u16, "vpackusdw";
+    /// 16 bits with a sign to 8.
+    packed, "vpacksswb";
     /// 16 bits with a sign to 8 without one.
     packed_to_u8, "vpackuswb";
 }

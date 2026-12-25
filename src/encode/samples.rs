@@ -125,7 +125,10 @@ mod tests {
                 convert(pixels, y, cb, cr);
                 planes
             };
-            assert_eq!(run(ycbcr_row::<N>), run(portable_row::<N>), "{width}");
+            kernels::each_level(|level| {
+                let (found, expected) = (run(ycbcr_row::<N>), run(portable_row::<N>));
+                assert_eq!(found, expected, "{width} {level}");
+            });
         }
         let mut state = 1_u32;
         for width in (0..150).chain([4096, 4097]) {

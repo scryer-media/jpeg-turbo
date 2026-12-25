@@ -2,12 +2,20 @@
 //!
 //! What runs everywhere is beside each caller, and is the definition: a kernel
 //! gives the same integers for every input it is given. NEON and SSE2 are there
-//! on every CPU of their architectures; whether AVX2 is, is asked at run time.
+//! on every CPU of their architectures; whether AVX2 and AVX-512 are, is asked at
+//! run time.
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+#[cfg(target_arch = "x86_64")]
+mod avx512;
 #[cfg(target_arch = "aarch64")]
 pub(super) mod neon;
 #[cfg(target_arch = "x86_64")]
 pub(super) mod x86;
+
+#[cfg(target_arch = "x86_64")]
+pub(super) use {avx2::Avx2, avx512::Avx512};
 
 /// What the vector code may use. Each level has all that those before it have.
 #[cfg(target_arch = "x86_64")]
@@ -17,25 +25,38 @@ pub(super) enum Level {
     Sse2,
     /// AVX2, BMI1, BMI2 and LZCNT.
     Avx2,
+    /// Also POPCNT and, of AVX-512, F, BW, VL, VBMI and VBMI2, which Ice
+    /// Lake was the first to have together, and Zen 4 of AMD's. The CPUs with
+    /// less of AVX-512 slow down for it the most, so they use AVX2.
+    Avx512,
 }
 
 #[cfg(target_arch = "x86_64")]
 impl Level {
     /// The names that the variable `JPEG_TURBO_CPU_LEVEL` may have.
     #[cfg(any(test, jpeg_turbo_cpu_level))]
-    pub(super) const ALL: [(&'static str, Self); 2] = [("sse2", Self::Sse2), ("avx2", Self::Avx2)];
+    pub(super) const ALL: [(&'static str, Self); 3] = [
+        ("sse2", Self::Sse2),
+        ("avx2", Self::Avx2),
+        ("avx512icl", Self::Avx512),
+    ];
 
     /// The level of this CPU. Every feature is asked for by itself.
     fn detected() -> Self {
-        if is_x86_feature_detected!("avx2")
+        let has_avx2 = is_x86_feature_detected!("avx2")
             && is_x86_feature_detected!("bmi1")
             && is_x86_feature_detected!("bmi2")
-            && is_x86_feature_detected!("lzcnt")
-        {
-            Self::Avx2
-        } else {
-            Self::Sse2
+            && is_x86_feature_detected!("lzcnt");
+        if !has_avx2 {
+            return Self::Sse2;
         }
+        let has_avx512 = is_x86_feature_detected!("popcnt")
+            && is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512bw")
+            && is_x86_feature_detected!("avx512vl")
+            && is_x86_feature_detected!("avx512vbmi")
+            && is_x86_feature_detected!("avx512vbmi2");
+        if has_avx512 { Self::Avx512 } else { Self::Avx2 }
     }
 
     /// The level that is used.
