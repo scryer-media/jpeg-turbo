@@ -38,9 +38,13 @@ resolver = "3"
 [dependencies]
 
 # With this cfg the variable JPEG_TURBO_CPU_LEVEL holds the crate to a CPU level,
-# for `cargo xtask ci test-levels`.
+# for `cargo xtask ci test-levels`. cargo-fuzz sets `fuzzing`, with which the
+# smallest pictures are divided among threads too.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(jpeg_turbo_cpu_level)"] }
+unexpected_cfgs = { level = "warn", check-cfg = [
+    "cfg(jpeg_turbo_cpu_level)",
+    "cfg(fuzzing)",
+] }
 
 # The kernels index several arrays by one counter and take a plane or a row per
 # argument.

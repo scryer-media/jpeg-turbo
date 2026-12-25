@@ -1,69 +1,16 @@
 #![no_main]
 
 //! Opens any bytes with `read` under small limits and decodes what it accepts
-//! to every form of output at every size. Nothing may panic, hang or read out of bounds, no
-//! decode may allocate more than `memory_estimate` gave for it, and all forms
-//! of output have to agree on the pixels.
+//! to every form of output at every size, on one thread and on several. Nothing
+//! may panic, hang or read out of bounds, no decode may allocate more than
+//! `memory_estimate` gave for it, and all forms of output have to agree on the
+//! pixels.
 
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    sync::atomic::{AtomicUsize, Ordering::Relaxed},
-};
+mod counted;
 
+use counted::measure;
 use jpeg_turbo::{DecodeError, DecodeLimits, DecodeOutput, Scale, Still, Truncated, read};
 use libfuzzer_sys::fuzz_target;
-
-/// The system's allocator, and how much of it is in use.
-struct Counted;
-
-static USED: AtomicUsize = AtomicUsize::new(0);
-static MOST: AtomicUsize = AtomicUsize::new(0);
-
-fn add(bytes: usize) {
-    let used = USED.fetch_add(bytes, Relaxed) + bytes;
-    MOST.fetch_max(used, Relaxed);
-}
-
-// SAFETY: every call goes on to the system's allocator as it is.
-unsafe impl GlobalAlloc for Counted {
-    unsafe fn alloc(&self, block: Layout) -> *mut u8 {
-        add(block.size());
-        // SAFETY: the caller keeps the rules of this same call.
-        unsafe { System.alloc(block) }
-    }
-
-    unsafe fn alloc_zeroed(&self, block: Layout) -> *mut u8 {
-        add(block.size());
-        // SAFETY: the caller keeps the rules of this same call.
-        unsafe { System.alloc_zeroed(block) }
-    }
-
-    unsafe fn realloc(&self, old: *mut u8, block: Layout, size: usize) -> *mut u8 {
-        // Both are there while the contents move.
-        add(size);
-        // SAFETY: the caller keeps the rules of this same call.
-        let new = unsafe { System.realloc(old, block, size) };
-        USED.fetch_sub(block.size(), Relaxed);
-        new
-    }
-
-    unsafe fn dealloc(&self, old: *mut u8, block: Layout) {
-        // SAFETY: the caller keeps the rules of this same call.
-        unsafe { System.dealloc(old, block) };
-        USED.fetch_sub(block.size(), Relaxed);
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: Counted = Counted;
-
-/// What `work` gives, and the most bytes it had allocated.
-fn measure<T>(work: impl FnOnce() -> T) -> (T, u64) {
-    let before = USED.load(Relaxed);
-    MOST.store(before, Relaxed);
-    let result = work();
-    (result, (MOST.load(Relaxed) - before) as u64)
-}
 
 const MAX_METADATA_BYTES: u64 = 1 << 16;
 const MAX_MEMORY: u64 = 4 << 20;
@@ -113,38 +60,42 @@ fn pixels(still: &Still<'_>, output: DecodeOutput) -> Pixels {
     Ok(result?.unwrap_or(out))
 }
 
-/// Holds two forms of output to each other. One may be over the limit on
-/// memory where the other is not.
-fn same(one: &Pixels, other: &Pixels, what: &str) {
-    let refused = |pixels: &Pixels| matches!(pixels, Err(DecodeError::TooMuchMemory { .. }));
-    if !refused(one) && !refused(other) {
-        assert!(
-            one == other,
-            "{what}: {:?} and {:?}",
-            one.as_ref().map(Vec::len),
-            other.as_ref().map(Vec::len)
-        );
+/// Holds two decodes to each other. One may be over the limit on memory where
+/// the other is not.
+fn same<T: PartialEq>(one: &Result<T, DecodeError>, other: &Result<T, DecodeError>, what: &str) {
+    let refused = |result| matches!(result, Some(DecodeError::TooMuchMemory { .. }));
+    let errors = [one, other].map(|result| result.as_ref().err().copied());
+    if !errors.into_iter().any(refused) {
+        assert!(one == other, "{what}: {errors:?}");
     }
 }
 
 /// Takes the components, and holds the calls to each other: every row of the
-/// picture and of each component comes once, from the top down.
-fn check_coded(still: &Still<'_>) {
+/// picture and of each component comes once, from the top down. Gives a hash of
+/// the samples of each.
+fn coded(still: &Still<'_>) -> Result<[u64; 4], DecodeError> {
     let estimate = still
         .memory_estimate(DecodeOutput::CodedRows)
         .expect("every form has an estimate");
     let mut next = 0;
     let mut ends = [0; 4];
+    let mut hashes = [0xcbf2_9ce4_8422_2325_u64; 4];
     let (result, taken) = measure(|| {
         still.decode_coded_rows(|coded| {
             assert_eq!(coded.rows().start, next);
             assert!(!coded.rows().is_empty());
             next = coded.rows().end;
-            for (plane, end) in coded.planes().iter().zip(&mut ends) {
+            let planes = coded.planes().iter().zip(&mut ends).zip(&mut hashes);
+            for ((plane, end), hash) in planes {
                 assert_eq!(plane.rows().start, *end);
                 assert!(!plane.rows().is_empty());
                 *end = plane.rows().end;
                 assert_eq!(plane.samples().len(), plane.stride() * plane.rows().len());
+                for row in plane.samples().chunks(plane.stride()) {
+                    for &sample in &row[..plane.width() as usize] {
+                        *hash = (*hash ^ u64::from(sample)).wrapping_mul(0x0100_0000_01b3);
+                    }
+                }
             }
             Ok::<(), DecodeError>(())
         })
@@ -158,10 +109,11 @@ fn check_coded(still: &Still<'_>) {
     if result.is_ok() {
         assert_eq!(next, still.scaled_height());
     }
+    result.map(|()| hashes)
 }
 
-fn check(still: &Still<'_>) {
-    check_coded(still);
+/// Decodes on one thread, and then to most forms again on `threads`.
+fn check(still: &Still<'_>, threads: u16) {
     let rgb = pixels(still, DecodeOutput::ToRgb8);
     let rgba = pixels(still, DecodeOutput::ToRgba8);
     let gray = pixels(still, DecodeOutput::ToGray8);
@@ -185,12 +137,19 @@ fn check(still: &Still<'_>) {
         &pixels(still, DecodeOutput::WriteGray8),
         "grey written",
     );
-    for bands in [true, false] {
-        let still = &still.clone().with_progressive_bands(bands);
-        same(&rgb, &pixels(still, DecodeOutput::RgbRows), "RGB rows");
-        same(&rgba, &pixels(still, DecodeOutput::PixelRows), "RGBA rows");
-        if !still.is_progressive() {
-            break;
+    let components = coded(still);
+    let several = still.clone().with_threads(threads);
+    same(&rgb, &pixels(&several, DecodeOutput::ToRgb8), "threads");
+    same(&gray, &pixels(&several, DecodeOutput::ToGray8), "threads");
+    for still in [still, &several] {
+        for bands in [true, false] {
+            let still = &still.clone().with_progressive_bands(bands);
+            same(&rgb, &pixels(still, DecodeOutput::RgbRows), "RGB rows");
+            same(&rgba, &pixels(still, DecodeOutput::PixelRows), "RGBA rows");
+            same(&components, &coded(still), "components");
+            if !still.is_progressive() {
+                break;
+            }
         }
     }
     for (pixels, len) in [
@@ -237,9 +196,12 @@ fuzz_target!(|file: &[u8]| {
         still.is_monochrome()
     );
 
+    // Any number that follows from the file will do.
+    let threads = 2 + (file.len() % 3) as u16;
     for truncated in [Truncated::Refuse, Truncated::Fill] {
         for scale in [Scale::Full, Scale::Half, Scale::Quarter, Scale::Eighth] {
-            check(&still.clone().with_truncated(truncated).with_scale(scale));
+            let still = still.clone().with_truncated(truncated).with_scale(scale);
+            check(&still, threads);
         }
     }
 });

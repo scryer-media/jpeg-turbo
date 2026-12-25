@@ -6,10 +6,12 @@ directory, so that the pin applies. The images of the tests are the seeds; new
 finds go to `corpus/<target>`:
 
 ```sh
-mkdir -p corpus/decode corpus/read
+mkdir -p corpus/decode corpus/read corpus/transcode
 cargo fuzz build
 cargo fuzz run decode corpus/decode ../tests/images ../tests/truncation -- -max_total_time=60
 cargo fuzz run read corpus/read ../tests/images ../tests/truncation -- -max_total_time=60
+cargo fuzz run transcode corpus/transcode ../tests/images ../tests/truncation ../tests/generated \
+    -- -max_total_time=60
 ```
 
 `decode` hands any bytes to the decoder, for every colour space it can put
@@ -19,20 +21,31 @@ same bytes.
 
 `read` opens any bytes under small `DecodeLimits` and decodes what is accepted
 to every form of output at every size, with files that are cut short refused and
-filled in.
-It fails on a panic, on a read out of bounds, when a decode allocates more than
-`memory_estimate` gave for it, and when the forms of output do not agree on the
-pixels.
+filled in, in bands and not, on one thread and on two to four. It fails on a
+panic, on a read out of bounds, when a decode allocates more than
+`memory_estimate` gave for it, and when two ways of decoding do not agree on the
+pixels, the components or the error.
 
-`encode` makes a small picture and options for it from any bytes. It fails on a
-panic, when the file does not decode to the size of the picture, and when
-`RowEncoder` writes another file for some groups of rows or some number of
-threads. It has no seeds:
+`transcode` reads any bytes and passes the rows of the components on to a
+`RowWriter`, with a size, options and threads that follow from the bytes. It
+fails on a panic, when the encoder refuses rows of a layout that it writes, and
+when the new file does not read again with the same size, layout and number of
+rows.
+
+`encode` makes a small picture, of pixels or of planes, and options for it from
+any bytes. It encodes it whole, and again whole or in groups of rows, held or
+written, on up to four threads and under a limit of what `memory_estimate` gives.
+It fails on a panic, when the two files differ, when the second encode allocates
+more than its limit or is not refused under a lower one, and when the file does
+not decode to the size of the picture. It takes any files for seeds, or none:
 
 ```sh
 mkdir -p corpus/encode
-cargo fuzz run encode corpus/encode -- -max_total_time=60
+cargo fuzz run encode corpus/encode ../tests/truncation -- -max_total_time=60
 ```
+
+The pin is only followed by the `cargo` of rustup. If `PATH` has another first,
+put the folder that `rustup which cargo` names in front of it.
 
 ## Against libjpeg-turbo
 

@@ -50,6 +50,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "transcode"
+path = "fuzz_targets/transcode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "decode_vs_reference"
 path = "fuzz_targets/decode_vs_reference.rs"
 required-features = ["reference"]

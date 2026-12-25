@@ -45,7 +45,7 @@ const STOPPED: DecodeErrors = DecodeErrors::FormatStatic("A decoding thread stop
 
 /// Below this many pixels an image is decoded on the caller's thread alone:
 /// starting threads would take longer than they save.
-#[cfg(not(test))]
+#[cfg(not(any(test, fuzzing)))]
 const LEAST_PIXELS: usize = 1 << 17;
 /// Each thread after the second needs this many more.
 const THREAD_PIXELS: usize = 1 << 19;
@@ -95,7 +95,7 @@ impl Division {
             Source::Whole => MOST_WHOLE,
             Source::Bands => MOST_BANDS,
         };
-        let paying = if cfg!(test) {
+        let paying = if cfg!(any(test, fuzzing)) {
             MOST_WHOLE
         } else {
             2 + pixels / THREAD_PIXELS
@@ -109,13 +109,13 @@ impl Division {
     }
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, fuzzing)))]
 const fn least_pixels() -> usize {
     LEAST_PIXELS
 }
 
-/// The images of the unit tests are small.
-#[cfg(test)]
+/// The images of the unit tests and of the fuzz targets are small.
+#[cfg(any(test, fuzzing))]
 const fn least_pixels() -> usize {
     0
 }
