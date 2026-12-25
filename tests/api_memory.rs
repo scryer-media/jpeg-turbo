@@ -1,0 +1,390 @@
+//! `Still::memory_estimate` against what a decode takes from the allocator.
+
+use std::{
+    alloc::{GlobalAlloc, Layout as Block, System},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+};
+
+use jpeg_turbo::{Color, DecodeError, DecodeLimits, DecodeOutput, Still, Truncated, read};
+
+/// The system's allocator, and how much of it is in use.
+struct Counted;
+
+static USED: AtomicUsize = AtomicUsize::new(0);
+static MOST: AtomicUsize = AtomicUsize::new(0);
+/// The tests measure one at a time.
+static ALONE: Mutex<()> = Mutex::new(());
+
+fn add(bytes: usize) {
+    let used = USED.fetch_add(bytes, SeqCst) + bytes;
+    MOST.fetch_max(used, SeqCst);
+}
+
+// SAFETY: every call goes on to the system's allocator as it is.
+unsafe impl GlobalAlloc for Counted {
+    unsafe fn alloc(&self, block: Block) -> *mut u8 {
+        add(block.size());
+        // SAFETY: the caller keeps the rules of this same call.
+        unsafe { System.alloc(block) }
+    }
+
+    unsafe fn alloc_zeroed(&self, block: Block) -> *mut u8 {
+        add(block.size());
+        // SAFETY: the caller keeps the rules of this same call.
+        unsafe { System.alloc_zeroed(block) }
+    }
+
+    unsafe fn realloc(&self, old: *mut u8, block: Block, size: usize) -> *mut u8 {
+        // Both are there while the contents move.
+        add(size);
+        // SAFETY: the caller keeps the rules of this same call.
+        let new = unsafe { System.realloc(old, block, size) };
+        USED.fetch_sub(block.size(), SeqCst);
+        new
+    }
+
+    unsafe fn dealloc(&self, old: *mut u8, block: Block) {
+        // SAFETY: the caller keeps the rules of this same call.
+        unsafe { System.dealloc(old, block) };
+        USED.fetch_sub(block.size(), SeqCst);
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counted = Counted;
+
+/// What an estimate may be over twice what was measured.
+const SLACK: u64 = 1 << 20;
+
+const OUTPUTS: [DecodeOutput; 8] = [
+    DecodeOutput::WriteRgba8,
+    DecodeOutput::WriteRgb8,
+    DecodeOutput::WriteGray8,
+    DecodeOutput::ToRgba8,
+    DecodeOutput::ToRgb8,
+    DecodeOutput::ToGray8,
+    DecodeOutput::PixelRows,
+    DecodeOutput::RgbRows,
+];
+
+fn run(still: &Still<'_>, output: DecodeOutput, buffer: &mut [u8]) -> Result<(), DecodeError> {
+    match output {
+        DecodeOutput::WriteRgba8 => still.write_rgba8(&mut buffer[..still.rgba_len()]),
+        DecodeOutput::WriteRgb8 => still.write_rgb8(&mut buffer[..still.rgb_len()]),
+        DecodeOutput::WriteGray8 => still.write_gray8(&mut buffer[..still.gray_len()]),
+        DecodeOutput::ToRgba8 => still.to_rgba8().map(drop),
+        DecodeOutput::ToRgb8 => still.to_rgb8().map(drop),
+        DecodeOutput::ToGray8 => still.to_gray8().map(drop),
+        DecodeOutput::PixelRows => still.decode_pixel_rows(|_| Ok(())),
+        DecodeOutput::RgbRows => still.decode_rgb_rows(|_| Ok(())),
+        other => panic!("{other:?} is not measured"),
+    }
+}
+
+/// What the decode gives, and the most bytes it had allocated.
+fn measure(still: &Still<'_>, output: DecodeOutput) -> (Result<(), DecodeError>, u64) {
+    let mut buffer = vec![0; still.rgba_len()];
+    let before = USED.load(SeqCst);
+    MOST.store(before, SeqCst);
+    let result = run(still, output, &mut buffer);
+    (result, (MOST.load(SeqCst) - before) as u64)
+}
+
+/// Holds the estimate for every form of output to what it takes.
+fn check(name: &str, still: &Still<'_>) {
+    check_these(name, still, &OUTPUTS);
+}
+
+fn check_these(name: &str, still: &Still<'_>, outputs: &[DecodeOutput]) {
+    for &output in outputs {
+        let estimate = still.memory_estimate(output).unwrap();
+        let (result, taken) = measure(still, output);
+        assert_eq!(result, Ok(()), "{name}, {output:?}");
+        assert!(
+            taken <= estimate,
+            "{name}, {output:?}: took {taken}, estimated {estimate}"
+        );
+        assert!(
+            estimate <= 2 * taken + SLACK,
+            "{name}, {output:?}: took {taken}, estimated {estimate}"
+        );
+    }
+}
+
+/// How the scans of a [`picture`] are laid out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Scans {
+    /// Baseline, all components in one.
+    One,
+    /// Baseline, one for each component.
+    Each,
+    /// Progressive: one for DC, and one of these many for the AC of each
+    /// component.
+    Progressive(u8),
+}
+
+/// A grey picture of components with these sampling factors, whose every
+/// coefficient is zero.
+fn picture(width: usize, height: usize, factors: &[u8], scans: Scans) -> Vec<u8> {
+    fn segment(file: &mut Vec<u8>, marker: u8, data: &[u8]) {
+        file.extend([0xFF, marker]);
+        file.extend((data.len() as u16 + 2).to_be_bytes());
+        file.extend(data);
+    }
+    // Zeros, with ones up to the end of the last byte.
+    fn zeros(file: &mut Vec<u8>, bits: usize) {
+        file.resize(file.len() + bits / 8, 0);
+        if bits % 8 != 0 {
+            file.push(0xFF >> (bits % 8));
+        }
+    }
+    let count = factors.len() as u8;
+    let sides: Vec<_> = factors
+        .iter()
+        .map(|&factor| (usize::from(factor >> 4), usize::from(factor & 15)))
+        .collect();
+    let across = sides.iter().map(|side| side.0).max().unwrap();
+    let down = sides.iter().map(|side| side.1).max().unwrap();
+    // The blocks in a scan of all components, and in one of component `i`.
+    let mcus = width.div_ceil(8 * across) * height.div_ceil(8 * down);
+    let all = mcus * sides.iter().map(|side| side.0 * side.1).sum::<usize>();
+    let alone = |i: usize| {
+        let (h, v) = sides[i];
+        (width * h).div_ceil(across).div_ceil(8) * (height * v).div_ceil(down).div_ceil(8)
+    };
+    assert!(factors.len() > 1 || factors == [0x11]);
+
+    let mut file = vec![0xFF, 0xD8];
+    let mut table = vec![0];
+    table.extend([8; 64]);
+    segment(&mut file, 0xDB, &table);
+    let mut frame = vec![8];
+    frame.extend((height as u16).to_be_bytes());
+    frame.extend((width as u16).to_be_bytes());
+    frame.push(count);
+    for (i, factor) in factors.iter().enumerate() {
+        frame.extend([i as u8 + 1, *factor, 0]);
+    }
+    let progressive = matches!(scans, Scans::Progressive(_));
+    segment(&mut file, if progressive { 0xC2 } else { 0xC0 }, &frame);
+    // One code each: 0, for no difference in DC and for no more AC.
+    let mut one_code = [0; 18];
+    one_code[1] = 1;
+    segment(&mut file, 0xC4, &one_code);
+    one_code[0] = 0x10;
+    segment(&mut file, 0xC4, &one_code);
+
+    let mut scan = |components: std::ops::Range<u8>, last: [u8; 3], bits: usize| {
+        let mut data = vec![components.len() as u8];
+        for i in components {
+            data.extend([i + 1, 0]);
+        }
+        data.extend(last);
+        segment(&mut file, 0xDA, &data);
+        zeros(&mut file, bits);
+    };
+    match scans {
+        Scans::One => scan(0..count, [0, 63, 0], 2 * all),
+        Scans::Each => {
+            for i in 0..count {
+                scan(i..i + 1, [0, 63, 0], 2 * alone(usize::from(i)));
+            }
+        }
+        Scans::Progressive(passes) => {
+            scan(0..count, [0, 0, 0], all);
+            for pass in 0..passes {
+                // The first gives the high bits, and each later one a bit.
+                let low = passes - 1 - pass;
+                let bits = if pass == 0 { low } else { (low + 1) << 4 | low };
+                for i in 0..count {
+                    scan(i..i + 1, [1, 63, bits], alone(usize::from(i)));
+                }
+            }
+        }
+    }
+    file.extend([0xFF, 0xD9]);
+    file
+}
+
+/// `file` with segments after its start marker.
+fn with_segments(file: &[u8], segments: &[(u8, Vec<u8>)]) -> Vec<u8> {
+    let mut out = file[..2].to_vec();
+    for (marker, data) in segments {
+        out.extend([0xFF, *marker]);
+        out.extend(u16::try_from(data.len() + 2).unwrap().to_be_bytes());
+        out.extend(data);
+    }
+    out.extend(&file[2..]);
+    out
+}
+
+fn adobe(transform: u8) -> (u8, Vec<u8>) {
+    let mut data = b"Adobe\0\x64\0\0\0\0".to_vec();
+    data.push(transform);
+    (0xEE, data)
+}
+
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    ALONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+const GRAY: &[u8] = &[0x11];
+const I444: &[u8] = &[0x11, 0x11, 0x11];
+const I422: &[u8] = &[0x21, 0x11, 0x11];
+const I440: &[u8] = &[0x12, 0x11, 0x11];
+const I420: &[u8] = &[0x22, 0x11, 0x11];
+const I411: &[u8] = &[0x41, 0x11, 0x11];
+
+#[test]
+fn baseline_pictures_take_no_more_than_estimated() {
+    let _alone = alone();
+    for factors in [GRAY, I444, I422, I440, I420, I411] {
+        for scans in [Scans::One, Scans::Each] {
+            // Two that are wide and low, for which the rows on their way are
+            // much of the memory, and one that is narrower than the kernels.
+            for (width, height) in [(1999, 1333), (16_001, 65), (8000, 9), (9, 3000)] {
+                // `JpegDecoder` takes a scan for cut short when its last rows
+                // are a few bits together.
+                if width == 9 && scans == Scans::Each && factors != GRAY {
+                    continue;
+                }
+                let file = picture(width, height, factors, scans);
+                let still = read(&file, u64::MAX).unwrap();
+                let name = format!("{width}x{height}, {factors:x?}, {scans:?}");
+                if factors == I440 {
+                    // `JpegDecoder` takes these for cut short in grey.
+                    let colors = OUTPUTS.into_iter().filter(|output| {
+                        !matches!(output, DecodeOutput::WriteGray8 | DecodeOutput::ToGray8)
+                    });
+                    check_these(&name, &still, &colors.collect::<Vec<_>>());
+                } else {
+                    check(&name, &still);
+                }
+                check(&name, &still.with_truncated(Truncated::Fill));
+            }
+        }
+    }
+}
+
+#[test]
+fn progressive_pictures_take_no_more_than_estimated() {
+    let _alone = alone();
+    for factors in [GRAY, I444, I422, I440, I420, I411] {
+        for passes in [1, 3] {
+            for (width, height) in [(1999, 1333), (300, 200), (4001, 65)] {
+                let file = picture(width, height, factors, Scans::Progressive(passes));
+                let still = read(&file, u64::MAX).unwrap();
+                let name = format!("{width}x{height}, {factors:x?}, {passes} passes");
+                check(&name, &still);
+                check(&name, &still.clone().with_progressive_bands(false));
+                check(&name, &still.with_truncated(Truncated::Fill));
+            }
+        }
+    }
+}
+
+#[test]
+fn other_colors_take_no_more_than_estimated() {
+    let _alone = alone();
+    let four = &[0x11; 4];
+    let four_halved = &[0x22, 0x11, 0x11, 0x22];
+    for (factors, transform, color) in [
+        (I444, 0, Color::Rgb),
+        (I420, 0, Color::Rgb),
+        (four, 0, Color::Cmyk),
+        (four, 2, Color::Ycck),
+        (four_halved, 2, Color::Ycck),
+    ] {
+        for scans in [Scans::One, Scans::Each, Scans::Progressive(2)] {
+            let file = picture(1501, 1003, factors, scans);
+            let file = with_segments(&file, &[adobe(transform)]);
+            let still = read(&file, u64::MAX).unwrap();
+            assert_eq!(still.color(), color);
+            check(&format!("{color:?}, {factors:x?}, {scans:?}"), &still);
+        }
+    }
+}
+
+#[test]
+fn metadata_takes_no_more_than_estimated() {
+    let _alone = alone();
+    let part = |number: u8| {
+        let mut data = b"ICC_PROFILE\0".to_vec();
+        data.extend([number, 40]);
+        data.resize(65_000, 7);
+        (0xE2, data)
+    };
+    let mut segments: Vec<_> = (1..=40).map(part).collect();
+    segments.push((0xE1, [&b"Exif\0\0"[..], &[1; 60_000]].concat()));
+    // Many that are all but empty, for which the lists are most of it.
+    let mut empty = b"http://ns.adobe.com/xmp/extension/\0".to_vec();
+    empty.extend([b'0'; 32]);
+    empty.extend([0, 0, 1, 0, 0, 0, 0, 0]);
+    segments.extend(vec![(0xE1, empty); 200]);
+    let file = with_segments(&picture(64, 64, I420, Scans::One), &segments);
+    let still = read(&file, u64::MAX).unwrap();
+    assert!(still.icc_profile().is_some());
+    check("metadata", &still);
+}
+
+#[test]
+fn rows_of_a_progressive_picture_take_less_in_bands() {
+    let _alone = alone();
+    let file = picture(3000, 2000, I420, Scans::Progressive(1));
+    let still = read(&file, u64::MAX).unwrap();
+    let whole = still.clone().with_progressive_bands(false);
+    let (result, in_bands) = measure(&still, DecodeOutput::PixelRows);
+    result.unwrap();
+    let (result, held_whole) = measure(&whole, DecodeOutput::PixelRows);
+    result.unwrap();
+    assert!(in_bands < held_whole / 2, "{in_bands}, {held_whole}");
+    let estimate = |still: &Still<'_>| still.memory_estimate(DecodeOutput::PixelRows).unwrap();
+    assert!(estimate(&still) < estimate(&whole) / 2);
+}
+
+#[test]
+fn a_decode_over_the_limit_is_refused_before_it_starts() {
+    let _alone = alone();
+    for scans in [Scans::One, Scans::Progressive(1)] {
+        let file = picture(1000, 800, I420, scans);
+        let estimates = OUTPUTS.map(|output| {
+            let still = read(&file, u64::MAX).unwrap();
+            still.memory_estimate(output).unwrap()
+        });
+        let least = *estimates.iter().min().unwrap();
+        for (output, estimate) in OUTPUTS.into_iter().zip(estimates) {
+            let limits = DecodeLimits::default().with_max_memory(estimate);
+            let still = read(&file, limits).unwrap();
+            measure(&still, output).0.unwrap();
+
+            if estimate > least {
+                let limits = limits.with_max_memory(estimate - 1);
+                let still = read(&file, limits).unwrap();
+                let (result, taken) = measure(&still, output);
+                assert_eq!(result, Err(DecodeError::TooMuchMemory { estimate, limits }));
+                assert!(taken < 1024, "{output:?} took {taken}");
+            }
+        }
+        let limits = DecodeLimits::default().with_max_memory(1000);
+        assert!(matches!(
+            read(&file, limits),
+            Err(DecodeError::TooMuchMemory { .. })
+        ));
+    }
+}
+
+/// A size that is refused is refused before anything is allocated for it.
+#[test]
+fn a_file_over_the_limits_takes_no_memory() {
+    let _alone = alone();
+    let mut file = picture(8, 8, I420, Scans::Progressive(1));
+    let frame = file.windows(2).position(|two| two == [0xFF, 0xC2]).unwrap();
+    file[frame + 5..frame + 9].fill(0xFF);
+    let before = USED.load(SeqCst);
+    MOST.store(before, SeqCst);
+    assert!(read(&file, DecodeLimits::default()).is_err());
+    assert!(MOST.load(SeqCst) - before < 1024);
+}
