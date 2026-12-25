@@ -29,7 +29,7 @@
 //! precision and half-up rounding on scalar and SIMD paths.
 //!
 //! A conversion acts on sixteen pixels or on a whole row. Each has a portable
-//! version, and kernels for AVX2 and NEON.
+//! version, and kernels for SSE2, SSE4.1, AVX2 and NEON.
 
 use crate::colorspace::ColorSpace;
 use crate::options::DecoderOptions;
@@ -54,6 +54,8 @@ mod neon64;
 #[cfg(target_arch = "aarch64")]
 mod neon_ycc;
 mod scalar;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod sse;
 
 pub(crate) type ColorConvertRowPtr = fn(&[i16], &[i16], &[i16], &mut [u8], usize);
 
@@ -116,6 +118,58 @@ pub(crate) fn choose_ycbcr_to_rgb_row_func(
             _ => None,
         };
     }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if options.use_sse41() {
+        // SAFETY: `use_sse41` asked the CPU for SSE4.1, all that the kernels need.
+        match type_need {
+            ColorSpace::RGB => {
+                return Some(|y, cb, cr, out, width| unsafe {
+                    sse::row_sse41::<3, false>(y, cb, cr, out, width)
+                });
+            }
+            ColorSpace::RGBA => {
+                return Some(|y, cb, cr, out, width| unsafe {
+                    sse::row_sse41::<4, false>(y, cb, cr, out, width)
+                });
+            }
+            ColorSpace::BGR => {
+                return Some(|y, cb, cr, out, width| unsafe {
+                    sse::row_sse41::<3, true>(y, cb, cr, out, width)
+                });
+            }
+            ColorSpace::BGRA => {
+                return Some(|y, cb, cr, out, width| unsafe {
+                    sse::row_sse41::<4, true>(y, cb, cr, out, width)
+                });
+            }
+            _ => (),
+        }
+    } else if options.use_sse2() {
+        // SAFETY: `use_sse2` asked the CPU for SSE2, all that the kernels need.
+        match type_need {
+            ColorSpace::RGB => {
+                return Some(|y, cb, cr, out, width| unsafe {
+                    sse::row_sse2::<3, false>(y, cb, cr, out, width)
+                });
+            }
+            ColorSpace::RGBA => {
+                return Some(|y, cb, cr, out, width| unsafe {
+                    sse::row_sse2::<4, false>(y, cb, cr, out, width)
+                });
+            }
+            ColorSpace::BGR => {
+                return Some(|y, cb, cr, out, width| unsafe {
+                    sse::row_sse2::<3, true>(y, cb, cr, out, width)
+                });
+            }
+            ColorSpace::BGRA => {
+                return Some(|y, cb, cr, out, width| unsafe {
+                    sse::row_sse2::<4, true>(y, cb, cr, out, width)
+                });
+            }
+            _ => (),
+        }
+    }
     match type_need {
         ColorSpace::RGB => Some(scalar::ycbcr_to_rgb_row_scalar::<3, false>),
         ColorSpace::RGBA => Some(scalar::ycbcr_to_rgb_row_scalar::<4, false>),
@@ -161,6 +215,58 @@ pub fn choose_ycbcr_to_rgb_convert_func(
             }
         }
     }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if options.use_sse41() {
+        // SAFETY: `use_sse41` asked the CPU for SSE4.1, all that the kernels need.
+        match type_need {
+            ColorSpace::RGB => {
+                return Some(|y, cb, cr, out, offset| unsafe {
+                    sse::block_sse41::<3, false>(y, cb, cr, out, offset)
+                });
+            }
+            ColorSpace::RGBA => {
+                return Some(|y, cb, cr, out, offset| unsafe {
+                    sse::block_sse41::<4, false>(y, cb, cr, out, offset)
+                });
+            }
+            ColorSpace::BGR => {
+                return Some(|y, cb, cr, out, offset| unsafe {
+                    sse::block_sse41::<3, true>(y, cb, cr, out, offset)
+                });
+            }
+            ColorSpace::BGRA => {
+                return Some(|y, cb, cr, out, offset| unsafe {
+                    sse::block_sse41::<4, true>(y, cb, cr, out, offset)
+                });
+            }
+            _ => (),
+        }
+    } else if options.use_sse2() {
+        // SAFETY: `use_sse2` asked the CPU for SSE2, all that the kernels need.
+        match type_need {
+            ColorSpace::RGB => {
+                return Some(|y, cb, cr, out, offset| unsafe {
+                    sse::block_sse2::<3, false>(y, cb, cr, out, offset)
+                });
+            }
+            ColorSpace::RGBA => {
+                return Some(|y, cb, cr, out, offset| unsafe {
+                    sse::block_sse2::<4, false>(y, cb, cr, out, offset)
+                });
+            }
+            ColorSpace::BGR => {
+                return Some(|y, cb, cr, out, offset| unsafe {
+                    sse::block_sse2::<3, true>(y, cb, cr, out, offset)
+                });
+            }
+            ColorSpace::BGRA => {
+                return Some(|y, cb, cr, out, offset| unsafe {
+                    sse::block_sse2::<4, true>(y, cb, cr, out, offset)
+                });
+            }
+            _ => (),
+        }
+    }
     // when there is no x86 or we haven't returned by here, resort to scalar
     match type_need {
         ColorSpace::RGB => Some(scalar::ycbcr_to_rgb_inner_16_scalar::<false>),
@@ -168,6 +274,67 @@ pub fn choose_ycbcr_to_rgb_convert_func(
         ColorSpace::BGRA => Some(scalar::ycbcr_to_rgba_inner_16_scalar::<true>),
         ColorSpace::BGR => Some(scalar::ycbcr_to_rgb_inner_16_scalar::<true>),
         _ => None,
+    }
+}
+
+/// Converts two rows of at least sixteen pixels that share a row of chroma
+/// (4:4:0), which is upsampled on the way: `cb_in` and `cr_in` with the row
+/// above them for the first, and with the row below for the second.
+///
+/// To be called only where `DecoderOptions::use_neon` or `use_sse2` holds.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64"))]
+pub(crate) fn ycbcr_h1v2_pair<const CHANNELS: usize, const SWAP: bool>(
+    y_top: &[i16],
+    y_bottom: &[i16],
+    [cb, cb_near, cb_far]: [&[i16]; 3],
+    [cr, cr_near, cr_far]: [&[i16]; 3],
+    top: &mut [u8],
+    bottom: Option<&mut [u8]>,
+    width: usize,
+) {
+    use crate::cpu::{Level, level};
+    match level() {
+        // SAFETY: the CPU has NEON; the kernel checks the lengths itself.
+        #[cfg(target_arch = "aarch64")]
+        Level::Neon => unsafe {
+            neon64::ycbcr_h1v2_pair_neon::<CHANNELS, SWAP>(
+                y_top, y_bottom, cb, cb_near, cb_far, cr, cr_near, cr_far, top, bottom, width,
+            );
+        },
+        // SAFETY: the CPU has AVX2; the kernel checks the lengths itself.
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        Level::Avx2 => unsafe {
+            avx::ycbcr_h1v2_pair_avx2::<CHANNELS, SWAP>(
+                y_top, y_bottom, cb, cb_near, cb_far, cr, cr_near, cr_far, top, bottom, width,
+            );
+        },
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        // SAFETY: the CPU has SSE4.1, all that the kernel needs.
+        Level::Sse41 => unsafe {
+            sse::pair_sse41::<CHANNELS, SWAP>(
+                y_top,
+                y_bottom,
+                [cb, cb_near, cb_far],
+                [cr, cr_near, cr_far],
+                top,
+                bottom,
+                width,
+            );
+        },
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        // SAFETY: the CPU has SSE2, all that the kernel needs.
+        Level::Sse2 => unsafe {
+            sse::pair_sse2::<CHANNELS, SWAP>(
+                y_top,
+                y_bottom,
+                [cb, cb_near, cb_far],
+                [cr, cr_near, cr_far],
+                top,
+                bottom,
+                width,
+            );
+        },
+        _ => unreachable!("only called where there are vector kernels"),
     }
 }
 
@@ -394,7 +561,9 @@ mod tests {
         );
 
         let options = DecoderOptions::default();
-        assert!(options.use_avx2());
+        if !options.use_avx2() {
+            return;
+        }
         assert_converter_matches_scalar(
             choose_ycbcr_to_rgb_convert_func(ColorSpace::BGR, &options).unwrap(),
             ycbcr_to_rgb_inner_16_scalar::<true>,
@@ -428,7 +597,9 @@ mod tests {
         );
 
         let options = DecoderOptions::default();
-        assert!(options.use_neon());
+        if !options.use_neon() {
+            return;
+        }
         assert_converter_matches_scalar(
             choose_ycbcr_to_rgb_convert_func(ColorSpace::BGR, &options).unwrap(),
             ycbcr_to_rgb_inner_16_scalar::<true>,
@@ -454,7 +625,9 @@ mod tests {
         let upsample_hv_scalar = choose_hv_samp_function(&scalar_opts);
 
         let options = DecoderOptions::default();
-        assert!(options.use_neon());
+        if !options.use_neon() {
+            return;
+        }
 
         for width in [16usize, 17, 31, 32, 33, 48, 63, 64] {
             let y: Vec<i16> = (0..width).map(|i| ((i * 17 + 5) % 256) as i16).collect();
@@ -914,7 +1087,7 @@ mod tests {
             );
             let enabled = DecoderOptions::default();
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            let expect_simd = enabled.use_avx2();
+            let expect_simd = enabled.use_sse2();
             #[cfg(target_arch = "aarch64")]
             let expect_simd = enabled.use_neon();
             #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]

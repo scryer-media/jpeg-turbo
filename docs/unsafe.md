@@ -10,21 +10,27 @@ every architecture included. "Blocks" are `unsafe {` and "functions" are
 
 | Where | Blocks | Functions |
 | --- | --: | --: |
-| x86 kernels (`idct/avx2.rs`, `color_convert/avx.rs`, `upsampler/avx2.rs`, `unsafe_utils_avx2.rs`) | 42 | 24 |
+| AVX2 kernels (`idct/avx2.rs`, `color_convert/avx.rs`, `upsampler/avx2.rs`, `unsafe_utils_avx2.rs`) | 59 | 24 |
+| SSE2 and SSE4.1 kernels (`idct/sse2.rs`, `color_convert/sse.rs`, `upsampler/sse2.rs`, `unsafe_utils_sse2.rs`) | 13 | 0 |
 | AArch64 kernels (`idct/{neon,neon_islow}.rs`, `color_convert/{neon64,neon_ycc}.rs`, `upsampler/neon.rs`, `unsafe_utils_neon.rs`) | 59 | 42 |
-| Choice of a kernel (`idct.rs`, `color_convert.rs`, `upsampler.rs`, `mcu.rs`) | 51 | 0 |
-| **All** | **152** | **66** |
+| Choice of a kernel (`idct.rs`, `color_convert.rs`, `upsampler.rs`, `mcu.rs`) | 76 | 0 |
+| **All** | **207** | **66** |
 
 ## What kinds, and what checks each
 
 **Vector kernels.** Intrinsics from `core::arch`. A kernel may run only on a CPU
 that has its features, and loads and stores through pointers. A kernel is
-reached through `DecoderOptions::use_avx2` and `use_neon`, which ask the CPU,
-and checks the lengths of its slices before it makes a pointer from them.
+reached through `DecoderOptions::use_avx2`, `use_sse41`, `use_sse2` and
+`use_neon`, which ask the CPU, and checks the lengths of its slices before it
+makes a pointer from them. The SSE kernels load and store through arrays of the
+size of a register, so the compiler checks the lengths, and only the four
+functions in `unsafe_utils_sse2.rs` make a pointer.
 
 - Tests give the kernels and the portable code the same input and compare.
 - `tests/pixels.rs` decodes every test image with and without vector code and
   compares both with recorded values.
+- `cargo xtask ci test-levels` runs all tests with the decoder held to each CPU
+  level: none, SSE2, SSE4.1 and AVX2, or none and NEON.
 - AddressSanitizer sees every load and store.
 
 **Arrays taken as registers.** Two `transmute` calls, in a test of

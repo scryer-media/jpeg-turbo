@@ -9,6 +9,7 @@
 //! Decoder options
 
 use crate::colorspace::ColorSpace;
+use crate::cpu;
 
 /// Native JPEG reduced-IDCT output ratios. Dimensions are rounded up.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -243,21 +244,28 @@ impl DecoderOptions {
     /// Whether the AVX2 code paths are used: allowed by
     /// [`set_use_unsafe`](Self::set_use_unsafe) and present on this CPU.
     pub fn use_avx2(&self) -> bool {
-        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-        {
-            self.use_unsafe && is_x86_feature_detected!("avx2")
-        }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
-        {
-            false
-        }
+        self.use_unsafe && cpu::level() >= cpu::Level::Avx2
+    }
+
+    /// Whether SSE4.1 code paths can be used: allowed by
+    /// [`set_use_unsafe`](Self::set_use_unsafe) and present on this CPU. The
+    /// AVX2 ones come first where there are any.
+    pub fn use_sse41(&self) -> bool {
+        self.use_unsafe && cpu::level() >= cpu::Level::Sse41
+    }
+
+    /// Whether SSE2 code paths can be used: allowed by
+    /// [`set_use_unsafe`](Self::set_use_unsafe) and present on this CPU. The
+    /// SSE4.1 and AVX2 ones come first where there are any.
+    pub fn use_sse2(&self) -> bool {
+        self.use_unsafe && cpu::level() >= cpu::Level::Sse2
     }
 
     /// Whether the NEON code paths are used: allowed by
     /// [`set_use_unsafe`](Self::set_use_unsafe) and an aarch64 build, where
     /// NEON is always present.
     pub fn use_neon(&self) -> bool {
-        self.use_unsafe && cfg!(target_arch = "aarch64")
+        self.use_unsafe && cpu::level() == cpu::Level::Neon
     }
 }
 
@@ -295,6 +303,8 @@ mod tests {
     fn set_use_unsafe_false_disables_intrinsics() {
         let options = DecoderOptions::default().set_use_unsafe(false);
         assert!(!options.use_avx2());
+        assert!(!options.use_sse41());
+        assert!(!options.use_sse2());
         assert!(!options.use_neon());
     }
 }

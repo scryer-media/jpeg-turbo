@@ -34,6 +34,11 @@ resolver = "3"
 
 [dependencies]
 
+# `--cfg jpeg_turbo_cpu_target` has the decoder read JPEG_TURBO_CPU_TARGET,
+# the CPU level to hold it to; it is for `cargo xtask ci`.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(jpeg_turbo_cpu_target)'] }
+
 # The kernels index several arrays by one counter and take a plane or a row per
 # argument.
 [lints.clippy]

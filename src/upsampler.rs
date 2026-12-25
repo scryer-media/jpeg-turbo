@@ -92,6 +92,8 @@ mod avx2;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 mod scalar;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod sse2;
 
 // choose the best possible implementation for this platform
 #[allow(unused_variables)]
@@ -109,6 +111,11 @@ pub fn choose_horizontal_samp_function(options: &DecoderOptions) -> UpSampler {
             // SAFETY: `options.use_neon()` only returns true if neon is supported.
             unsafe { neon::upsample_horizontal_neon(a, b, c, d, e) }
         };
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if options.use_sse2() {
+        // SAFETY: `use_sse2` asked the CPU for SSE2, all that the kernel needs.
+        return |a, b, c, d, e| unsafe { sse2::upsample_horizontal(a, b, c, d, e) };
     }
     scalar::upsample_horizontal
 }
@@ -129,6 +136,11 @@ pub fn choose_hv_samp_function(options: &DecoderOptions) -> UpSampler {
             unsafe { neon::upsample_hv_neon(a, b, c, d, e) }
         };
     }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if options.use_sse2() {
+        // SAFETY: `use_sse2` asked the CPU for SSE2, all that the kernel needs.
+        return |a, b, c, d, e| unsafe { sse2::upsample_hv(a, b, c, d, e) };
+    }
     scalar::upsample_hv
 }
 
@@ -147,6 +159,11 @@ pub fn choose_v_samp_function(options: &DecoderOptions) -> UpSampler {
             // SAFETY: `options.use_neon()` only returns true if neon is supported.
             unsafe { neon::upsample_vertical_neon(a, b, c, d, e) }
         };
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if options.use_sse2() {
+        // SAFETY: `use_sse2` asked the CPU for SSE2, all that the kernel needs.
+        return |a, b, c, d, e| unsafe { sse2::upsample_vertical(a, b, c, d, e) };
     }
     scalar::upsample_vertical
 }

@@ -13,8 +13,8 @@
 //! file's own colour space: a whole picture at once, or a few rows at a time
 //! through [`JpegDecoder::decode_rows`].
 //!
-//! Vector code is picked when the program runs, for the CPU it runs on: AVX2
-//! on x86, NEON on AArch64.
+//! Vector code is picked when the program runs, for the CPU it runs on: AVX2,
+//! SSE4.1 or SSE2 on x86, NEON on AArch64.
 //! [`DecoderOptions::set_use_unsafe`] turns it off.
 //!
 //! The crate is a fork of `zune-jpeg`. A program that used that crate finds
@@ -98,6 +98,7 @@ mod cancel;
 mod color_convert;
 mod colorspace;
 mod components;
+mod cpu;
 mod decoder;
 pub mod errors;
 mod headers;
@@ -125,6 +126,8 @@ mod truncation_tests;
 mod unsafe_utils;
 mod unsafe_utils_avx2;
 mod unsafe_utils_neon;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod unsafe_utils_sse2;
 mod upsampler;
 mod worker;
 

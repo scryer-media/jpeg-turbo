@@ -2728,7 +2728,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             }
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             {
-                self.options.use_avx2()
+                self.options.use_sse2()
             }
         };
         #[cfg(any(
@@ -2757,10 +2757,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             && comps[1].raw_coeff.len() == 8 * padded_width
             && comps[2].raw_coeff.len() == 8 * padded_width
         {
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            use crate::color_convert::avx::ycbcr_h1v2_pair_avx2 as ycbcr_h1v2_pair;
-            #[cfg(target_arch = "aarch64")]
-            use crate::color_convert::neon64::ycbcr_h1v2_pair_neon as ycbcr_h1v2_pair;
+            use crate::color_convert::ycbcr_h1v2_pair;
 
             macro_rules! emit_pair {
                 ($yt:expr, $yb:expr, $cbi:expr, $cbn:expr, $cbf:expr, $cri:expr, $crn:expr, $crf:expr) => {{
@@ -2773,29 +2770,50 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         } else {
                             None
                         };
-                        // SAFETY: Target SIMD support is verified above and slice bounds are checked inside.
-                        unsafe {
-                            match out_cs {
-                                ColorSpace::BGRA => ycbcr_h1v2_pair::<4, true>(
-                                    $yt, $yb, $cbi, $cbn, $cbf, $cri, $crn, $crf,
-                                    &mut row0[..row_bytes], row1, width
-                                ),
-                                ColorSpace::RGBA => ycbcr_h1v2_pair::<4, false>(
-                                    $yt, $yb, $cbi, $cbn, $cbf, $cri, $crn, $crf,
-                                    &mut row0[..row_bytes], row1, width
-                                ),
-                                ColorSpace::BGR => ycbcr_h1v2_pair::<3, true>(
-                                    $yt, $yb, $cbi, $cbn, $cbf, $cri, $crn, $crf,
-                                    &mut row0[..row_bytes], row1, width
-                                ),
-                                ColorSpace::RGB => ycbcr_h1v2_pair::<3, false>(
-                                    $yt, $yb, $cbi, $cbn, $cbf, $cri, $crn, $crf,
-                                    &mut row0[..row_bytes], row1, width
-                                ),
-                                _ => unreachable!()
-                            }
+                        match out_cs {
+                            ColorSpace::BGRA => ycbcr_h1v2_pair::<4, true>(
+                                $yt,
+                                $yb,
+                                [$cbi, $cbn, $cbf],
+                                [$cri, $crn, $crf],
+                                &mut row0[..row_bytes],
+                                row1,
+                                width,
+                            ),
+                            ColorSpace::RGBA => ycbcr_h1v2_pair::<4, false>(
+                                $yt,
+                                $yb,
+                                [$cbi, $cbn, $cbf],
+                                [$cri, $crn, $crf],
+                                &mut row0[..row_bytes],
+                                row1,
+                                width,
+                            ),
+                            ColorSpace::BGR => ycbcr_h1v2_pair::<3, true>(
+                                $yt,
+                                $yb,
+                                [$cbi, $cbn, $cbf],
+                                [$cri, $crn, $crf],
+                                &mut row0[..row_bytes],
+                                row1,
+                                width,
+                            ),
+                            ColorSpace::RGB => ycbcr_h1v2_pair::<3, false>(
+                                $yt,
+                                $yb,
+                                [$cbi, $cbn, $cbf],
+                                [$cri, $crn, $crf],
+                                &mut row0[..row_bytes],
+                                row1,
+                                width,
+                            ),
+                            _ => unreachable!(),
                         }
-                        px += if has_second { output_stride * 2 } else { output_stride };
+                        px += if has_second {
+                            output_stride * 2
+                        } else {
+                            output_stride
+                        };
                     }
                 }};
             }

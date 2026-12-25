@@ -45,6 +45,8 @@ Decoding:
 - A progressive image whose first scan has invalid parameters is refused, with
   and without strict mode. A later scan like that ends the image, as other
   damage does.
+- Kernels for SSE2 and SSE4.1 in every stage that has one for AVX2, for x86
+  CPUs without AVX2. zune-jpeg has none.
 
 From the later work of zune-image:
 
@@ -54,8 +56,7 @@ From the later work of zune-image:
   whose scans leave coefficients out.
 - Decoding at 1/2, 1/4 and 1/8 of the size, decoding to component planes, rows
   on demand, input that arrives in parts, and cancelling.
-- Kernels for NEON and AVX2 in all stages. Those for SSE2 and SSE4.1 are gone:
-  an x86 CPU without AVX2 runs the portable code.
+- Kernels for NEON and AVX2 in all stages.
 - Hierarchical files (SOF 5 and 6) are refused. They were decoded as if
   they were not hierarchical.
 - Limits on the scans of baseline images and on the size of metadata, and
@@ -68,7 +69,6 @@ Removed:
   formats, the switches for single instruction sets, the colour metadata, and
   the colour spaces no JPEG image is decoded from or to.
 - The error variants of `ZByteIoError` that only the removed code returned.
-- `DecoderOptions::use_sse2` and `use_sse41`.
 - From the later work of zune-image: arithmetic-coded, lossless and 12-bit
   images.
 - The upsampler for `portable_simd`, and the inverse transform that was public

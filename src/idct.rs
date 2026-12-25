@@ -50,6 +50,8 @@ const SCALE_BITS: i32 = (1 << (OUTPUT_SHIFT - 1)) + (128 << OUTPUT_SHIFT);
 pub mod avx2;
 pub mod neon;
 mod neon_islow;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod sse2;
 
 pub mod scalar;
 mod scaled_basis;
@@ -76,6 +78,11 @@ pub fn choose_idct_func(options: &DecoderOptions) -> IDCTPtr {
                 unsafe { neon::idct_neon(a, b, c) }
             };
         }
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if options.use_sse2() {
+        // SAFETY: `use_sse2` asked the CPU for SSE2, all that the kernel needs.
+        return |a, b, c| unsafe { sse2::idct(a, b, c) };
     }
     debug!("Using scalar integer IDCT");
     // use generic one
@@ -110,6 +117,11 @@ pub fn choose_idct_4x4_func(options: &DecoderOptions) -> IDCTPtr {
             };
         }
     }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if options.use_sse2() {
+        // SAFETY: `use_sse2` asked the CPU for SSE2, all that the kernel needs.
+        return |a, b, c| unsafe { sse2::idct_4x4(a, b, c) };
+    }
 
     scalar::idct4x4
 }
@@ -133,6 +145,11 @@ pub fn choose_idct_1x1_func(options: &DecoderOptions) -> IDCTPtr {
                 unsafe { neon::idct_neon_1x1(a, b, c) }
             };
         }
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if options.use_sse2() {
+        // SAFETY: `use_sse2` asked the CPU for SSE2, all that the kernel needs.
+        return |a, b, c| unsafe { sse2::idct_1x1(a, b, c) };
     }
     idct_int_1x1
 }

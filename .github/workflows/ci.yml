@@ -140,6 +140,27 @@ jobs:
           tool: cargo-nextest@0.9.143
       - run: cargo run --locked --quiet -p xtask -- ci test
 
+  # The same tests with the decoder held to each CPU level in turn.
+  test-levels:
+    name: test-levels (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
+        with:
+          tool: cargo-nextest@0.9.143
+      - run: cargo run --locked --quiet -p xtask -- ci test-levels
+
   # Builds the fuzz target, with its sanitizer, and does not run it.
   fuzz-build:
     name: fuzz-build
@@ -180,7 +201,7 @@ jobs:
   ci-complete:
     name: ci-complete
     if: always()
-    needs: [hygiene, fmt, clippy, docs, msrv, test, fuzz-build, miri]
+    needs: [hygiene, fmt, clippy, docs, msrv, test, test-levels, fuzz-build, miri]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
