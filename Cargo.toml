@@ -8,7 +8,7 @@ edition = "2024"
 license = "(MIT OR Apache-2.0 OR Zlib) AND IJG AND Zlib AND BSD-3-Clause"
 rust-version = "1.94"
 
-description = "JPEG decoding and encoding in Rust, whole or a few rows at a time; a fork of zune-jpeg"
+description = "JPEG decoding and encoding in Rust, whole or a few rows at a time"
 repository = "https://github.com/scryer-media/jpeg-turbo"
 readme = "README.md"
 keywords = ["jpeg", "jpg", "image", "decoder", "encoder"]
@@ -46,7 +46,7 @@ include = [
 # compares with something that is not in the repository.
 [workspace]
 members = ["xtask"]
-exclude = ["fuzz", "tools/bench", "tools/oracle", "tools/same-pixels"]
+exclude = ["fuzz", "tools/bench", "tools/oracle"]
 resolver = "3"
 
 [dependencies]

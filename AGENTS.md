@@ -38,9 +38,9 @@ it, from mozjpeg and from jpegli. `COPYRIGHT.md` names the files.
   the CPU can run.
 - `src/encode.rs` is the public side of the encoder, and `src/encode/` the rest.
   `picture.rs` there takes rows to a file.
-- `fuzz/` holds the fuzz targets, `tools/same-pixels/` compares two versions of
-  the decoder, `tools/oracle/` compares it with libjpeg-turbo, and
-  `tools/bench/` measures both. Each is a workspace of its own.
+- `fuzz/` holds the fuzz targets, `tools/oracle/` compares the decoder with
+  libjpeg-turbo, and `tools/bench/` measures both. Each is a workspace of its
+  own.
 - `xtask/` holds the repository tasks. `docs/` holds written summaries.
 
 ## Divergence rules
@@ -93,8 +93,7 @@ the IJG, zlib and 3-clause BSD licences.
 ## Codec rules
 
 - **Reducing or moving code does not change the result.** Such a change leaves
-  every pixel and every error as it was. `tools/same-pixels` checks that on a
-  folder of files. A change that is meant to alter output is made separately,
+  every pixel and every error as it was. A change that is meant to alter output is made separately,
   and says what it alters.
 - **A complete file decodes to what libjpeg-turbo gives by default**, sample
   for sample: accurate integer inverse transform, smooth upsampling.

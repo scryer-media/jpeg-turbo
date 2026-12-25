@@ -10,7 +10,7 @@
 
 /// JPEG Markers
 ///
-/// **NOTE** This doesn't cover all markers, just the ones zune-jpeg supports.
+/// **NOTE** This doesn't cover all markers, just the ones this crate supports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Marker {
     /// Start Of Frame markers

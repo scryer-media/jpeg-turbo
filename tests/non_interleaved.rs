@@ -174,7 +174,7 @@ fn decode_non_interleaved_422_65x65() {
     );
 }
 
-// Test for https://github.com/etemesi254/zune-image/issues/419.
+// A non-interleaved file with restart markers, once decoded wrongly.
 #[test]
 fn decode_baseline_non_interleaved_420_color_balance() {
     // Path to a 4:2:0 baseline non-interleaved multi-scan JPEG (SOF0)
@@ -340,7 +340,7 @@ fn restart_interval_resets_at_each_non_interleaved_scan() {
 
     // Compare against the exact source the encoder was given (a gradient, so the reference is
     // generated rather than stored). libjpeg-turbo decodes this fixture at 1.41 mean absolute
-    // error; the leaked countdown put zune at 38.9 before the reset.
+    // error; the leaked countdown put the decoder at 38.9 before the reset.
     let mut source = Vec::with_capacity(pixels.len());
     for y in 0..257u32 {
         for x in 0..333u32 {
