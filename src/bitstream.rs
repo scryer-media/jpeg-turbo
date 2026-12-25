@@ -36,7 +36,7 @@
 //! 1. Fast refills from libjpeg-turbo
 //! 2. As few as possible branches in decoder fast paths.
 //! 3. Accelerated AC table decoding borrowed from stb_image.h written by Fabian Gissen (@ rygorous),
-//! improved by me to handle more cases.
+//!    improved by me to handle more cases.
 //! 4. Safe and extensible routines(e.g. cool ways to eliminate bounds check)
 //! 5. No unsafe here, apart from the direct-window slice in `win_of`
 //!
@@ -470,7 +470,7 @@ impl BitStream {
             // Construct an MSB buffer whose top bits are the bitstream we are currently holding.
             self.aligned_buffer = self.buffer << (64 - self.bits_left);
         }
-        return Ok(true);
+        Ok(true)
     }
     /// Decode the DC coefficient in a MCU block.
     ///
@@ -509,7 +509,7 @@ impl BitStream {
         // Update DC prediction
         *dc_prediction = dc_prediction.wrapping_add(symbol);
 
-        return Ok(true);
+        Ok(true)
     }
 
     /// Like `decode_dc` but we do not need the result of the component, we only want to remove it
@@ -537,7 +537,7 @@ impl BitStream {
             let _ = self.get_bits(symbol as u8);
         }
 
-        return Ok(true);
+        Ok(true)
     }
 
     /// Decode a Minimum Code Unit(MCU) as quickly as possible
@@ -621,7 +621,7 @@ impl BitStream {
             }
         }
 
-        return Ok(64);
+        Ok(64)
     }
 
     /// Advance the bitstream over a block but ignore the data contained.
@@ -679,7 +679,7 @@ impl BitStream {
             }
         }
 
-        return Ok(64);
+        Ok(64)
     }
 
     /// Peek `look_ahead` bits ahead without discarding them from the buffer
@@ -726,7 +726,7 @@ impl BitStream {
     {
         self.decode_dc(reader, dc_table, dc_prediction)?;
         *block = (*dc_prediction as i16).wrapping_mul(self.successive_low_mask);
-        return Ok(());
+        Ok(())
     }
     #[inline]
     pub(crate) fn decode_prog_dc_refine<T>(
@@ -761,7 +761,7 @@ impl BitStream {
         let k = (self.aligned_buffer >> 63) as u8;
         // discard a bit
         self.drop_bits(1);
-        return k;
+        k
     }
     pub(crate) fn decode_mcu_ac_first<T>(
         &mut self,
@@ -823,7 +823,7 @@ impl BitStream {
                 break 'block;
             }
         }
-        return Ok(true);
+        Ok(true)
     }
     #[allow(clippy::too_many_lines, clippy::op_ref)]
     fn ac_refine_scalar<T>(
@@ -947,7 +947,7 @@ impl BitStream {
             // count a block completed in EOB run
             self.eob_run -= 1;
         }
-        return Ok(true);
+        Ok(true)
     }
 
     /// AC refinement over a per-block nonzero bitmap (zigzag order) instead
@@ -1589,7 +1589,7 @@ impl Fast {
         let c = if after {
             if n >= bl0 { (n - bl0) / 32 + 1 } else { 0 }
         } else if n > bl0 {
-            (n - bl0 + 31) / 32
+            (n - bl0).div_ceil(32)
         } else {
             0
         };
@@ -1906,7 +1906,7 @@ fn nth_set(mut z: u64, n: u32) -> u32 {
 const fn has_zero(v: u32) -> bool {
     // Retrieved from Stanford bithacks
     // @ https://graphics.stanford.edu/~seander/bithacks.html#ZeroInWord
-    return !((((v & 0x7F7F_7F7F) + 0x7F7F_7F7F) | v) | 0x7F7F_7F7F) != 0;
+    !((((v & 0x7F7F_7F7F) + 0x7F7F_7F7F) | v) | 0x7F7F_7F7F) != 0
 }
 
 const fn has_byte(b: u32, val: u8) -> bool {

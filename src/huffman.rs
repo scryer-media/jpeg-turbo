@@ -13,7 +13,6 @@
 use crate::errors::DecodeErrors;
 
 /// Determines how many bits of lookahead we have for our bitstream decoder.
-
 pub const HUFF_LOOKAHEAD: u8 = 9;
 
 /// A struct which contains necessary tables for decoding a JPEG

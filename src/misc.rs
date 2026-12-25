@@ -23,31 +23,24 @@ use crate::errors::DecodeErrors;
 use crate::huffman::HuffmanTable;
 
 /// Start of baseline DCT Huffman coding
-
 pub const START_OF_FRAME_BASE: u16 = 0xffc0;
 
 /// Start of another frame
-
 pub const START_OF_FRAME_EXT_SEQ: u16 = 0xffc1;
 
 /// Start of progressive DCT encoding
-
 pub const START_OF_FRAME_PROG_DCT: u16 = 0xffc2;
 
 /// Start of Lossless sequential Huffman coding
-
 pub const START_OF_FRAME_LOS_SEQ: u16 = 0xffc3;
 
 /// Start of extended sequential DCT arithmetic coding
-
 pub const START_OF_FRAME_EXT_AR: u16 = 0xffc9;
 
 /// Start of Progressive DCT arithmetic coding
-
 pub const START_OF_FRAME_PROG_DCT_AR: u16 = 0xffca;
 
 /// Start of Lossless sequential Arithmetic coding
-
 pub const START_OF_FRAME_LOS_SEQ_AR: u16 = 0xffcb;
 
 /// Undo run length encoding of coefficients by placing them in natural order
@@ -102,8 +95,10 @@ where
 /// lossless compression and whether we use Huffman or arithmetic coding schemes
 #[derive(Eq, PartialEq, Copy, Clone)]
 #[allow(clippy::upper_case_acronyms)]
+#[derive(Default)]
 pub enum SOFMarkers {
     /// Baseline DCT markers
+    #[default]
     BaselineDct,
     /// SOF_1 Extended sequential DCT,Huffman coding
     ExtendedSequentialHuffman,
@@ -119,15 +114,8 @@ pub enum SOFMarkers {
     LosslessArithmetic,
 }
 
-impl Default for SOFMarkers {
-    fn default() -> Self {
-        Self::BaselineDct
-    }
-}
-
 impl SOFMarkers {
     /// Check if a certain marker is sequential DCT or not
-
     pub fn is_sequential_dct(self) -> bool {
         matches!(
             self,
@@ -138,13 +126,11 @@ impl SOFMarkers {
     }
 
     /// Check if a marker is a Lossles type or not
-
     pub fn is_lossless(self) -> bool {
         matches!(self, Self::LosslessHuffman | Self::LosslessArithmetic)
     }
 
     /// Check whether a marker is a progressive marker or not
-
     pub fn is_progressive(self) -> bool {
         matches!(
             self,
@@ -153,7 +139,6 @@ impl SOFMarkers {
     }
 
     /// Create a marker from an integer
-
     pub fn from_int(int: u16) -> Option<SOFMarkers> {
         match int {
             START_OF_FRAME_BASE => Some(Self::BaselineDct),
@@ -240,7 +225,7 @@ pub(crate) fn setup_component_params<T: ZByteReaderTrait>(
                 ))
             })?;
 
-        let x = (usize::from(img_width) * component.horizontal_sample + img.h_max - 1) / img.h_max;
+        let x = (usize::from(img_width) * component.horizontal_sample).div_ceil(img.h_max);
         let y = (usize::from(img_height) * component.horizontal_sample + img.h_max - 1) / img.v_max;
         component.x = x;
         component.w2 = img.mcu_x * component.horizontal_sample * 8;
@@ -273,10 +258,9 @@ pub(crate) fn setup_component_params<T: ZByteReaderTrait>(
             .components
             .iter()
             .find(|c| c.component_id == ComponentID::Y)
+            && (y_component.horizontal_sample == 2 || y_component.vertical_sample == 2)
         {
-            if y_component.horizontal_sample == 2 || y_component.vertical_sample == 2 {
-                handle_that_annoying_bug = true;
-            }
+            handle_that_annoying_bug = true;
         }
         if handle_that_annoying_bug {
             for comp in &mut img.components {
@@ -329,7 +313,7 @@ pub(crate) fn setup_component_params<T: ZByteReaderTrait>(
                 // N/B: We do not post process the color of such, treating it as multiband
                 // is the best option since I am not aware of grayscale+alpha which is the most common
                 // two band format in jpeg.
-                if img.components.len() > 0 {
+                if !img.components.is_empty() {
                     img.input_colorspace = ColorSpace::MultiBand(
                         NonZeroU32::new(img.components.len() as u32).unwrap(),
                     );
@@ -365,11 +349,11 @@ pub fn calculate_padded_width(actual_width: usize, sub_sample: SampleRatios) -> 
     match sub_sample {
         SampleRatios::None | SampleRatios::V => {
             // None+V sends one MCU row, so that's a simple calculation
-            ((actual_width + 7) / 8) * 8
+            actual_width.div_ceil(8) * 8
         }
         SampleRatios::H | SampleRatios::HV => {
             // sends two rows, width can be expanded by up to 15 more bytes
-            ((actual_width + 15) / 16) * 16
+            actual_width.div_ceil(16) * 16
         }
         SampleRatios::Generic(h, _) => {
             ((actual_width + ((h * 8).saturating_sub(1))) / (h * 8)) * (h * 8)

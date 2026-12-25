@@ -30,7 +30,6 @@ const BLOCK_OUTSIDE: DecodeErrors =
     DecodeErrors::FormatStatic("Block outside its component buffer");
 
 /// The size of a DC block for a MCU.
-
 pub const DCT_BLOCK: usize = 64;
 
 impl<T: ZByteReaderTrait> JpegDecoder<T> {
@@ -109,8 +108,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         } else {
             // For non-interleaved images( (1*1) subsampling)
             // number of MCU's are the widths (+7 to account for paddings) divided bu 8.
-            mcu_width = (self.info.width as usize + 7) / 8;
-            mcu_height = (self.info.height as usize + 7) / 8;
+            mcu_width = (self.info.width as usize).div_ceil(8);
+            mcu_height = (self.info.height as usize).div_ceil(8);
         }
         let luma_up = self.luma_needs_upsample();
         if self.is_interleaved
@@ -420,18 +419,13 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         let luma_up = self.luma_needs_upsample();
         for (pos, comp) in self.components.iter_mut().enumerate() {
             // Mark only needed components for computing output colors.
-            if min(
+            comp.needed = min(
                 self.options.jpeg_get_out_colorspace().num_components() - 1,
                 pos,
             ) == pos
                 || self.input_colorspace == ColorSpace::YCCK
                 || self.input_colorspace == ColorSpace::CMYK
-                || luma_up
-            {
-                comp.needed = true;
-            } else {
-                comp.needed = false;
-            }
+                || luma_up;
         }
 
         self.set_fused(width, padded_width, false);
@@ -481,7 +475,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             )?;
         }
 
-        return Ok(());
+        Ok(())
     }
 
     fn decode_mcu_width<const PROGRESSIVE: bool>(
@@ -557,10 +551,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         let single = PROGRESSIVE && z_scans.len() == 1;
         let (scan_du_width, block_rows) = if single {
             let comp = &self.components[z_scans[0]];
-            let across = (self.info.width as usize * comp.horizontal_sample + self.h_max * 8 - 1)
-                / (self.h_max * 8);
-            let down = (self.info.height as usize * comp.vertical_sample + self.v_max * 8 - 1)
-                / (self.v_max * 8);
+            let across =
+                (self.info.width as usize * comp.horizontal_sample).div_ceil(self.h_max * 8);
+            let down = (self.info.height as usize * comp.vertical_sample).div_ceil(self.v_max * 8);
             let first = mcu_height * comp.vertical_sample;
             (across, down.saturating_sub(first).min(comp.vertical_sample))
         } else {
@@ -583,11 +576,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
                     let dc_table = self.dc_huffman_tables[component.dc_huff_table % MAX_COMPONENTS]
                         .as_ref()
-                        .ok_or_else(|| DecodeErrors::FormatStatic("DC table not found"))?;
+                        .ok_or(DecodeErrors::FormatStatic("DC table not found"))?;
 
                     let ac_table = self.ac_huffman_tables[component.ac_huff_table % MAX_COMPONENTS]
                         .as_ref()
-                        .ok_or_else(|| DecodeErrors::FormatStatic("AC table not found"))?;
+                        .ok_or(DecodeErrors::FormatStatic("AC table not found"))?;
 
                     let qt_table = &component.quantization_table;
                     let channel = if PROGRESSIVE {
@@ -1059,6 +1052,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     let (up, down) = if i == 0 && pos == 0 {
                         (cur.clone(), cw..2 * cw)
                     } else if i > 0 && pos == 0 {
+                        // Marks the row kept from the block row before.
+                        #[allow(clippy::reversed_empty_ranges)]
                         (usize::MAX..0, cw..2 * cw)
                     } else if last_i && pos == 7 {
                         ((pos - 1) * cw..pos * cw, cur.clone())

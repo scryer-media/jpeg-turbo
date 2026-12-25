@@ -64,10 +64,10 @@ impl MapStore {
     /// this slot when equal.
     fn keep(&mut self, class: usize, slot: usize, t: Option<&HuffmanTable>) -> Option<usize> {
         let t = t?;
-        if let Some(id) = self.last[class][slot] {
-            if self.tables[id] == *t {
-                return Some(id);
-            }
+        if let Some(id) = self.last[class][slot]
+            && self.tables[id] == *t
+        {
+            return Some(id);
         }
         self.tables.push(t.clone());
         let id = self.tables.len() - 1;

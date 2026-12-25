@@ -24,10 +24,10 @@ impl Fill {
     pub(crate) fn new(colorspace: ColorSpace) -> Fill {
         let n = colorspace.num_components().clamp(1, 4);
         let mut px = [128_u8; 4];
-        if let Some(a) = colorspace.alpha_position() {
-            if a < n {
-                px[a] = 255;
-            }
+        if let Some(a) = colorspace.alpha_position()
+            && a < n
+        {
+            px[a] = 255;
         }
         Fill { px, n }
     }

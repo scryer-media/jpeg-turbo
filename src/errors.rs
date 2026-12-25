@@ -61,20 +61,20 @@ impl std::error::Error for DecodeErrors {}
 
 impl From<&'static str> for DecodeErrors {
     fn from(data: &'static str) -> Self {
-        return Self::FormatStatic(data);
+        Self::FormatStatic(data)
     }
 }
 
 impl From<ZByteIoError> for DecodeErrors {
     fn from(data: ZByteIoError) -> Self {
-        return Self::IoErrors(data);
+        Self::IoErrors(data)
     }
 }
 impl Debug for DecodeErrors {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         match &self {
             Self::Format(a) => write!(f, "{a:?}"),
-            Self::FormatStatic(a) => write!(f, "{:?}", &a),
+            Self::FormatStatic(a) => write!(f, "{:?}", a),
 
             Self::HuffmanDecode(reason) => {
                 write!(f, "Error decoding huffman values: {reason}")

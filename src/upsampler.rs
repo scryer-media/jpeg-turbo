@@ -103,7 +103,7 @@ pub fn choose_horizontal_samp_function(options: &DecoderOptions) -> UpSampler {
             unsafe { neon::upsample_horizontal_neon(a, b, c, d, e) }
         };
     }
-    return scalar::upsample_horizontal;
+    scalar::upsample_horizontal
 }
 
 #[allow(unused_variables)]
@@ -122,7 +122,7 @@ pub fn choose_hv_samp_function(options: &DecoderOptions) -> UpSampler {
             unsafe { neon::upsample_hv_neon(a, b, c, d, e) }
         };
     }
-    return scalar::upsample_hv;
+    scalar::upsample_hv
 }
 
 #[allow(unused_variables)]
@@ -141,11 +141,10 @@ pub fn choose_v_samp_function(options: &DecoderOptions) -> UpSampler {
             unsafe { neon::upsample_vertical_neon(a, b, c, d, e) }
         };
     }
-    return scalar::upsample_vertical;
+    scalar::upsample_vertical
 }
 
 /// Upsample nothing
-
 pub fn upsample_no_op(
     _input: &[i16],
     _in_ref: &[i16],

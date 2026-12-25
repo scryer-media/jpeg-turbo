@@ -44,17 +44,16 @@ pub(crate) const MAX_DIMENSIONS: usize = 1 << 27;
 /// 1. The `&[i16]` slices passed contain 16 items
 ///
 /// 2. The slices passed are in the following order
-///     `y,cb,cr`
+///    `y,cb,cr`
 ///
 /// 3. `&mut [u8]` is zero initialized
 ///
 /// 4. `&mut usize` points to the position in the array where new values should
-/// be used
+///    be used
 ///
 /// The pointer should
 /// 1. Carry out color conversion
 /// 2. Update `&mut usize` with the new position
-
 pub type ColorConvert16Ptr = fn(&[i16; 16], &[i16; 16], &[i16; 16], &mut [u8], &mut usize);
 
 /// IDCT  function prototype
@@ -273,7 +272,7 @@ where
             return None;
         }
 
-        return Some(self.info.clone());
+        Some(self.info.clone())
     }
 
     /// Return the number of bytes required to hold a decoded image frame
@@ -285,7 +284,7 @@ where
     ///
     #[must_use]
     pub fn output_buffer_size(&self) -> Option<usize> {
-        return if self.headers_decoded {
+        if self.headers_decoded {
             Some(
                 usize::from(self.width())
                     .checked_mul(usize::from(self.height()))?
@@ -293,7 +292,7 @@ where
             )
         } else {
             None
-        };
+        }
     }
 
     /// Get an immutable reference to the decoder options
@@ -330,11 +329,11 @@ where
     /// - None : Indicates the headers weren't decoded
     #[must_use]
     pub fn input_colorspace(&self) -> Option<ColorSpace> {
-        return if self.headers_decoded {
+        if self.headers_decoded {
             Some(self.input_colorspace)
         } else {
             None
-        };
+        }
     }
     /// Set decoder options
     ///
@@ -411,8 +410,7 @@ where
         }
 
         // Sort by offset
-        self.extended_xmp_segments
-            .sort_by(|a, b| a.offset.cmp(&b.offset));
+        self.extended_xmp_segments.sort_by_key(|a| a.offset);
 
         let guid = &self.extended_xmp_segments[0].guid;
         let total_size = self.extended_xmp_segments[0].total_size;
@@ -732,7 +730,7 @@ where
     /// # Returns
     /// - `Some(Vec<u8>)`: The raw ICC profile of the image
     /// - `None`: May indicate an error  in the ICC profile , non-existence of
-    /// an ICC profile, or that the headers weren't decoded.
+    ///   an ICC profile, or that the headers weren't decoded.
     ///
     /// [`decode_headers`]:Self::decode_headers
     #[must_use]
@@ -791,7 +789,7 @@ where
     ///    2. The image headers haven't been decoded
     #[must_use]
     pub fn exif(&self) -> Option<&Vec<u8>> {
-        return self.info.exif_data.as_ref();
+        self.info.exif_data.as_ref()
     }
     /// Return the XMP data for the file
     ///
@@ -821,7 +819,7 @@ where
     ///
     /// ```
     pub fn xmp(&self) -> Option<&Vec<u8>> {
-        return self.info.xmp_data.as_ref();
+        self.info.xmp_data.as_ref()
     }
     /// Return the IPTC data for the file
     ///
@@ -835,7 +833,7 @@ where
     ///    2. The image headers haven't been decoded
     #[must_use]
     pub fn iptc(&self) -> Option<&Vec<u8>> {
-        return self.info.iptc_data.as_ref();
+        self.info.iptc_data.as_ref()
     }
     /// Get the output colorspace the image pixels will be decoded into
     ///
@@ -855,15 +853,15 @@ where
     ///
     ///# Returns
     /// - `Some(Colorspace)`: If headers have been decoded, the colorspace the
-    ///output array will be in
+    ///   output array will be in
     ///- `None
     #[must_use]
     pub fn output_colorspace(&self) -> Option<ColorSpace> {
-        return if self.headers_decoded {
+        if self.headers_decoded {
             Some(self.options.jpeg_get_out_colorspace())
         } else {
             None
-        };
+        }
     }
 
     /// Decode into a pre-allocated buffer
@@ -1105,7 +1103,7 @@ where
             comp.setup_upsample_scanline(vertically_sampled);
         }
 
-        return Ok(());
+        Ok(())
     }
     #[must_use]
     /// Get the width of the image as a u16
@@ -1131,11 +1129,11 @@ where
     /// -  None : The image headers haven't been decoded
     #[must_use]
     pub const fn dimensions(&self) -> Option<(usize, usize)> {
-        return if self.headers_decoded {
+        if self.headers_decoded {
             Some((self.info.width as usize, self.info.height as usize))
         } else {
             None
-        };
+        }
     }
 }
 
@@ -1196,7 +1194,6 @@ impl ImageInfo {
     /// Set width of the image
     ///
     /// Found in the start of frame
-
     pub(crate) fn set_width(&mut self, width: u16) {
         self.width = width;
     }
@@ -1204,7 +1201,6 @@ impl ImageInfo {
     /// Set height of the image
     ///
     /// Found in the start of frame
-
     pub(crate) fn set_height(&mut self, height: u16) {
         self.height = height;
     }
@@ -1212,7 +1208,6 @@ impl ImageInfo {
     /// Set the image density
     ///
     /// Found in the start of frame
-
     pub(crate) fn set_density(&mut self, density: u8) {
         self.pixel_density = density;
     }
@@ -1220,7 +1215,6 @@ impl ImageInfo {
     /// Set image Start of frame marker
     ///
     /// found in the Start of frame header
-
     pub(crate) fn set_sof_marker(&mut self, marker: SOFMarkers) {
         self.sof = marker;
     }

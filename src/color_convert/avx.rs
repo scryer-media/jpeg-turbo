@@ -242,7 +242,7 @@ unsafe fn ycbcr_to_rgb_baseline_no_clamp(
     let g = _mm256_packus_epi32(g_lo, g_hi);
     let b = _mm256_packus_epi32(b_lo, b_hi);
 
-    return (r, g, b);
+    (r, g, b)
 }
 
 #[inline(always)]

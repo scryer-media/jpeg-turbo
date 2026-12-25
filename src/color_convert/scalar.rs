@@ -29,7 +29,6 @@ fn clamp(a: i32) -> u8 {
 }
 
 /// YCbCr to RGBA color conversion
-
 /// Convert YCbCr to RGB/BGR
 ///
 /// Converts to RGB if const BGRA is false

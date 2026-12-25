@@ -175,11 +175,10 @@ pub(crate) fn parse_dqt<T: ZByteReaderTrait>(img: &mut JpegDecoder<T>) -> Result
         img.qt_tables[table_position] = Some(dct_table);
     }
 
-    return Ok(());
+    Ok(())
 }
 
 /// Section:`B.2.2 Frame header syntax`
-
 pub(crate) fn parse_start_of_frame<T: ZByteReaderTrait>(
     sof: SOFMarkers,
     img: &mut JpegDecoder<T>,
@@ -697,7 +696,6 @@ pub(crate) fn parse_app2<T: ZByteReaderTrait>(
 }
 
 /// Small utility function to print Un-zig-zagged quantization tables
-
 fn un_zig_zag<T>(a: &[T]) -> [i32; 64]
 where
     T: Default + Copy,

@@ -355,7 +355,7 @@ unsafe fn h2_row<const NC: usize, T: Sample, C: Core>(
             out[x * NC..(x + 16) * NC].as_mut_ptr(),
         );
     }
-    if width % 16 != 0 {
+    if !width.is_multiple_of(16) {
         // The last 16 pixels, overlapping, as the unfused colour pass.
         let x = width - 16;
         let lo = (x / 2).saturating_sub(1);

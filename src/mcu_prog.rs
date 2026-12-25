@@ -71,8 +71,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             mcu_width = self.mcu_x;
             mcu_height = self.mcu_y;
         } else {
-            mcu_width = (self.info.width as usize + 7) / 8;
-            mcu_height = (self.info.height as usize + 7) / 8;
+            mcu_width = (self.info.width as usize).div_ceil(8);
+            mcu_height = (self.info.height as usize).div_ceil(8);
         }
         if self.is_interleaved
             && !self.luma_needs_upsample()
@@ -369,13 +369,13 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                     let dc_table = self
                                         .dc_huffman_tables
                                         .get(pos)
-                                        .ok_or_else(|| {
+                                        .ok_or({
                                             DecodeErrors::FormatStatic(
                                                 "No huffman table for DC component",
                                             )
                                         })?
                                         .as_ref()
-                                        .ok_or_else(|| {
+                                        .ok_or({
                                             DecodeErrors::FormatStatic(
                                                 "Huffman table at index  {} not initialized",
                                             )
@@ -443,7 +443,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                 Ok(())
                             },
                         );
-                        decoded.ok_or_else(|| DecodeErrors::FormatStatic("Slice to Small"))??;
+                        decoded.ok_or(DecodeErrors::FormatStatic("Slice to Small"))??;
                     }
 
                     // + EOB and investigate effect.
@@ -503,11 +503,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         let huff_table = self
                             .dc_huffman_tables
                             .get(component.dc_huff_table)
-                            .ok_or_else(|| {
+                            .ok_or({
                                 DecodeErrors::FormatStatic("No huffman table for component")
                             })?
                             .as_ref()
-                            .ok_or_else(|| {
+                            .ok_or({
                                 DecodeErrors::FormatStatic("Huffman table at index not initialized")
                             })?;
 
@@ -545,7 +545,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 }
             }
         }
-        return Ok(());
+        Ok(())
     }
 
     pub(crate) fn handle_rst_main(&mut self, stream: &mut BitStream) -> Result<(), DecodeErrors> {
@@ -618,7 +618,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
         debug!("Finished decoding image");
 
-        return Ok(());
+        Ok(())
     }
 
     /// Set up the transform and colour conversion of MCU rows.
@@ -846,7 +846,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         self.info.sample_ratio = SampleRatios::None;
         self.is_interleaved = false;
         self.components[0].vertical_sample = 1;
-        self.components[0].width_stride = (((self.info.width as usize) + 7) / 8) * 8;
+        self.components[0].width_stride = (self.info.width as usize).div_ceil(8) * 8;
         self.components[0].horizontal_sample = 1;
     }
 }
@@ -956,7 +956,61 @@ where
             }
         }
     }
-    return Err(DecodeErrors::ExhaustedData);
+    Err(DecodeErrors::ExhaustedData)
+}
+
+/// The transform of a block whose AC coefficients are all zero, as the full
+/// transforms compute it: `(dc + 4 + 1024) >> 3` clamped, on all 64 pixels.
+#[inline(always)]
+#[allow(clippy::cast_possible_truncation)]
+fn idct_dc_only<T: crate::sample::Sample>(dc: i32, out: &mut [T], stride: usize) {
+    let v = T::from_clamped((dc.wrapping_add(4).wrapping_add(1024) >> 3).clamp(0, 255) as i16);
+    let mut pos = 0;
+    for _ in 0..8 {
+        let mut tmp = [T::default(); 8];
+        out.get_mut(pos..pos + 8).unwrap_or(&mut tmp).fill(v);
+        pos += stride;
+    }
+}
+
+/// Transform class of a natural-order block from its coefficients: 0 when
+/// every AC coefficient is zero, 1 when all nonzero ones lie in the top-left
+/// 4x4, else 2.
+#[inline(always)]
+fn class_from_coeffs(q: &[i16]) -> u8 {
+    let q: &[i16; 64] = q.try_into().unwrap();
+    let w = {
+        let p = q.as_ptr().cast::<u64>();
+        // SAFETY: 16 unaligned u64 reads inside the 128-byte block.
+        move |i: usize| unsafe { p.add(i).read_unaligned() }
+    };
+    let outside =
+        w(1) | w(3) | w(5) | w(7) | (w(8) | w(9) | w(10) | w(11)) | (w(12) | w(13) | w(14) | w(15));
+    let inside = (w(0) & !0xFFFF_u64.to_le()) | w(2) | w(4) | w(6);
+    if outside != 0 {
+        2
+    } else if inside != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Dequantize what the transform of `class` reads into `tmp`.
+#[allow(dead_code)]
+#[inline(always)]
+fn dequant_class(class: u8, qt_slice: &[i16], qt_table: &[i32; 64], tmp: &mut [i32; 64]) {
+    if class == 1 {
+        for r in 0..4 {
+            for c in 0..4 {
+                tmp[r * 8 + c] = i32::from(qt_slice[r * 8 + c]) * qt_table[r * 8 + c];
+            }
+        }
+    } else if class == 2 {
+        for ((x, out), qt_val) in qt_slice.iter().zip(tmp.iter_mut()).zip(qt_table.iter()) {
+            *out = i32::from(*x) * qt_val;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1061,59 +1115,5 @@ mod tests {
         ]);
         let mut decoder = JpegDecoder::new(data);
         decoder.decode().unwrap();
-    }
-}
-
-/// The transform of a block whose AC coefficients are all zero, as the full
-/// transforms compute it: `(dc + 4 + 1024) >> 3` clamped, on all 64 pixels.
-#[inline(always)]
-#[allow(clippy::cast_possible_truncation)]
-fn idct_dc_only<T: crate::sample::Sample>(dc: i32, out: &mut [T], stride: usize) {
-    let v = T::from_clamped((dc.wrapping_add(4).wrapping_add(1024) >> 3).clamp(0, 255) as i16);
-    let mut pos = 0;
-    for _ in 0..8 {
-        let mut tmp = [T::default(); 8];
-        out.get_mut(pos..pos + 8).unwrap_or(&mut tmp).fill(v);
-        pos += stride;
-    }
-}
-
-/// Transform class of a natural-order block from its coefficients: 0 when
-/// every AC coefficient is zero, 1 when all nonzero ones lie in the top-left
-/// 4x4, else 2.
-#[inline(always)]
-fn class_from_coeffs(q: &[i16]) -> u8 {
-    let q: &[i16; 64] = q.try_into().unwrap();
-    let w = {
-        let p = q.as_ptr().cast::<u64>();
-        // SAFETY: 16 unaligned u64 reads inside the 128-byte block.
-        move |i: usize| unsafe { p.add(i).read_unaligned() }
-    };
-    let outside =
-        w(1) | w(3) | w(5) | w(7) | (w(8) | w(9) | w(10) | w(11)) | (w(12) | w(13) | w(14) | w(15));
-    let inside = (w(0) & !0xFFFF_u64.to_le()) | w(2) | w(4) | w(6);
-    if outside != 0 {
-        2
-    } else if inside != 0 {
-        1
-    } else {
-        0
-    }
-}
-
-/// Dequantize what the transform of `class` reads into `tmp`.
-#[allow(dead_code)]
-#[inline(always)]
-fn dequant_class(class: u8, qt_slice: &[i16], qt_table: &[i32; 64], tmp: &mut [i32; 64]) {
-    if class == 1 {
-        for r in 0..4 {
-            for c in 0..4 {
-                tmp[r * 8 + c] = i32::from(qt_slice[r * 8 + c]) * qt_table[r * 8 + c];
-            }
-        }
-    } else if class == 2 {
-        for ((x, out), qt_val) in qt_slice.iter().zip(tmp.iter_mut()).zip(qt_table.iter()) {
-            *out = i32::from(*x) * qt_val;
-        }
     }
 }

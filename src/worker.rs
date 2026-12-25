@@ -45,7 +45,7 @@ impl Scratch {
 #[inline]
 fn blinn_8x8(in_val: u8, y: u8) -> u8 {
     let t = i32::from(in_val) * i32::from(y) + 128;
-    return ((t + (t >> 8)) >> 8) as u8;
+    ((t + (t >> 8)) >> 8) as u8
 }
 
 #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
@@ -607,7 +607,7 @@ pub(crate) fn upsample(
                 let length = component.first_row_upsample_dest.len();
                 component
                     .first_row_upsample_dest
-                    .copy_from_slice(&dest_coeff.rchunks_exact(length).next().unwrap());
+                    .copy_from_slice(dest_coeff.rchunks_exact(length).next().unwrap());
             }
             // up-sample each row
             for (single_row, output_stride) in raw_coeff

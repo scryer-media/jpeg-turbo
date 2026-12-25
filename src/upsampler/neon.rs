@@ -150,16 +150,13 @@ pub unsafe fn upsample_vertical_neon(
     }
 
     // Upsample the remainder.
-    if let Some(rest) = input.last_chunk::<8>() {
-        if let Some(rest_near) = in_near.last_chunk::<8>() {
-            if let Some(rest_far) = in_far.last_chunk::<8>() {
-                if let Some(mut rest_top) = out_top.last_chunk_mut::<8>() {
-                    if let Some(mut rest_bottom) = out_bottom.last_chunk_mut::<8>() {
-                        upsample8(rest, rest_near, rest_far, &mut rest_top, &mut rest_bottom);
-                    }
-                }
-            }
-        }
+    if let Some(rest) = input.last_chunk::<8>()
+        && let Some(rest_near) = in_near.last_chunk::<8>()
+        && let Some(rest_far) = in_far.last_chunk::<8>()
+        && let Some(rest_top) = out_top.last_chunk_mut::<8>()
+        && let Some(rest_bottom) = out_bottom.last_chunk_mut::<8>()
+    {
+        upsample8(rest, rest_near, rest_far, rest_top, rest_bottom);
     }
 }
 

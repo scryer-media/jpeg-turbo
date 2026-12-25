@@ -13,10 +13,10 @@
 //!
 //! There are 2 reasons why we have the avx one
 //! 1. No one compiles with -C target-features=avx2 hence binaries won't probably take advantage(even
-//! if it exists).
+//!    if it exists).
 //! 2. AVX employs zero short circuit in a way the scalar code cannot employ it.
 //!     - AVX does this by checking for MCU's whose 63 AC coefficients are zero and if true, it writes
-//!        values directly, if false, it goes the long way of calculating.
+//!       values directly, if false, it goes the long way of calculating.
 //!     -   Although this can be trivially implemented in the scalar version, it  generates code
 //!         I'm not happy width(scalar version that basically loops and that is too many branches for me)
 //!         The avx one does a better job of using bitwise or's with (`_mm256_or_si256`) which is magnitudes of faster
@@ -84,7 +84,7 @@ pub fn choose_idct_func(options: &DecoderOptions) -> IDCTPtr {
     }
     debug!("Using scalar integer IDCT");
     // use generic one
-    return idct_int;
+    idct_int
 }
 
 /// Choose a function to implement 4x4 IDCT.

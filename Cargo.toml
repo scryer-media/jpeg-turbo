@@ -23,6 +23,14 @@ include = [
 
 [dependencies]
 
+# The kernels index several arrays by one counter and take a plane or a row per
+# argument.
+[lints.clippy]
+explicit_counter_loop = "allow"
+needless_range_loop = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+
 # No debug information: it made a build folder several times larger, and a
 # backtrace names its functions without it.
 [profile.dev]

@@ -103,13 +103,13 @@ pub fn choose_ycbcr_to_rgb_convert_func(
         }
     }
     // when there is no x86 or we haven't returned by here, resort to scalar
-    return match type_need {
+    match type_need {
         ColorSpace::RGB => Some(scalar::ycbcr_to_rgb_inner_16_scalar::<false>),
         ColorSpace::RGBA => Some(scalar::ycbcr_to_rgba_inner_16_scalar::<false>),
         ColorSpace::BGRA => Some(scalar::ycbcr_to_rgba_inner_16_scalar::<true>),
         ColorSpace::BGR => Some(scalar::ycbcr_to_rgb_inner_16_scalar::<true>),
         _ => None,
-    };
+    }
 }
 
 /// One fused h2v1 output row (see `neon64::ycbcr_h2v1_row_neon`).

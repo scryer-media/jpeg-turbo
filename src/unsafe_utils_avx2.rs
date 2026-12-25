@@ -41,9 +41,9 @@ impl Add for YmmRegister {
     #[inline]
     fn add(self, rhs: Self) -> Self::Output {
         unsafe {
-            return YmmRegister {
+            YmmRegister {
                 mm256: _mm256_add_epi32(self.mm256, rhs.mm256),
-            };
+            }
         }
     }
 }
@@ -56,9 +56,9 @@ impl Add<i32> for YmmRegister {
         unsafe {
             let tmp = _mm256_set1_epi32(rhs);
 
-            return YmmRegister {
+            YmmRegister {
                 mm256: _mm256_add_epi32(self.mm256, tmp),
-            };
+            }
         }
     }
 }
@@ -69,9 +69,9 @@ impl Sub for YmmRegister {
     #[inline]
     fn sub(self, rhs: Self) -> Self::Output {
         unsafe {
-            return YmmRegister {
+            YmmRegister {
                 mm256: _mm256_sub_epi32(self.mm256, rhs.mm256),
-            };
+            }
         }
     }
 }
