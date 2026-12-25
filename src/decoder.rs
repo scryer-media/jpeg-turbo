@@ -38,7 +38,7 @@ use crate::marker::Marker;
 use crate::mcu::DCT_BLOCK;
 use crate::mcu_prog_band::Bands;
 use crate::misc::SOFMarkers;
-use crate::sink::{Fill, PlaneRows, PlaneSink, RowSink, Sink, WholeSink};
+use crate::sink::{Fill, HeldRows, PlaneRows, PlaneSink, RowSink, Sink, WholeSink};
 use crate::upsampler::{
     choose_horizontal_samp_function, choose_hv_samp_function, choose_v_samp_function,
     generic_sampler, upsample_no_op,
@@ -4065,7 +4065,7 @@ where
             len,
             fill: Fill::new(colorspace),
             f: each_row,
-            held: self.refusing.then(Vec::new),
+            held: self.refusing.then(HeldRows::default),
         }));
         self.decode_mcu_output_with_success_cleanup(&mut output)
     }

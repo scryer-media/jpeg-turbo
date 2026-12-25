@@ -101,7 +101,16 @@ pub(crate) struct RowSink<'a> {
     /// of data (or the whole decode succeeds), since the upsampling of an
     /// MCU row's lower rows reads the next MCU row. `None` hands rows over
     /// as soon as they are written.
-    pub(crate) held: Option<Vec<u8>>,
+    pub(crate) held: Option<HeldRows>,
+}
+
+/// Rows that wait for the next MCU row.
+#[derive(Default)]
+pub(crate) struct HeldRows {
+    /// Trades places with the window, so that no row is copied.
+    buf: Vec<u8>,
+    /// Bytes of `buf` that are rows.
+    len: usize,
 }
 
 pub(crate) struct PlaneSink<'a> {
@@ -155,16 +164,19 @@ impl PlaneSink<'_> {
     }
 }
 
+const NO_ROOM_FOR_HELD: DecodeErrors =
+    DecodeErrors::FormatStatic("Could not allocate the held rows");
+
 impl RowSink<'_> {
     /// Hand over the held rows: the data after them decoded.
     pub(crate) fn release(&mut self) -> Result<(), DecodeErrors> {
         if let Some(held) = &mut self.held {
             if self.row_bytes > 0 {
-                for row in held.chunks_exact(self.row_bytes) {
+                for row in held.buf[..held.len].chunks_exact(self.row_bytes) {
                     flow((self.f)(row))?;
                 }
             }
-            held.clear();
+            held.len = 0;
         }
         Ok(())
     }
@@ -174,10 +186,23 @@ impl RowSink<'_> {
         if self.row_bytes == 0 {
             return Ok(());
         }
-        for row in self.window[..written].chunks_exact(self.row_bytes) {
-            match &mut self.held {
-                Some(held) => held.extend_from_slice(row),
-                None => flow((self.f)(row))?,
+        match &mut self.held {
+            Some(held) if held.len == 0 => {
+                core::mem::swap(&mut held.buf, &mut self.window);
+                held.len = written;
+            }
+            Some(held) => {
+                held.buf.truncate(held.len);
+                held.buf
+                    .try_reserve_exact(written)
+                    .map_err(|_| NO_ROOM_FOR_HELD)?;
+                held.buf.extend_from_slice(&self.window[..written]);
+                held.len += written;
+            }
+            None => {
+                for row in self.window[..written].chunks_exact(self.row_bytes) {
+                    flow((self.f)(row))?;
+                }
             }
         }
         self.rows_left -= written / self.row_bytes;
@@ -440,12 +465,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         let len = n * r.row_bytes;
         if r.window.len() < len {
             try_resize_preserving(&mut r.window, len, 0, "Could not allocate the row window")?;
-        }
-        if let Some(held) = &mut r.held {
-            // Sized once to what one MCU row writes, so it never grows by
-            // doubling past it.
-            held.try_reserve_exact(len)
-                .map_err(|_| DecodeErrors::FormatStatic("Could not allocate the held rows"))?;
         }
         Ok(n)
     }
