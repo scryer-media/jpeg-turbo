@@ -10,7 +10,12 @@ cargo-fuzz = true
 
 [dependencies]
 jpeg-turbo = { path = ".." }
+jpeg-oracle = { package = "oracle", path = "../tools/oracle", optional = true }
 libfuzzer-sys = "0.4.13"
+
+[features]
+# Builds `decode_vs_reference`, which opens a libjpeg-turbo when it runs.
+reference = ["dep:jpeg-oracle"]
 
 # A workspace of its own: fuzzing needs a nightly compiler and its own lock
 # file.
@@ -20,6 +25,14 @@ members = ["."]
 [[bin]]
 name = "decode"
 path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_vs_reference"
+path = "fuzz_targets/decode_vs_reference.rs"
+required-features = ["reference"]
 test = false
 doc = false
 bench = false

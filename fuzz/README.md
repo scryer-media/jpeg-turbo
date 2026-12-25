@@ -1,6 +1,6 @@
 # Fuzzing
 
-The target runs with [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) on
+The targets run with [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) on
 the nightly compiler `rust-toolchain.toml` pins. Run the commands in this
 directory, so that the pin applies. The images of the tests are the seeds; new
 finds go to `corpus/decode`:
@@ -15,3 +15,23 @@ cargo fuzz run decode corpus/decode ../tests/images ../tests/truncation -- -max_
 out. It fails on a panic, on a read out of bounds, and when `decode_rows` and
 `decode_into`, or the two ways of decoding a progressive file, do not give the
 same bytes.
+
+## Against libjpeg-turbo
+
+`decode_vs_reference` decodes each input with libjpeg-turbo too, and fails when
+this crate refuses an intact file that libjpeg-turbo reads, or gives samples
+that differ. It is only built with the feature `reference`. The library is
+opened when the target runs: it is built as `tools/oracle/README.md` describes,
+and nothing of it is linked. Linux and macOS only.
+
+```sh
+export JPEG_TURBO_REFERENCE=/path/to/build/libjpeg-turbo
+export JPEG_TURBO_ORACLE_ALLOW=0
+mkdir -p corpus/decode_vs_reference
+cargo fuzz run --features reference decode_vs_reference corpus/decode_vs_reference \
+    ../tests/images ../tests/truncation -- -max_total_time=60
+```
+
+`JPEG_TURBO_ORACLE_ALLOW` is the largest difference of a sample that passes.
+The decoder is not exact yet (`docs/measurements.md`), so the target fails on
+the test images with 0.
