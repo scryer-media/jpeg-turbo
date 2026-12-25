@@ -163,17 +163,13 @@ impl Component {
                     continue;
                 }
                 let start = row * 8 * line + column * 8;
-                let mut block = [0_i16; 64];
-                for (y, values) in block.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-                    let samples = &self.samples[start + y * line..];
-                    if let Some(samples) = samples.first_chunk::<8>() {
-                        *values = samples.map(|sample| i16::from(sample) - 128);
-                    }
-                }
-                if deringing {
+                let samples = &self.samples[start..];
+                // Only a block with white samples is bent.
+                let block = fdct::forward_bytes(samples, line, deringing).unwrap_or_else(|| {
+                    let mut block = fdct::less_centre(samples, line);
                     deringing::overshoot(&mut block, quantizer.table[0]);
-                }
-                let block = fdct::forward(&block);
+                    fdct::forward(&block)
+                });
                 self.blocks.push(if plain {
                     quantizer.quantize(&block)
                 } else {

@@ -26,8 +26,11 @@
 //   file.
 //
 // Changed here: written in Rust. Tables are in zigzag order, entries are always
-// limited to 255, and the division by a table entry has its own multiplier.
+// limited to 255, and the division by a table entry has its own multiplier,
+// which for NEON is split in two of 15 bits.
 
+#[cfg(target_arch = "aarch64")]
+use super::kernels;
 use super::{Block, tables::ZIGZAG};
 
 /// mozjpeg's table 3, its default, which it has from ImageMagick; for luma and
@@ -47,13 +50,21 @@ pub(super) const IMAGE_MAGICK: [u16; 64] = [
 /// The largest magnitude an AC coefficient has a code for.
 pub(super) const MAX_COEFFICIENT: i32 = 1023;
 
+/// What follows a multiplication in [`Quantizer`]: NEON has an instruction for
+/// this with 15 bits, and SSE2 one with 16.
+const SHIFT: u32 = if cfg!(target_arch = "aarch64") {
+    15
+} else {
+    16
+};
+
 /// A quantization table in zigzag order, with what divides by it.
 #[derive(Clone)]
 pub(super) struct Quantizer {
     pub(super) table: [u8; 64],
     /// For each entry half the divisor and two factors, each of which is
-    /// followed by a shift of 16 bits. The divisor is eight times the entry, as
-    /// the transform's output is scaled by eight.
+    /// followed by a shift of [`SHIFT`] bits. The divisor is eight times the
+    /// entry, as the transform's output is scaled by eight.
     half: [u16; 64],
     factor: [u16; 64],
     scale: [u16; 64],
@@ -76,16 +87,20 @@ impl Quantizer {
 
     pub(super) fn of(table: [u8; 64]) -> Self {
         let divisor = table.map(|entry| u32::from(entry) * 8);
-        // With n below 2^14, n * (factor * divisor - 2^shift) is below
-        // 2^shift, so the quotient is exact. The divisor has 4 to 11 bits, so
-        // the factor is at most 2^15 + 1 and 2 to 9 bits are left to shift once
-        // 16 are gone.
-        let shift = divisor.map(|divisor| 14 + (32 - divisor.leading_zeros()));
+        // With `more` such that the divisor is above 2^more and at most
+        // 2^(more + 1), and a shift of 15 + more bits, the factor has 15 bits.
+        // n * (factor * divisor - 2^shift) is below 2^shift for an n below
+        // 2^14, so the quotient is exact. The divisor is 8 to 2040, so `more` is
+        // 2 to 10.
+        let more = divisor.map(|divisor| (divisor - 1).ilog2());
+        let whole = |shift: u32, divisor: u32| (1 << shift) / divisor + 1;
         Self {
             table,
             half: divisor.map(|divisor| (divisor / 2) as u16),
-            factor: std::array::from_fn(|at| ((1 << shift[at]) / divisor[at] + 1) as u16),
-            scale: shift.map(|shift| 1 << (32 - shift)),
+            factor: std::array::from_fn(|at| {
+                (whole(15 + more[at], divisor[at]) << (SHIFT - 15)) as u16
+            }),
+            scale: more.map(|more| 1 << (SHIFT - more)),
         }
     }
 
@@ -93,25 +108,40 @@ impl Quantizer {
     /// The coefficients are below 2^14 - 2^10.
     #[inline]
     pub(super) fn quantize(&self, coefficients: &Block) -> Block {
-        const MAX: u16 = MAX_COEFFICIENT as u16;
-        let shifted = |value: u16, factor: u16| (u32::from(value) * u32::from(factor) >> 16) as u16;
-        let mut out = [0; 64];
-        for at in 0..64 {
-            let value = coefficients[at];
-            let sign = value >> 15;
-            let magnitude = value.unsigned_abs() + self.half[at];
-            let level = shifted(shifted(magnitude, self.factor[at]), self.scale[at]);
-            out[at] = (level.min(MAX) as i16 ^ sign) - sign;
-        }
-        // The DC coefficient of a black block goes one further down.
-        let value = i32::from(coefficients[0]);
-        if value < 0 {
-            let divisor = 8 * i32::from(self.table[0]);
-            let level = (divisor / 2 - value) / divisor;
-            out[0] = (-level).max(-MAX_COEFFICIENT - 1) as i16;
+        let (half, factor, scale) = (&self.half, &self.factor, &self.scale);
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: every CPU that Rust's AArch64 targets are for has NEON.
+        let mut out = unsafe { kernels::neon::quantize(coefficients, half, factor, scale) };
+        #[cfg(not(target_arch = "aarch64"))]
+        let mut out = portable(coefficients, half, factor, scale);
+        // The DC coefficient of a black block goes one further down, where the
+        // divisor is 8.
+        if self.table[0] == 1 && coefficients[0] <= -8 * MAX_COEFFICIENT as i16 - 4 {
+            out[0] = -MAX_COEFFICIENT as i16 - 1;
         }
         out
     }
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+#[inline(always)]
+fn portable(
+    coefficients: &Block,
+    half: &[u16; 64],
+    factor: &[u16; 64],
+    scale: &[u16; 64],
+) -> Block {
+    const MAX: u16 = MAX_COEFFICIENT as u16;
+    let shifted = |value: u16, factor: u16| (u32::from(value) * u32::from(factor) >> SHIFT) as u16;
+    let mut out = [0; 64];
+    for at in 0..64 {
+        let value = coefficients[at];
+        let sign = value >> 15;
+        let magnitude = value.unsigned_abs() + half[at];
+        let level = shifted(shifted(magnitude, factor[at]), scale[at]);
+        out[at] = (level.min(MAX) as i16 ^ sign) - sign;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -125,6 +155,9 @@ mod tests {
             let divisor = i32::from(entry) * 8;
             for value in (-10_240..=10_240_i16).step_by(3) {
                 let found = quantizer.quantize(&[value; 64]);
+                let (half, factor) = (&quantizer.half, &quantizer.factor);
+                let plain = portable(&[value; 64], half, factor, &quantizer.scale);
+                assert_eq!(found[1..], plain[1..]);
                 let level = (i32::from(value).abs() + divisor / 2) / divisor;
                 let level = level * i32::from(value.signum());
                 assert_eq!(i32::from(found[1]), level.clamp(-1023, 1023));

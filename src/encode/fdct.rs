@@ -45,6 +45,33 @@ pub(super) fn forward(samples: &[i16; 64]) -> [i16; 64] {
     portable(samples)
 }
 
+/// The same for samples as they are, of which each row starts `line` after the
+/// one before. Gives nothing when there is a white one and `or_white` is set.
+#[inline(always)]
+pub(super) fn forward_bytes(samples: &[u8], line: usize, or_white: bool) -> Option<[i16; 64]> {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: every CPU that Rust's AArch64 targets are for has NEON.
+    return unsafe { kernels::neon::forward_bytes(samples, line, or_white) };
+    #[allow(unreachable_code)]
+    {
+        let samples = less_centre(samples, line);
+        let is_white = or_white && samples.iter().fold(0, |most, &s| s.max(most)) == 127;
+        (!is_white).then(|| forward(&samples))
+    }
+}
+
+/// The samples of a block less 128, row by row.
+#[inline(always)]
+pub(super) fn less_centre(samples: &[u8], line: usize) -> [i16; 64] {
+    let mut out = [0; 64];
+    for (number, out) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        if let Some(row) = samples[number * line..].first_chunk::<8>() {
+            *out = row.map(|sample| i16::from(sample) - 128);
+        }
+    }
+    out
+}
+
 #[cfg_attr(any(target_arch = "aarch64", target_arch = "x86_64"), allow(dead_code))]
 fn portable(samples: &[i16; 64]) -> [i16; 64] {
     let mut data = [0_i32; 64];
@@ -137,12 +164,24 @@ mod tests {
             state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
             (state >> 16) as usize
         };
-        let check = |samples: [i16; 64]| assert_eq!(forward(&samples), portable(&samples));
+        let check = |samples: [i16; 64]| {
+            assert_eq!(forward(&samples), portable(&samples));
+            let mut rows = [7; 7 * 11 + 8];
+            for (at, sample) in samples.iter().enumerate() {
+                rows[at / 8 * 11 + at % 8] = (sample + 128).min(255) as u8;
+            }
+            let coefficients = portable(&less_centre(&rows, 11));
+            assert_eq!(forward_bytes(&rows, 11, false), Some(coefficients));
+            let is_white = samples.iter().any(|&sample| sample >= 127);
+            let expected = (!is_white).then_some(coefficients);
+            assert_eq!(forward_bytes(&rows, 11, true), expected);
+        };
         for round in 0..20_000 {
-            check(std::array::from_fn(|_| match round % 4 {
+            check(std::array::from_fn(|at| match round % 5 {
                 0 => (random() % 287) as i16 - 128,
                 1 => [-128, 158][random() % 2],
                 2 => [-128, 127, 158, 0][random() % 4],
+                3 => [126, 127][usize::from(at == round / 5 % 64)],
                 _ => (random() % 7) as i16 + (round % 280) as i16 - 128,
             }));
         }
