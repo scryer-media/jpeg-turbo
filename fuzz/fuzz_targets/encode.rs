@@ -5,8 +5,8 @@
 //! file for any groups of rows and any number of threads.
 
 use jpeg_turbo::{
-    EncodeError, EncodeOptions, JpegDecoder, QuantTables, RowEncoder, Subsampling, ZCursor,
-    encode_gray8, encode_rgb8, encode_rgba8,
+    Effort, EncodeError, EncodeOptions, JpegDecoder, QuantTables, RowEncoder, Scans, Subsampling,
+    ZCursor, encode_gray8, encode_rgb8, encode_rgba8,
 };
 use libfuzzer_sys::{
     arbitrary::{Arbitrary, Result as Arbitrated, Unstructured},
@@ -30,7 +30,9 @@ struct Input<'a> {
     progressive: bool,
     optimized_huffman: bool,
     trellis: bool,
-    scan_search: bool,
+    scans: Scans,
+    /// Set after the options it stands for, of which it leaves nothing.
+    effort: Option<Effort>,
     deringing: bool,
     adaptive: bool,
     tables: QuantTables,
@@ -57,7 +59,14 @@ impl<'a> Arbitrary<'a> for Input<'a> {
             progressive: input.arbitrary()?,
             optimized_huffman: input.arbitrary()?,
             trellis: input.arbitrary()?,
-            scan_search: input.arbitrary()?,
+            scans: *input.choose(&[Scans::Search, Scans::Refined, Scans::Simple])?,
+            effort: *input.choose(&[
+                None,
+                Some(Effort::Best),
+                Some(Effort::Balanced),
+                Some(Effort::Fast),
+                Some(Effort::Fastest),
+            ])?,
             deringing: input.arbitrary()?,
             adaptive: input.arbitrary()?,
             tables: *input.choose(&[
@@ -102,7 +111,7 @@ fn options<'a>(input: &Input<'a>) -> EncodeOptions<'a> {
         .with_progressive(input.progressive)
         .with_optimized_huffman(input.optimized_huffman)
         .with_trellis(input.trellis)
-        .with_scan_search(input.scan_search)
+        .with_scans(input.scans)
         .with_deringing(input.deringing)
         .with_restart_interval(input.restart_interval)
         .with_icc_profile(input.icc_profile)
@@ -110,6 +119,10 @@ fn options<'a>(input: &Input<'a>) -> EncodeOptions<'a> {
         .with_xmp(input.xmp)
         .with_adaptive_quantization(input.adaptive)
         .with_quant_tables(input.tables);
+    let options = match input.effort {
+        None => options,
+        Some(effort) => options.with_effort(effort),
+    };
     match input.subsampling.map(|number| number % 3) {
         None => options,
         Some(0) => options.with_subsampling(Subsampling::S420),

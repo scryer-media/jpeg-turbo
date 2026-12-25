@@ -30,7 +30,7 @@
 // Changed here: written in Rust. Luma and chroma are searched by one function,
 // a scan is only coded when its symbols alone do not say that another way is
 // smaller, and the scans of chroma DC coefficients that mozjpeg codes and never
-// uses are not coded.
+// uses are not coded. There is a script without refinements.
 
 //! DC coefficients are one scan of all components. For the AC coefficients of
 //! luma, and for those of chroma, two things are searched: how many low bits
@@ -61,8 +61,9 @@ const fn ac(component: usize, from: usize, to: usize, high: u32, low: u32) -> Sc
     }
 }
 
-/// The scans that are used without a search.
-pub(super) fn fixed(components: usize) -> Vec<Scan> {
+/// The scans that are used without a search and have the low bits of luma by
+/// themselves.
+pub(super) fn refined(components: usize) -> Vec<Scan> {
     if components == 1 {
         vec![
             dc(1),
@@ -84,6 +85,16 @@ pub(super) fn fixed(components: usize) -> Vec<Scan> {
             ac(2, 9, 63, 0, 0),
         ]
     }
+}
+
+/// The scans that are used without a search and have all bits at once.
+pub(super) fn simple(components: usize) -> Vec<Scan> {
+    let mut scans = vec![dc(components)];
+    for component in 0..components {
+        scans.push(ac(component, 1, 8, 0, 0));
+        scans.push(ac(component, 9, 63, 0, 0));
+    }
+    scans
 }
 
 /// The scan of DC coefficients, which comes first.

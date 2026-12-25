@@ -6,10 +6,11 @@
 //!   not by rounding alone ([`EncodeOptions::with_trellis`]).
 //! - The coefficients are split into several scans, which are coded one after
 //!   the other ([`EncodeOptions::with_progressive`]).
-//! - Several ways to split them are tried
-//!   ([`EncodeOptions::with_scan_search`]).
+//! - Several ways to split them are tried ([`EncodeOptions::with_scans`]).
 //! - The Huffman tables are made for the picture
 //!   ([`EncodeOptions::with_optimized_huffman`]).
+//!
+//! [`EncodeOptions::with_effort`] sets all four at once.
 //!
 //! Without the first, the levels are rounded, or rounded and cleared where the
 //! picture hides it ([`EncodeOptions::with_adaptive_quantization`]).
@@ -90,6 +91,59 @@ pub enum QuantTables {
     Jpegli,
 }
 
+/// How a progressive file is split into scans. All give the same pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Scans {
+    /// The smallest of several ways, for each picture.
+    Search,
+    /// One way that suits most pictures: the coarse half of the luma
+    /// coefficients first, and their two lowest bits in scans of their own.
+    Refined,
+    /// All bits of a coefficient at once: the DC coefficients, and then of each
+    /// component the first eight others and the rest. The fastest to encode and
+    /// to decode.
+    Simple,
+}
+
+/// How much work goes into making the file small.
+///
+/// It stands for the four options that each level names, and changes no other.
+/// Times and sizes are against [`Effort::Best`]: the time on one thread at
+/// quality 80, and the size of the files that look the same to SSIMULACRA 2.
+///
+/// The time and the file size at equal SSIMULACRA 2, both next to those of
+/// [`Self::Best`], and the memory while encoding, in bytes for each pixel in
+/// 4:2:0 and in 4:4:4. Film and series artwork, 500 to 3840 pixels wide, on one
+/// thread:
+///
+/// | | Time | Size | Memory |
+/// | --- | --: | --: | --: |
+/// | `Best` | 1 | 100 % | 3.3, 6.4 |
+/// | `Balanced` | 0.63 to 0.74 | 101 to 102 % | 3.3, 6.4 |
+/// | `Fast` | 0.23 to 0.30 | 103 to 109 % | 3.3, 6.4 |
+/// | `Fastest` | 0.12 to 0.17 | 110 to 121 % | 0.5 |
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Effort {
+    /// The smallest file: [trellis](EncodeOptions::with_trellis),
+    /// [progressive](EncodeOptions::with_progressive), [`Scans::Search`].
+    Best,
+    /// Trellis, progressive, [`Scans::Simple`].
+    Balanced,
+    /// Progressive, [`Scans::Simple`], and no trellis.
+    Fast,
+    /// A baseline file with the
+    /// [standard Huffman tables](EncodeOptions::with_optimized_huffman) and no
+    /// trellis, written as the rows come.
+    Fastest,
+}
+
+impl Effort {
+    /// What [`EncodeOptions::new`] starts with.
+    pub const DEFAULT: Self = Self::Best;
+}
+
 /// How to encode a picture.
 ///
 /// ```
@@ -108,7 +162,7 @@ pub struct EncodeOptions<'a> {
     optimized_huffman: bool,
     trellis: bool,
     adaptive: bool,
-    scan_search: bool,
+    scans: Scans,
     deringing: bool,
     quant_tables: QuantTables,
     restart_interval: u16,
@@ -119,18 +173,19 @@ pub struct EncodeOptions<'a> {
 }
 
 impl<'a> EncodeOptions<'a> {
-    /// The smallest file at a quality from 1, the worst, to 100, on the scale
-    /// of the [`QuantTables`]. Any other quality is an error when a picture is
-    /// encoded.
+    /// A file of [`Effort::DEFAULT`] at a quality from 1, the worst, to 100, on
+    /// the scale of the [`QuantTables`]. Any other quality is an error when a
+    /// picture is encoded.
     pub const fn new(quality: u8) -> Self {
         Self {
             quality,
+            // The effort sets these four.
             progressive: true,
-            subsampling: None,
             optimized_huffman: true,
             trellis: true,
+            scans: Scans::Search,
+            subsampling: None,
             adaptive: false,
-            scan_search: true,
             deringing: true,
             quant_tables: QuantTables::Jpegli,
             restart_interval: 0,
@@ -139,10 +194,36 @@ impl<'a> EncodeOptions<'a> {
             xmp: None,
             threads: 1,
         }
+        .with_effort(Effort::DEFAULT)
     }
 
-    /// Writes a progressive file, which is the default, or a baseline one. A
-    /// progressive file is smaller and takes longer to encode and to decode.
+    /// Sets how much work goes into making the file small, in place of what was
+    /// set before for the trellis, the scans and the Huffman tables. What is set
+    /// after this counts.
+    ///
+    /// ```
+    /// use jpeg_turbo::{Effort, EncodeOptions};
+    ///
+    /// // Baseline and with the trellis.
+    /// let options = EncodeOptions::new(85)
+    ///     .with_effort(Effort::Balanced)
+    ///     .with_progressive(false);
+    /// ```
+    pub const fn with_effort(self, effort: Effort) -> Self {
+        let (trellis, progressive, scans) = match effort {
+            Effort::Best => (true, true, Scans::Search),
+            Effort::Balanced => (true, true, Scans::Simple),
+            Effort::Fast => (false, true, Scans::Simple),
+            // The scans are those that would be fast without the rest.
+            Effort::Fastest => (false, false, Scans::Simple),
+        };
+        self.with_trellis(trellis)
+            .with_progressive(progressive)
+            .with_scans(scans)
+            .with_optimized_huffman(!matches!(effort, Effort::Fastest))
+    }
+
+    /// Writes a progressive file or a baseline one. A progressive file is smaller and takes longer to encode and to decode.
     pub const fn with_progressive(mut self, progressive: bool) -> Self {
         self.progressive = progressive;
         self
@@ -159,8 +240,8 @@ impl<'a> EncodeOptions<'a> {
         self
     }
 
-    /// Makes Huffman tables for the picture, which is the default, or uses
-    /// those in annex K of the standard. A progressive file always has tables
+    /// Makes Huffman tables for the picture, or uses those in annex K of the
+    /// standard. A progressive file always has tables
     /// of its own.
     ///
     /// A baseline file with the standard tables is written as the rows come,
@@ -170,8 +251,8 @@ impl<'a> EncodeOptions<'a> {
         self
     }
 
-    /// Weighs the bits of each coefficient against the error, which is the
-    /// default, or rounds to the nearest level. Without it the file is larger,
+    /// Weighs the bits of each coefficient against the error, or rounds to the
+    /// nearest level. Without it the file is larger,
     /// a little closer to the picture, and made faster.
     pub const fn with_trellis(mut self, trellis: bool) -> Self {
         self.trellis = trellis;
@@ -195,11 +276,9 @@ impl<'a> EncodeOptions<'a> {
         self
     }
 
-    /// Tries several ways to split a progressive file into scans and keeps the
-    /// smallest, which is the default, or uses one that suits most pictures.
-    /// Both give the same pixels.
-    pub const fn with_scan_search(mut self, search: bool) -> Self {
-        self.scan_search = search;
+    /// How a progressive file is split into scans. A baseline file has one.
+    pub const fn with_scans(mut self, scans: Scans) -> Self {
+        self.scans = scans;
         self
     }
 

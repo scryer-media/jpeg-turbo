@@ -60,6 +60,10 @@ The first version of the fork. An image decodes to the pixels `zune-jpeg`
 - Writes progressive and baseline files in 4:4:4, 4:2:2 and 4:2:0 and in grey,
   with trellis quantization, a search for the best scans and Huffman tables made
   for the picture. All of these are on by default, as in mozjpeg.
+- `EncodeOptions::with_effort` gives file size up for speed in four steps, from
+  `Effort::Best`, the default, to `Effort::Fastest`.
+- `EncodeOptions::with_scans` searches for the best scans or uses one of two
+  scripts, `Scans::Refined` and `Scans::Simple`.
 - Keeps all chroma from quality 80 and writes 4:2:0 below, unless a subsampling
   is chosen. 4:2:2 is written only when it is asked for.
 - The quantization tables are those of jpegli by default; those of mozjpeg and

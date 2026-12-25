@@ -8,7 +8,7 @@
 use std::{iter::repeat, ops::Range};
 
 use super::{
-    Block, EncodeError, EncodeOptions, QuantTables, Subsampling,
+    Block, EncodeError, EncodeOptions, QuantTables, Scans, Subsampling,
     adaptive::Field,
     bits::{AC, Counter, DC, Sink, TABLES, Writer},
     deringing,
@@ -981,7 +981,31 @@ impl<'a> Picture<'a> {
             threads,
             tallies: Vec::new(),
         };
-        if options.scan_search {
+        let script = match options.scans {
+            Scans::Search => None,
+            Scans::Refined => Some(scans::refined(count)),
+            Scans::Simple => Some(scans::simple(count)),
+        };
+        if let Some(scans) = script {
+            write_scan(&scans[0], components, interval, &mut out);
+            let mut make = ac_scans(0..count, threads);
+            let mut candidates = make.count(&scans[1..]);
+            if threads < 2 {
+                reserve(&mut out, candidates.iter().map(|scan| scan.least).sum());
+                for candidate in &candidates {
+                    make.write(candidate, &mut out);
+                }
+            } else {
+                make.code(&mut candidates);
+                drop(self.components);
+                let coded = candidates.into_iter().filter_map(|scan| scan.coded);
+                let coded: Vec<Vec<u8>> = coded.collect();
+                out.reserve_exact(coded.iter().map(Vec::len).sum::<usize>() + markers::END.len());
+                for coded in coded {
+                    out.extend_from_slice(&coded);
+                }
+            }
+        } else {
             write_scan(&scans::first(count), components, interval, &mut out);
             let search = |numbers: Range<usize>, most_low, threads| {
                 let mut make = ac_scans(numbers.clone(), threads);
@@ -1002,26 +1026,6 @@ impl<'a> Picture<'a> {
             // The file takes less than this did.
             drop(self.components);
             scans::arrange(luma, chroma, &mut out);
-        } else {
-            let scans = scans::fixed(count);
-            write_scan(&scans[0], components, interval, &mut out);
-            let mut make = ac_scans(0..count, threads);
-            let mut candidates = make.count(&scans[1..]);
-            if threads < 2 {
-                reserve(&mut out, candidates.iter().map(|scan| scan.least).sum());
-                for candidate in &candidates {
-                    make.write(candidate, &mut out);
-                }
-            } else {
-                make.code(&mut candidates);
-                drop(self.components);
-                let coded = candidates.into_iter().filter_map(|scan| scan.coded);
-                let coded: Vec<Vec<u8>> = coded.collect();
-                out.reserve_exact(coded.iter().map(Vec::len).sum::<usize>() + markers::END.len());
-                for coded in coded {
-                    out.extend_from_slice(&coded);
-                }
-            }
         }
         out.extend(markers::END);
         out

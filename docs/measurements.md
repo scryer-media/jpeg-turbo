@@ -163,6 +163,30 @@ in 4:2:0 and 6.4 in 4:4:4, of which 3 and 6 are the coefficients. With the
 standard tables it holds 0.5. `EncodeOptions::memory_estimate` allows for a
 picture of noise, and is twice the first two and 13 times or more the last.
 
+## Effort
+
+The four levels of `Effort` at two sizes each of posters and backdrops: 12 of 500
+pixels, 12 of 1280x720, 12 of 2000x3000 and 12 of 3840x2160. The size is that at
+equal SSIMULACRA 2, as the geometric mean over the values 50, 60, 70, 80 and 88
+where a picture reaches them, and the time is in cycles at quality 80, on one
+thread of an Apple M5 Max. Both are next to those of `Best`.
+
+| 4:2:0 | 500 wide | 1280x720 | 2000x3000 | 3840x2160 |
+| --- | --: | --: | --: | --: |
+| `Balanced` | 101.0 %, 0.66 | 101.5 %, 0.69 | 101.9 %, 0.74 | 102.1 %, 0.65 |
+| `Fast` | 103.4 %, 0.28 | 106.2 %, 0.27 | 106.7 %, 0.30 | 107.7 %, 0.25 |
+| `Fastest` | 109.6 %, 0.12 | 112.9 %, 0.13 | 116.5 %, 0.17 | 114.6 %, 0.15 |
+
+| 4:4:4 | 500 wide | 1280x720 | 2000x3000 | 3840x2160 |
+| --- | --: | --: | --: | --: |
+| `Balanced` | 101.3 %, 0.65 | 101.7 %, 0.69 | 102.1 %, 0.67 | 102.3 %, 0.63 |
+| `Fast` | 105.2 %, 0.27 | 107.1 %, 0.26 | 107.7 %, 0.25 | 108.5 %, 0.23 |
+| `Fastest` | 112.6 %, 0.14 | 116.5 %, 0.14 | 121.4 %, 0.16 | 120.7 %, 0.15 |
+
+`Scans::Simple` makes smaller files than `Scans::Refined` at low qualities and
+larger ones at high qualities: at quality 90 the large pictures take 3 % more, at
+60 about the same.
+
 ## File size for the time it takes
 
 The same posters 500 pixels wide, and 12 backdrops of 1280x720. The numbers are

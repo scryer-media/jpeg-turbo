@@ -94,8 +94,8 @@ pub use colorspace::ColorSpace;
 pub use components::SampleRatios;
 pub use decoder::{GainMapInfo, ImageInfo, JpegDecoder};
 pub use encode::{
-    EncodeError, EncodeOptions, InputPlane, InputPlanes, Metadata, QuantTables, RowEncoder,
-    Subsampling, encode_gray8, encode_rgb8, encode_rgba8, encode_ycbcr8_planes,
+    Effort, EncodeError, EncodeOptions, InputPlane, InputPlanes, Metadata, QuantTables, RowEncoder,
+    Scans, Subsampling, encode_gray8, encode_rgb8, encode_rgba8, encode_ycbcr8_planes,
 };
 pub use errors::{DecodeErrors, UnsupportedSchemes};
 pub use marker::Marker;

@@ -9,7 +9,7 @@ use std::{
     },
 };
 
-use jpeg_turbo::{EncodeOptions, Subsampling, encode_rgb8};
+use jpeg_turbo::{Effort, EncodeOptions, Scans, Subsampling, encode_rgb8};
 
 /// The system's allocator, and how much of it is in use.
 struct Counted;
@@ -92,19 +92,33 @@ fn each_mode(mut check: impl FnMut(&EncodeOptions<'_>, bool)) {
     let quantizers = [(true, false), (false, true), (false, false)];
     for quality in [1, 80, 100] {
         for subsampling in [Subsampling::S420, Subsampling::S444] {
-            for mode in 0..4 {
+            for effort in [
+                Effort::Best,
+                Effort::Balanced,
+                Effort::Fast,
+                Effort::Fastest,
+            ] {
+                let options = EncodeOptions::new(quality).with_subsampling(subsampling);
+                for threads in [1, 8] {
+                    let options = options.with_effort(effort).with_threads(threads);
+                    check(&options, effort != Effort::Fastest);
+                }
+            }
+            for mode in 0..5 {
                 for (trellis, adaptive) in quantizers {
                     for threads in [1, 8] {
                         check(
                             &EncodeOptions::new(quality)
                                 .with_subsampling(subsampling)
                                 .with_threads(threads)
-                                .with_scan_search(mode == 0)
-                                .with_progressive(mode < 2)
-                                .with_optimized_huffman(mode < 3)
+                                .with_scans(
+                                    [Scans::Search, Scans::Refined, Scans::Simple][mode.min(2)],
+                                )
+                                .with_progressive(mode < 3)
+                                .with_optimized_huffman(mode < 4)
                                 .with_trellis(trellis)
                                 .with_adaptive_quantization(adaptive),
-                            mode < 3,
+                            mode < 4,
                         );
                     }
                 }

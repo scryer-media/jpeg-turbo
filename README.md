@@ -81,13 +81,23 @@ The quality goes from 1 to 100, on the scale of jpegli, whose quantization
 tables are the default; `with_quant_tables` chooses those of mozjpeg or of the
 standard, on the scale of libjpeg. The defaults make the smallest file:
 progressive, with the scans, the Huffman tables and the levels of each block
-chosen for the picture. `EncodeOptions` turns each of them off, for speed or for
-a baseline file. Chroma is 4:2:0 below quality 80 and 4:4:4 from 80, unless
-`with_subsampling` says otherwise.
+chosen for the picture. `with_effort` gives some of that up for speed:
 
-`with_trellis(false)` is faster, and makes larger files.
-`with_adaptive_quantization(true)` then drops fine detail where the picture is
-busy, which pays at low qualities.
+| `Effort` | Time | File size at equal quality |
+| --- | --: | --: |
+| `Best`, the default | 1 | 100 % |
+| `Balanced` | 0.63 to 0.74 | 101 to 102 % |
+| `Fast` | 0.23 to 0.30 | 103 to 109 % |
+| `Fastest` | 0.12 to 0.17 | 110 to 121 % |
+
+`Balanced` tries one way to split the scans, `Fast` also leaves out the trellis,
+and `Fastest` writes a baseline file with the standard Huffman tables. Other
+options of `EncodeOptions` set each part by itself: `with_trellis`,
+`with_progressive`, `with_scans` and `with_optimized_huffman`. Chroma is 4:2:0
+below quality 80 and 4:4:4 from 80, unless `with_subsampling` says otherwise.
+
+Without the trellis, `with_adaptive_quantization(true)` drops fine detail where
+the picture is busy, which pays at low qualities.
 
 `RowEncoder` takes a picture some rows at a time and gives the same file:
 
@@ -108,9 +118,8 @@ fn save_rows<'a>(
 ```
 
 It does not keep the pixels, but the coefficients: 3 bytes per pixel in 4:2:0, 4
-in 4:2:2 and 6 in 4:4:4. With `with_progressive(false)` and
-`with_optimized_huffman(false)` it holds a few rows and the file, whatever the
-height.
+in 4:2:2 and 6 in 4:4:4. With `Effort::Fastest` it holds a few rows and the file,
+whatever the height.
 
 JPEG has no alpha. `encode_rgba8` ignores it.
 

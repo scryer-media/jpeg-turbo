@@ -3,7 +3,9 @@
 //! A change that is not meant to alter files leaves this table alone. One that
 //! is meant to records it again: the failing test prints the new table.
 
-use jpeg_turbo::{EncodeOptions, QuantTables, RowEncoder, Subsampling, encode_gray8, encode_rgb8};
+use jpeg_turbo::{
+    Effort, EncodeOptions, QuantTables, RowEncoder, Scans, Subsampling, encode_gray8, encode_rgb8,
+};
 
 /// FNV-1a, 64 bits.
 #[derive(Clone, Copy)]
@@ -99,7 +101,7 @@ fn modes() -> [(
 ); 4] {
     [
         ("search", |options| options),
-        ("progressive", |options| options.with_scan_search(false)),
+        ("progressive", |options| options.with_scans(Scans::Refined)),
         ("baseline", |options| options.with_progressive(false)),
         ("direct", |options| {
             let options = options.with_progressive(false);
@@ -112,25 +114,28 @@ fn modes() -> [(
 /// told, in every subsampling and in grey, with restart markers and other
 /// tables.
 fn hash(image: &Image, options: EncodeOptions<'_>, trellis: &[bool]) -> u64 {
-    let gray: Vec<u8> = image.pixels.iter().step_by(3).copied().collect();
-    let (width, height) = (image.width, image.height);
     let mut hash = Hash::NEW;
     for &trellis in trellis {
-        let options = options.with_trellis(trellis);
-        for subsampling in [Subsampling::S444, Subsampling::S422, Subsampling::S420] {
-            let options = options.with_subsampling(subsampling);
-            hash.add_file(&encode_rgb8(&image.pixels, width, height, &options).unwrap());
-        }
-        for options in [
-            options.with_restart_interval(7),
-            options.with_quant_tables(QuantTables::AnnexK),
-            options.with_deringing(false),
-        ] {
-            hash.add_file(&encode_rgb8(&image.pixels, width, height, &options).unwrap());
-        }
-        hash.add_file(&encode_gray8(&gray, width, height, &options).unwrap());
+        add_files(&mut hash, image, options.with_trellis(trellis));
     }
     hash.0
+}
+
+fn add_files(hash: &mut Hash, image: &Image, options: EncodeOptions<'_>) {
+    let gray: Vec<u8> = image.pixels.iter().step_by(3).copied().collect();
+    let (width, height) = (image.width, image.height);
+    for subsampling in [Subsampling::S444, Subsampling::S422, Subsampling::S420] {
+        let options = options.with_subsampling(subsampling);
+        hash.add_file(&encode_rgb8(&image.pixels, width, height, &options).unwrap());
+    }
+    for options in [
+        options.with_restart_interval(7),
+        options.with_quant_tables(QuantTables::AnnexK),
+        options.with_deringing(false),
+    ] {
+        hash.add_file(&encode_rgb8(&image.pixels, width, height, &options).unwrap());
+    }
+    hash.add_file(&encode_gray8(&gray, width, height, &options).unwrap());
 }
 
 const QUALITIES: [u8; 5] = [5, 40, 75, 92, 100];
@@ -237,6 +242,39 @@ const ADAPTIVE: &Rows = &[
     ("dot", "direct", [0x7364D0A46A6E9497, 0x6F2E18D8FC184D8B, 0xFA32D5D1E88FC064, 0x70986AA3F47B5FB4, 0x460FE45FB6C36CD9]),
 ];
 
+/// For each effort, with the default tables.
+#[rustfmt::skip]
+const EFFORTS: &Rows = &[
+    ("photo", "best", [0x00A1A69FED531532, 0x6D42982FB9EB2CCD, 0x98B833903D40E1D4, 0x077DD793368A3D8D, 0xC7394C6E154BC21F]),
+    ("photo", "balanced", [0xAB729ECBFAB29F6B, 0x19EC288CBBA849EC, 0x605CA90A159D1218, 0x902CE81B7401FF85, 0x3BC8AC8D7432E190]),
+    ("photo", "fast", [0xE8A979824C2C0325, 0xD89692B1027C479C, 0x9B22360448E81B89, 0x69CE571F2573AB08, 0x97488DD9A2DB9FBE]),
+    ("photo", "fastest", [0x99DB9DC1C76ED3C9, 0x02EB5971828DF5BA, 0xFF084184BA23F3C5, 0xD6E207853EBCD830, 0x243FDB1E08009A9C]),
+    ("narrow photo", "best", [0x5205967512BD51FF, 0xE6D951FA71007F40, 0xD4F73AE3C04F366C, 0x9922C588014B26C7, 0x7B14ED3F331A1F2F]),
+    ("narrow photo", "balanced", [0x2BB74964F25C1A87, 0xE0DCF9C144710DD2, 0x18988EA67E3D1EA7, 0x279B776EED52A365, 0xD0FEA1651BD8B7EA]),
+    ("narrow photo", "fast", [0x5CCC43A07F4D729E, 0xF23068E3170ABF01, 0x376D61C9825233A2, 0x8C171642631E4627, 0x210F61FD265D34BE]),
+    ("narrow photo", "fastest", [0x6E15CF4A45579A0A, 0xCDB8FDB345C09DCC, 0x40A08F61CCD8EC39, 0xA4E028215F570807, 0x388ED4FB4C3C1970]),
+    ("noise", "best", [0xB95E4930A75F4534, 0x025A22A6182BF3B5, 0xC8A01E2FBFF5894D, 0x7A470F779450C101, 0x59BACB7FDC5DA2BE]),
+    ("noise", "balanced", [0x8A78E9E7322B3E68, 0xFCCD7FBCF8198037, 0x3A8B88976AA1DB49, 0x78B1519E344A1548, 0xB16259ADA140D565]),
+    ("noise", "fast", [0x529AF44BE09D6D28, 0xEC77883BC98994DB, 0xF861CCB454632C4B, 0x4872BA78C24FCED4, 0x3B4CFBE17AF711DC]),
+    ("noise", "fastest", [0xA833A76675588B37, 0x54C1B1CA14F11E05, 0x9D58EEE6538A680F, 0x8ACBA2E6B747966A, 0x882431B9C4088BE2]),
+    ("extremes", "best", [0x30F5D96881764BA1, 0x8F8FD2E241903860, 0x7B47FC389B8869FC, 0x243F68AD8900D0A0, 0x3E1FD0E4F8A5E274]),
+    ("extremes", "balanced", [0xA58A09E6BDF09277, 0x871FA03D507E3ABC, 0x5ED32E01739196B1, 0x76DB40D7CD92492F, 0x9BFA5DA647E75265]),
+    ("extremes", "fast", [0xBAB239C2F168F9F0, 0x0D7136C9E7C4A65B, 0x864C5D2AED4D18AB, 0x9AAA6AC4B6DE9AA6, 0xF38CA5C75ABFB3FB]),
+    ("extremes", "fastest", [0x745819856286F4ED, 0x358DA7D08F3B0F47, 0xDA9D92AD3D8A84A8, 0xB5F7997EA564435C, 0x23B8654911BC7C1C]),
+    ("text", "best", [0x37F8190CD004FC2D, 0xA7284CABEABED1EA, 0x649676A02E2DDD83, 0xAD160AED3FC9B84B, 0xFFD0916A9A1D655C]),
+    ("text", "balanced", [0x96E482F9DBC55B6D, 0xA9CC76E8B1356198, 0x81C3CE399DA0069B, 0xC90F4EA9B9D6B74F, 0x91EE4C9EA15AF420]),
+    ("text", "fast", [0x7B52617DB32B9440, 0x2084CE342F571881, 0xAB5CE6C056AF2EDB, 0x4411B71F392FC46C, 0xD14D75D7BD6F8DA9]),
+    ("text", "fastest", [0xD4224BDA7528F716, 0x7D1947EAA8DD58B5, 0xB0563AF51FD88D74, 0x35107A3FB8190B6A, 0xD9A29C18687F880F]),
+    ("white on photo", "best", [0xB7BBF9B1F31B3505, 0x9B6A9FFEA4EFA52F, 0xC801AC3EE6A8511E, 0xA3D570026BAFCBB5, 0x2D7231CFAFDF22FA]),
+    ("white on photo", "balanced", [0x0E845708795D4E05, 0x42977B7C797DAE63, 0x8C153F6F45CFD8EA, 0xF69DACD5444CDE2E, 0x093A6A1038553A8B]),
+    ("white on photo", "fast", [0x7B3AD59ECE866ADD, 0x2D38172AEB88697E, 0xF4A970814CEAC671, 0x61E7AFFCC0120B38, 0x07D7DF28086A4BE2]),
+    ("white on photo", "fastest", [0x9D4A9688B385323E, 0xA17AF7875235CB49, 0x8FAC58708403A195, 0xC1A3EA3E03FDD2D0, 0x6FAAE21AD9E9C2C8]),
+    ("dot", "best", [0x25AA381F33D65842, 0x71A9B6EE5423F506, 0xA7EF75CB901F1048, 0xD16B9B3D93C258A3, 0x50C6BF3D8EE40603]),
+    ("dot", "balanced", [0xA2C64B5F3626A550, 0x63E08F7F47B36116, 0xE77D6530FCD2C8FE, 0xC74914CE71A6DE0F, 0xC69767ACA95A4677]),
+    ("dot", "fast", [0xA2C64B5F3626A550, 0x63E08F7F47B36116, 0xE77D6530FCD2C8FE, 0xC74914CE71A6DE0F, 0xC69767ACA95A4677]),
+    ("dot", "fastest", [0x7364D0A46A6E9497, 0x6F2E18D8FC184D8B, 0xFA32D5D1E88FC064, 0x70986AA3F47B5FB4, 0x460FE45FB6C36CD9]),
+];
+
 fn check(expected: &Rows, options: impl Fn(u8) -> EncodeOptions<'static>, trellis: &[bool]) {
     let mut found = Vec::new();
     for image in &pictures() {
@@ -245,8 +283,12 @@ fn check(expected: &Rows, options: impl Fn(u8) -> EncodeOptions<'static>, trelli
             found.push((image.name, mode, hashes));
         }
     }
+    compare(&found, expected);
+}
+
+fn compare(found: &Rows, expected: &Rows) {
     if found != expected {
-        for (name, mode, hashes) in &found {
+        for (name, mode, hashes) in found {
             let hashes = hashes.map(|hash| format!("{hash:#018X}")).join(", ");
             println!("    ({name:?}, {mode:?}, [{hashes}]),");
         }
@@ -277,6 +319,29 @@ fn adaptively_quantized_files_are_the_recorded_ones() {
     };
     // It does nothing with the trellis.
     check(ADAPTIVE, options, &[false]);
+}
+
+#[test]
+fn files_of_each_effort_are_the_recorded_ones() {
+    let efforts = [
+        ("best", Effort::Best),
+        ("balanced", Effort::Balanced),
+        ("fast", Effort::Fast),
+        ("fastest", Effort::Fastest),
+    ];
+    let mut found = Vec::new();
+    for image in &pictures() {
+        for (name, effort) in efforts {
+            let hashes = QUALITIES.map(|quality| {
+                let mut hash = Hash::NEW;
+                let options = EncodeOptions::new(quality).with_effort(effort);
+                add_files(&mut hash, image, options);
+                hash.0
+            });
+            found.push((image.name, name, hashes));
+        }
+    }
+    compare(&found, EFFORTS);
 }
 
 const LARGE: u64 = 0xAD7B53C17B13CB72;

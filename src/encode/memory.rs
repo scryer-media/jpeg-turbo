@@ -1,7 +1,7 @@
 //! How much memory an encode takes.
 
 use super::{
-    Block, EncodeOptions, Subsampling,
+    Block, EncodeOptions, Scans, Subsampling,
     picture::{self, quantizers},
     quant::Quantizer,
     trellis,
@@ -51,7 +51,7 @@ pub(super) fn estimate(
     if options.is_direct() {
         // The file grows, and is there twice while it moves.
         most += 3 * file;
-    } else if options.progressive && options.scan_search {
+    } else if options.progressive && options.scans == Scans::Search {
         // The best scans so far, those that may be better, and the header.
         most += 5 * file / 2;
         // The counts of the symbols of each component.

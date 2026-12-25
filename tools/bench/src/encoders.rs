@@ -8,7 +8,7 @@ use std::{
 };
 
 use jpeg_oracle::reference::{self, Library};
-use jpeg_turbo::{EncodeOptions, Subsampling, encode_rgb8};
+use jpeg_turbo::{Effort, EncodeOptions, Scans, Subsampling, encode_rgb8};
 
 use crate::memory;
 
@@ -93,17 +93,20 @@ impl Encoder for Here {
 
 /// This crate's encoder, in each setting that is measured.
 fn here(threads: u16) -> Vec<Box<dyn Encoder>> {
-    let settings: [(&str, Setting); 8] = [
-        ("search", |options| options),
-        ("fixed scans", |options| options.with_scan_search(false)),
+    let settings: [(&str, Setting); 10] = [
+        ("search", |options| options.with_effort(Effort::Best)),
+        ("balanced", |options| options.with_effort(Effort::Balanced)),
+        ("fast", |options| options.with_effort(Effort::Fast)),
+        ("fastest", |options| options.with_effort(Effort::Fastest)),
+        ("fixed scans", |options| options.with_scans(Scans::Refined)),
         ("baseline trellis", |options| {
             options.with_progressive(false)
         }),
         ("progressive plain", |options| {
-            options.with_scan_search(false).with_trellis(false)
+            options.with_scans(Scans::Refined).with_trellis(false)
         }),
         ("progressive adaptive", |options| {
-            let options = options.with_scan_search(false).with_trellis(false);
+            let options = options.with_scans(Scans::Refined).with_trellis(false);
             options.with_adaptive_quantization(true)
         }),
         ("baseline adaptive", |options| {
@@ -112,10 +115,6 @@ fn here(threads: u16) -> Vec<Box<dyn Encoder>> {
         }),
         ("baseline plain", |options| {
             options.with_progressive(false).with_trellis(false)
-        }),
-        ("standard tables", |options| {
-            let options = options.with_progressive(false).with_trellis(false);
-            options.with_optimized_huffman(false)
         }),
     ];
     let mut encoders: Vec<Box<dyn Encoder>> = Vec::new();

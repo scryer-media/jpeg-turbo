@@ -1,9 +1,9 @@
 //! What the encoder writes, read back by the decoder of this crate.
 
 use jpeg_turbo::{
-    ColorSpace, DecoderOptions, EncodeError, EncodeOptions, InputPlane, InputPlanes, JpegDecoder,
-    Metadata, QuantTables, RowEncoder, Subsampling, ZCursor, encode_gray8, encode_rgb8,
-    encode_rgba8, encode_ycbcr8_planes,
+    ColorSpace, DecoderOptions, Effort, EncodeError, EncodeOptions, InputPlane, InputPlanes,
+    JpegDecoder, Metadata, QuantTables, RowEncoder, Scans, Subsampling, ZCursor, encode_gray8,
+    encode_rgb8, encode_rgba8, encode_ycbcr8_planes,
 };
 
 const SUBSAMPLINGS: [Subsampling; 3] = [Subsampling::S444, Subsampling::S422, Subsampling::S420];
@@ -29,7 +29,8 @@ fn modes(quality: u8) -> Vec<(String, EncodeOptions<'static>)> {
             .with_adaptive_quantization(adaptive);
         for (name, options) in [
             ("search", options),
-            ("progressive", options.with_scan_search(false)),
+            ("progressive", options.with_scans(Scans::Refined)),
+            ("simple", options.with_scans(Scans::Simple)),
             ("baseline", options.with_progressive(false)),
             (
                 "direct",
@@ -373,7 +374,7 @@ fn each_way_to_save_bytes_saves_them() {
                 let context = format!("{}, {subsampling:?}, quality {quality}", image.name);
                 for (mode, options) in [
                     ("search", options),
-                    ("progressive", options.with_scan_search(false)),
+                    ("progressive", options.with_scans(Scans::Refined)),
                     ("baseline", options.with_progressive(false)),
                 ] {
                     let (with, without) = (size(options), size(options.with_trellis(false)));
@@ -388,7 +389,7 @@ fn each_way_to_save_bytes_saves_them() {
                 let direct = baseline.with_optimized_huffman(false);
                 assert!(size(baseline) <= size(direct), "{context}");
                 assert!(
-                    size(options) <= size(options.with_scan_search(false)),
+                    size(options) <= size(options.with_scans(Scans::Refined)),
                     "{context}"
                 );
             }
@@ -417,14 +418,40 @@ fn scans_do_not_change_the_picture() {
             for options in [
                 options,
                 options.with_restart_interval(5),
-                options.with_scan_search(false),
-                options.with_scan_search(false).with_restart_interval(1),
+                options.with_scans(Scans::Refined),
+                options.with_scans(Scans::Refined).with_restart_interval(1),
+                options.with_scans(Scans::Simple),
+                options.with_scans(Scans::Simple).with_restart_interval(3),
                 options.with_progressive(false),
             ] {
                 assert!(expected == decoded(options), "{}", image.name);
             }
         }
     }
+}
+
+/// An effort is the options it names, whatever was set before, and what is set
+/// after it counts.
+#[test]
+fn an_effort_stands_for_four_options() {
+    let image = smooth(90, 70);
+    let file = |options| encode(&image, &options);
+    let new = EncodeOptions::new(70);
+    let direct = new.with_progressive(false).with_optimized_huffman(false);
+    for (effort, trellis, options) in [
+        (Effort::Best, true, new.with_scans(Scans::Search)),
+        (Effort::Balanced, true, new.with_scans(Scans::Simple)),
+        (Effort::Fast, false, new.with_scans(Scans::Simple)),
+        (Effort::Fastest, false, direct),
+    ] {
+        let expected = file(options.with_trellis(trellis));
+        for before in [new, direct.with_trellis(false)] {
+            assert!(file(before.with_effort(effort)) == expected, "{effort:?}");
+        }
+        let after = new.with_effort(effort).with_trellis(!trellis);
+        assert!(file(after) == file(options.with_trellis(!trellis)));
+    }
+    assert!(file(new) == file(new.with_effort(Effort::DEFAULT)));
 }
 
 #[test]
