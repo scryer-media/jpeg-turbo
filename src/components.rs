@@ -79,8 +79,6 @@ pub(crate) struct Components {
     pub w2: usize,
     pub y: usize,
     pub sample_ratio: SampleRatios,
-    // a very annoying bug
-    pub fix_an_annoying_bug: usize,
 }
 
 impl Components {
@@ -170,7 +168,6 @@ impl Components {
             y: 0,
             w2: 0,
             sample_ratio: SampleRatios::None,
-            fix_an_annoying_bug: 1,
         })
     }
     /// Setup space for upsampling
@@ -200,11 +197,8 @@ impl Components {
             Ok(())
         }
 
-        let row_len = self.width_stride.checked_mul(self.vertical_sample).ok_or(
-            DecodeErrors::FormatStatic("Upsampling scanline buffer size overflow"),
-        )?;
-        init_if_size_changed(&mut self.row, row_len, 0)?;
-        init_if_size_changed(&mut self.row_up, row_len, 0)?;
+        init_if_size_changed(&mut self.row, self.width_stride, 0)?;
+        init_if_size_changed(&mut self.row_up, self.width_stride, 0)?;
 
         let first_row_len = self
             .vertical_sample
@@ -218,7 +212,7 @@ impl Components {
         let upsample_len = self
             .width_stride
             .checked_mul(self.sample_ratio.sample())
-            .and_then(|len| len.checked_mul(self.fix_an_annoying_bug))
+            .and_then(|len| len.checked_mul(self.vertical_sample))
             .and_then(|len| len.checked_mul(8))
             .ok_or(DecodeErrors::FormatStatic(
                 "Upsampling scanline buffer size overflow",

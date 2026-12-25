@@ -23,7 +23,7 @@ use crate::marker::Marker;
 use crate::mcu_prog::get_marker;
 use crate::misc::{calculate_padded_width, setup_component_params};
 use crate::sink::Sink;
-use crate::worker::{color_convert, upsample};
+use crate::worker::{color_convert, finish_held_rows, upsample};
 
 /// The size of a DC block for a MCU.
 pub const DCT_BLOCK: usize = 64;
@@ -3081,27 +3081,15 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 //
                 // E.g the Y sample is not sampled but we haven't finished upsampling the last row of
                 // the previous mcu, since we don't have the down row, so save it
+                //
+                // `upsample` does this for the components that it changes.
+                // Components the output colorspace does not use are not decoded,
+                // so they have no rows to carry over.
                 for component in comps.iter_mut() {
-                    // Components the output colorspace does not use are not decoded, so
-                    // they have no rows to carry over.
-                    if !matches!(
-                        component.sample_ratio,
-                        SampleRatios::H | SampleRatios::Generic(_, _)
-                    ) && component.needed
-                    {
-                        // H and Generic sampling preserve their already-upsampled rows in worker.
-
-                        // copy last row to be used for the  next color conversion
-                        let size = component.vertical_sample
-                            * component.width_stride
-                            * component.sample_ratio.sample();
-
-                        let last_bytes =
-                            component.raw_coeff.rchunks_exact_mut(size).next().unwrap();
-
-                        component
-                            .first_row_upsample_dest
-                            .copy_from_slice(last_bytes);
+                    if component.sample_ratio == SampleRatios::None && component.needed {
+                        let size = component.vertical_sample * component.width_stride;
+                        let last_rows = component.raw_coeff.rchunks_exact(size).next().unwrap();
+                        component.first_row_upsample_dest.copy_from_slice(last_rows);
                     }
                 }
             }
@@ -3192,19 +3180,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             }
             match component.sample_ratio {
                 SampleRatios::V | SampleRatios::HV => {
-                    let stride_bytes_written =
-                        component.width_stride * component.sample_ratio.sample();
-                    let Some(dest) = component
-                        .first_row_upsample_dest
-                        .get_mut(0..stride_bytes_written)
-                    else {
-                        return Err(DecodeErrors::FormatStatic(
-                            "Upsample carry-over buffer is too small",
-                        ));
-                    };
-                    let row = &component.row[..];
-                    let row_up = &component.row_up[..];
-                    (component.up_sampler)(row, row_up, row, upsampler_scratch_space, dest);
+                    finish_held_rows(component, false, upsampler_scratch_space)?;
                 }
                 SampleRatios::H | SampleRatios::Generic(_, _) => {
                     let length = component.first_row_upsample_dest.len();

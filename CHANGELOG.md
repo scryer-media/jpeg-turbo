@@ -42,6 +42,10 @@ Decoding:
 - Horizontal sampling factors of 3 are decoded. Factors that do not divide the
   largest one are refused with `UnsupportedSchemes::FractionalSampling`; they
   decoded to wrong pixels.
+- All mixes of sampling factors that divide the largest ones are decoded, to
+  the pixels libjpeg-turbo gives. Many were refused as damaged: vertical
+  factors of 4 and 2 in one image, and most images where a component that has
+  every row has fewer columns than another.
 - A progressive image whose first scan has invalid parameters is refused, with
   and without strict mode. A later scan like that ends the image, as other
   damage does.

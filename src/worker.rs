@@ -592,6 +592,51 @@ fn color_convert_ycbcr(
     }
 }
 
+/// Completes the rows that a component interpolated downwards kept back from
+/// the previous MCU row, in its `first_row_upsample_dest`: those of its last
+/// `vertical_sample` rows, all but the last of which are upsampled already.
+///
+/// The row below the last one is the first of `raw_coeff`, or where the image
+/// ends there (`has_row_below` is false) that row itself.
+pub(crate) fn finish_held_rows(
+    component: &mut Components,
+    has_row_below: bool,
+    upsampler_scratch_space: &mut [i16],
+) -> Result<(), DecodeErrors> {
+    const TOO_SMALL: DecodeErrors =
+        DecodeErrors::FormatStatic("Upsample carry-over buffer is too small");
+    let stride = component.width_stride;
+    let ups = stride * component.sample_ratio.sample();
+    let held = component.vertical_sample * ups;
+    let done = held.checked_sub(ups).ok_or(TOO_SMALL)?;
+    let rows = component.raw_coeff.len() / stride;
+    let start = (rows * ups).checked_sub(held).ok_or(TOO_SMALL)?;
+    let dest = component
+        .first_row_upsample_dest
+        .get_mut(..held)
+        .ok_or(TOO_SMALL)?;
+    let (upsampled, last) = dest.split_at_mut(done);
+    upsampled.copy_from_slice(
+        component
+            .upsample_dest
+            .get(start..start + done)
+            .ok_or(TOO_SMALL)?,
+    );
+    let row_down = if has_row_below {
+        component.raw_coeff.get(..stride).ok_or(TOO_SMALL)?
+    } else {
+        &component.row
+    };
+    (component.up_sampler)(
+        &component.row,
+        &component.row_up,
+        row_down,
+        upsampler_scratch_space,
+        last,
+    );
+    Ok(())
+}
+
 pub(crate) fn upsample(
     component: &mut Components,
     mcu_height: usize,
@@ -629,105 +674,46 @@ pub(crate) fn upsample(
             in component.upsample_dest which stores the up-sampled components excluding the last row
             */
 
-            let mut dest_start = 0;
-            let stride_bytes_written = component.width_stride * component.sample_ratio.sample();
-
-            if i > 0 {
-                // Handle the last MCU of the previous row
-                // This wasn't up-sampled as we didn't have the row_down
-                // so we do it now
-
-                let stride = component.width_stride;
-
-                let dest = &mut component.first_row_upsample_dest[0..stride_bytes_written];
-
-                // get current row
-                let row = &component.row[..];
-                let row_up = &component.row_up[..];
-                let row_down = &component.raw_coeff[0..stride];
-                (component.up_sampler)(row, row_up, row_down, upsampler_scratch_space, dest);
-            }
-
-            // we have the Y component width stride.
-            // this may be higher than the actual width,(2x because vertical sampling)
-            //
-            // This will not upsample the last row
-
-            // if false, do not upsample.
-            // set to false on the last row of an mcu
-            let mut upsample = true;
-
-            let stride = component.width_stride * component.vertical_sample;
-            let stop_offset = component.raw_coeff.len() / component.width_stride;
-
-            if component.raw_coeff.len() != stop_offset * stride {
-                // slice would panic below
+            let stride = component.width_stride;
+            let rows = component.raw_coeff.len() / stride;
+            let ups = stride * component.sample_ratio.sample();
+            let is_last_mcu = i == mcu_height.saturating_sub(1);
+            if rows < 2 || component.upsample_dest.len() < rows * ups {
                 return Err(DecodeErrors::FormatStatic(
                     "Invalid component dimensions, would panic",
                 ));
             }
-            for (pos, curr_row) in component
-                .raw_coeff
-                .chunks_exact(component.width_stride)
-                .enumerate()
-            {
-                let mut dest: &mut [i16] = &mut [];
-                let mut row_up: &[i16] = &[];
-                // row below current sample
-                let mut row_down: &[i16] = &[];
-
-                // Order of ifs matters
-
-                if i == 0 && pos == 0 {
-                    // first IMAGE row, row_up is the same as current row
-                    // row_down is the row below.
-                    row_up = &component.raw_coeff[pos * stride..(pos + 1) * stride];
-                    row_down = &component.raw_coeff[(pos + 1) * stride..(pos + 2) * stride];
-                } else if i > 0 && pos == 0 {
-                    // first row of a new mcu, previous row was copied so use that
-                    row_up = &component.row[..];
-                    row_down = &component.raw_coeff[(pos + 1) * stride..(pos + 2) * stride];
-                } else if i == mcu_height.saturating_sub(1) && pos == stop_offset - 1 {
-                    // last IMAGE row, adjust pointer to use previous row and current row
-                    row_up = &component.raw_coeff[(pos - 1) * stride..pos * stride];
-                    row_down = &component.raw_coeff[pos * stride..(pos + 1) * stride];
-                } else if pos > 0 && pos < stop_offset - 1 {
-                    // other rows, get row up and row down relative to our current row
-                    // ignore last row of each mcu
-                    row_up = &component.raw_coeff[(pos - 1) * stride..pos * stride];
-                    row_down = &component.raw_coeff[(pos + 1) * stride..(pos + 2) * stride];
-                } else if pos == stop_offset - 1 {
-                    // last MCU in a row
-                    //
-                    // we need a row at the next MCU but we haven't decoded that MCU yet
-                    // so we should save this and when we have the next MCU,
-                    // do the upsampling
-
-                    // store the current row and previous row in a buffer
-                    let prev_row = &component.raw_coeff[(pos - 1) * stride..pos * stride];
-
-                    component.row_up.copy_from_slice(prev_row);
-                    component.row.copy_from_slice(curr_row);
-                    upsample = false;
-                } else {
-                    unreachable!("Uh oh!");
+            if i > 0 {
+                // The last row of the previous MCU row, now that the one below
+                // it is there.
+                finish_held_rows(component, true, upsampler_scratch_space)?;
+            }
+            for pos in 0..rows {
+                let row = |pos: usize| &component.raw_coeff[pos * stride..(pos + 1) * stride];
+                if pos == rows - 1 && !is_last_mcu {
+                    // The row below belongs to an MCU row still to come.
+                    component
+                        .row_up
+                        .copy_from_slice(&component.raw_coeff[(pos - 1) * stride..pos * stride]);
+                    component
+                        .row
+                        .copy_from_slice(&component.raw_coeff[pos * stride..]);
+                    break;
                 }
-                if upsample {
-                    dest =
-                        &mut component.upsample_dest[dest_start..dest_start + stride_bytes_written];
-                    dest_start += stride_bytes_written;
-                }
-
-                if upsample {
-                    // upsample
-                    (component.up_sampler)(
-                        curr_row,
-                        row_up,
-                        row_down,
-                        upsampler_scratch_space,
-                        dest,
-                    );
-                }
+                // The first and the last row of the image are their own
+                // neighbours.
+                let row_up = match pos {
+                    0 if i > 0 => &component.row[..],
+                    _ => row(pos.saturating_sub(1)),
+                };
+                let row_down = row((pos + 1).min(rows - 1));
+                (component.up_sampler)(
+                    row(pos),
+                    row_up,
+                    row_down,
+                    upsampler_scratch_space,
+                    &mut component.upsample_dest[pos * ups..(pos + 1) * ups],
+                );
             }
         }
         SampleRatios::H => {
