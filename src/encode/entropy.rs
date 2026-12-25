@@ -30,11 +30,13 @@
 //   file.
 //
 // Changed here: written in Rust, over a sink that counts symbols or writes
-// them. Blocks are in zigzag order.
+// them. Blocks are in zigzag order. Which coefficients matter is found with
+// masks, and the correction bits of a block are held as one number.
 
 use super::{
     Block,
     bits::{AC, DC, Sink},
+    masks::{nonzero, present, refined},
 };
 
 /// The longest run of blocks without coefficients that one symbol can say.
@@ -82,6 +84,13 @@ impl Scan {
     }
 }
 
+/// Bits that are written later, a block's together.
+#[derive(Default)]
+struct Corrections {
+    blocks: Vec<(u64, u32)>,
+    count: usize,
+}
+
 /// Codes the blocks of one scan, one after the other.
 pub(super) struct Coder {
     scan: Scan,
@@ -90,7 +99,9 @@ pub(super) struct Coder {
     /// Blocks in the run that is not written yet.
     run: u32,
     /// The correction bits that come after the run.
-    corrections: Vec<u8>,
+    corrections: Corrections,
+    /// The coefficients of the scan, a bit for each.
+    range: u64,
     /// The table of the AC symbols.
     ac_table: usize,
     interval: u32,
@@ -105,7 +116,8 @@ impl Coder {
             scan,
             before: [0; 3],
             run: 0,
-            corrections: Vec::new(),
+            corrections: Corrections::default(),
+            range: !0 << scan.from & !0 >> (63 - scan.to),
             ac_table: AC + usize::from(scan.first > 0),
             interval: interval.into(),
             left: interval.into(),
@@ -147,13 +159,12 @@ impl Coder {
     pub(super) fn finish(&mut self, sink: &mut impl Sink) {
         if self.run > 0 {
             let bits = self.run.ilog2();
-            sink.symbol(self.ac_table, (bits << 4) as u8);
-            sink.bits(self.run, bits);
+            sink.symbol(self.ac_table, (bits << 4) as u8, self.run, bits);
             self.run = 0;
-            for &bit in &self.corrections {
-                sink.bits(bit.into(), 1);
+            for (bits, count) in self.corrections.blocks.drain(..) {
+                sink.bits(bits, count);
             }
-            self.corrections.clear();
+            self.corrections.count = 0;
         }
     }
 
@@ -163,38 +174,33 @@ impl Coder {
         let difference = value - self.before[component];
         self.before[component] = value;
         let bits = category(difference);
-        sink.symbol(DC + usize::from(component > 0), bits as u8);
-        sink.bits(suffix(difference), bits);
+        let table = DC + usize::from(component > 0);
+        sink.symbol(table, bits as u8, suffix(difference), bits);
     }
 
     /// A first scan of AC coefficients.
+    #[inline]
     fn first_ac(&mut self, block: &Block, sink: &mut impl Sink) {
         let Scan { from, to, low, .. } = self.scan;
         // Towards zero, unlike the DC coefficient.
-        let mut present = 0_u64;
-        for (at, &value) in block[from..=to].iter().enumerate() {
-            present |= u64::from(value.unsigned_abs() >> low != 0) << at;
-        }
+        let mut present = present(block, low) & self.range;
         if present != 0 {
             self.finish(sink);
         }
-        let mut next = 0;
+        let mut next = from as u32;
         while present != 0 {
-            let at = present.trailing_zeros();
+            let at = present.trailing_zeros() & 63;
             present &= present - 1;
-            let mut zeros = at - next;
-            while zeros > 15 {
-                sink.symbol(self.ac_table, 0xF0);
-                zeros -= 16;
-            }
-            let value = i32::from(block[from + at as usize]);
-            let value = value.signum() * (value.abs() >> low);
-            let bits = category(value);
-            sink.symbol(self.ac_table, (zeros << 4 | bits) as u8);
-            sink.bits(suffix(value), bits);
+            coefficient(
+                self.ac_table,
+                at - next,
+                i32::from(block[at as usize]),
+                low,
+                sink,
+            );
             next = at + 1;
         }
-        if next as usize <= to - from {
+        if next as usize <= to {
             self.run += 1;
             if self.run == MAX_RUN {
                 self.finish(sink);
@@ -203,26 +209,21 @@ impl Coder {
     }
 
     /// A scan that adds one bit to AC coefficients.
+    #[inline]
     fn refine_ac(&mut self, block: &Block, sink: &mut impl Sink) {
         let Scan { from, to, low, .. } = self.scan;
-        let mut present = 0_u64;
-        // The last coefficient that was zero until now.
-        let mut last_new = 0;
-        for (at, &value) in block[from..=to].iter().enumerate() {
-            let value = value.unsigned_abs() >> low;
-            present |= u64::from(value != 0) << at;
-            if value == 1 {
-                last_new = at;
-            }
-        }
+        let refined = refined(block, low);
+        let mut present = refined.present & self.range;
+        // The last coefficient that was zero until now, or the DC coefficient,
+        // which is not in the scan, when there is none.
+        let last_new = 63 - (present & !refined.old | 1).leading_zeros();
 
         // The correction bits since the last symbol of this block.
-        let mut fresh = [0_u8; 64];
-        let mut fresh_count = 0;
+        let (mut fresh, mut fresh_count) = (0_u64, 0);
         let mut zeros = 0;
-        let mut next = 0;
+        let mut next = from as u32;
         while present != 0 {
-            let at = present.trailing_zeros() as usize;
+            let at = present.trailing_zeros() & 63;
             present &= present - 1;
             zeros += at - next;
             next = at + 1;
@@ -230,35 +231,32 @@ impl Coder {
             // the block.
             while zeros > 15 && at <= last_new {
                 self.finish(sink);
-                sink.symbol(self.ac_table, 0xF0);
+                sink.symbol(self.ac_table, 0xF0, 0, 0);
                 zeros -= 16;
-                for &bit in &fresh[..fresh_count] {
-                    sink.bits(bit.into(), 1);
-                }
-                fresh_count = 0;
+                sink.bits(fresh, fresh_count);
+                (fresh, fresh_count) = (0, 0);
             }
 
-            let value = block[from + at];
-            let magnitude = value.unsigned_abs() >> low;
-            if magnitude > 1 {
-                fresh[fresh_count] = (magnitude & 1) as u8;
+            if refined.old >> at & 1 != 0 {
+                fresh = fresh << 1 | refined.odd >> at & 1;
                 fresh_count += 1;
                 continue;
             }
             self.finish(sink);
-            sink.symbol(self.ac_table, (zeros << 4 | 1) as u8);
-            sink.bits(u32::from(value > 0), 1);
-            for &bit in &fresh[..fresh_count] {
-                sink.bits(bit.into(), 1);
-            }
-            fresh_count = 0;
+            let positive = (refined.positive >> at & 1) as u32;
+            sink.symbol(self.ac_table, (zeros << 4 | 1) as u8, positive, 1);
+            sink.bits(fresh, fresh_count);
+            (fresh, fresh_count) = (0, 0);
             zeros = 0;
         }
 
-        if zeros > 0 || next <= to - from || fresh_count > 0 {
+        if zeros > 0 || next as usize <= to || fresh_count > 0 {
             self.run += 1;
-            self.corrections.extend_from_slice(&fresh[..fresh_count]);
-            if self.run == MAX_RUN || self.corrections.len() > MAX_CORRECTIONS - 63 {
+            if fresh_count > 0 {
+                self.corrections.blocks.push((fresh, fresh_count));
+                self.corrections.count += fresh_count as usize;
+            }
+            if self.run == MAX_RUN || self.corrections.count > MAX_CORRECTIONS - 63 {
                 self.finish(sink);
             }
         }
@@ -268,29 +266,32 @@ impl Coder {
 /// The AC coefficients of a block in a sequential scan.
 #[inline]
 fn sequential_ac(table: usize, block: &Block, sink: &mut impl Sink) {
-    let mut present = 0_u64;
-    for (at, &value) in block.iter().enumerate() {
-        present |= u64::from(value != 0) << at;
-    }
-    present &= !1;
+    let mut present = nonzero(block) & !1;
     let mut next = 1;
     while present != 0 {
-        let at = present.trailing_zeros();
+        let at = present.trailing_zeros() & 63;
         present &= present - 1;
-        let mut zeros = at - next;
-        while zeros > 15 {
-            sink.symbol(table, 0xF0);
-            zeros -= 16;
-        }
-        let value = i32::from(block[at as usize]);
-        let bits = category(value);
-        sink.symbol(table, (zeros << 4 | bits) as u8);
-        sink.bits(suffix(value), bits);
+        coefficient(table, at - next, i32::from(block[at as usize]), 0, sink);
         next = at + 1;
     }
     if next < 64 {
-        sink.symbol(table, 0);
+        sink.symbol(table, 0, 0, 0);
     }
+}
+
+/// A coefficient after `zeros` others, without its `low` lowest bits.
+#[inline(always)]
+fn coefficient(table: usize, mut zeros: u32, value: i32, low: u32, sink: &mut impl Sink) {
+    while zeros > 15 {
+        sink.symbol(table, 0xF0, 0, 0);
+        zeros -= 16;
+    }
+    let sign = value >> 31;
+    let magnitude = ((value ^ sign) - sign) >> low;
+    let bits = category(magnitude);
+    // For a negative value the complement of its magnitude.
+    let suffix = (magnitude ^ sign) as u32;
+    sink.symbol(table, (zeros << 4 | bits) as u8, suffix, bits);
 }
 
 /// How many bits the magnitude of a value has.

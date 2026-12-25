@@ -240,7 +240,7 @@ fn write_scan(scan: &Scan, components: &[Component], interval: u16, out: &mut Ve
 
     let tables = tables_of(scan, |number, _| Table::optimal(&counter.counts[number]));
     markers::scan(out, scan, &tables);
-    let mut writer = Writer::new(codes_of(&tables), std::mem::take(out));
+    let mut writer = Writer::new(&codes_of(&tables), std::mem::take(out));
     let mut coder = Coder::new(*scan, interval);
     code(scan, components, &mut coder, &mut writer);
     coder.finish(&mut writer);
@@ -345,9 +345,9 @@ impl<'a> Picture<'a> {
             let codes = codes_of(&tables);
             Direct {
                 scan,
-                codes: codes.clone(),
                 coder: Coder::new(scan, options.restart_interval),
-                writer: Writer::new(codes, std::mem::take(&mut header)),
+                writer: Writer::new(&codes, std::mem::take(&mut header)),
+                codes,
             }
         });
 

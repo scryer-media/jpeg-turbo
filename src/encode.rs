@@ -21,6 +21,7 @@ mod error;
 mod fdct;
 mod huffman;
 mod markers;
+mod masks;
 mod picture;
 mod quant;
 mod rows;
