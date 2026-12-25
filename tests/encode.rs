@@ -518,24 +518,3 @@ fn wrong_input_is_an_error() {
         })
     );
 }
-
-#[test]
-fn memory_does_not_grow_with_the_height_when_written_at_once() {
-    let direct = EncodeOptions::new(80)
-        .with_progressive(false)
-        .with_optimized_huffman(false);
-    assert_eq!(
-        direct.memory_estimate(1600, 160),
-        direct.memory_estimate(1600, 16_000)
-    );
-    for (subsampling, bytes) in [
-        (Subsampling::S444, 6),
-        (Subsampling::S422, 4),
-        (Subsampling::S420, 3),
-    ] {
-        let options = EncodeOptions::new(80).with_subsampling(subsampling);
-        let estimate = options.memory_estimate(1600, 16_000);
-        let kept = 1600 * 16_000 * bytes;
-        assert!((kept..kept + kept / 50).contains(&estimate), "{estimate}");
-    }
-}

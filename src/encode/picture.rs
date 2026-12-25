@@ -13,7 +13,7 @@ use super::{
     deringing,
     entropy::{Coder, Scan},
     fdct,
-    huffman::{Codes, Table},
+    huffman::{Codes, Counts, Table},
     markers::{self, Sampling},
     parallel,
     quant::Quantizer,
@@ -307,7 +307,26 @@ fn write_scan(scan: &Scan, components: &[Component], interval: u16, out: &mut Ve
 
     let tables = tables_of(scan, |number, _| Table::optimal(&counter.counts[number]));
     markers::scan(out, scan, &tables);
-    write_with(scan, components, interval, &codes_of(&tables), out);
+    let codes = codes_of(&tables);
+    let coded = counter.counts.iter().zip(codes.iter());
+    let coded: u64 = coded.map(|(counts, codes)| bits_of(codes, counts)).sum();
+    reserve(out, (coded + counter.plain).div_ceil(8) as usize);
+    write_with(scan, components, interval, &codes, out);
+}
+
+/// The bits of all the codes when the symbols come this often.
+fn bits_of(codes: &Codes, counts: &Counts) -> u64 {
+    let lengths = codes.length.iter().map(|&length| u64::from(length));
+    lengths
+        .zip(counts)
+        .map(|(length, count)| length * count)
+        .sum()
+}
+
+/// Makes room for the data of a scan that has this many bytes, of which one in
+/// 256 is all ones when all are as likely.
+fn reserve(out: &mut Vec<u8>, bytes: usize) {
+    out.reserve_exact(bytes + bytes / 128 + 16);
 }
 
 /// Appends the data of a scan.
@@ -388,11 +407,9 @@ impl AcScans<'_> {
         let mut header = Vec::new();
         markers::scan(&mut header, scan, &tables);
         let codes = codes_of(&tables)[table];
-        let coded = |(count, &length): (&u64, &u8)| count * u64::from(length);
-        let coded: u64 = counts.iter().zip(&codes.length).map(coded).sum();
         Candidate {
             scan: *scan,
-            least: header.len() + (coded + plain).div_ceil(8) as usize,
+            least: header.len() + (bits_of(&codes, &counts) + plain).div_ceil(8) as usize,
             header,
             codes,
             coded: None,
@@ -401,8 +418,6 @@ impl AcScans<'_> {
 
     fn write(&self, candidate: &Candidate, out: &mut Vec<u8>) {
         let scan = &candidate.scan;
-        // When all bytes are as likely, one in 256 is all ones.
-        out.reserve(candidate.least + candidate.least / 128);
         out.extend_from_slice(&candidate.header);
         let mut codes = Box::new([NO_CODES; TABLES]);
         codes[AC + usize::from(scan.first > 0)] = candidate.codes;
@@ -432,6 +447,7 @@ impl Make for AcScans<'_> {
             .filter(|candidate| candidate.coded.is_none());
         parallel::each(self.threads, left.collect(), |candidate| {
             let mut out = Vec::new();
+            reserve(&mut out, candidate.least);
             self.write(candidate, &mut out);
             candidate.coded = Some(out);
         });
@@ -477,8 +493,15 @@ fn fill_right(row: &mut [u8], width: usize) {
     row[width..].fill(last);
 }
 
-/// Bytes a picture takes while it is encoded, without the file and what is
-/// searched, or `None` when that is more than there can be.
+/// The quantizers for luma and for chroma.
+pub(super) fn quantizers(options: &EncodeOptions<'_>) -> [Quantizer; 2] {
+    // The estimate of the memory is asked for before the quality is checked.
+    let quality = options.quality.clamp(1, 100);
+    [false, true].map(|chroma| Quantizer::new(options.quant_tables, chroma, quality))
+}
+
+/// Bytes of the samples and the coefficients that are kept while a picture is
+/// encoded, or `None` when that is more than there can be.
 pub(super) fn memory(
     options: &EncodeOptions<'_>,
     width: usize,
@@ -506,8 +529,7 @@ impl<'a> Picture<'a> {
         height: u16,
         subsampling: Option<Subsampling>,
     ) -> Result<Self, EncodeError> {
-        let quantizers = [false, true]
-            .map(|chroma| Quantizer::new(options.quant_tables, chroma, options.quality));
+        let quantizers = quantizers(options);
         // One table is enough when both are the same.
         let same = quantizers[0].table == quantizers[1].table;
         let tables = quantizers.each_ref().map(|quantizer| quantizer.table);
@@ -762,6 +784,8 @@ impl<'a> Picture<'a> {
             parallel::each(threads, work, |(found, numbers, most_low)| {
                 *found = search(numbers, most_low, each);
             });
+            // The file takes less than this did.
+            drop(self.components);
             scans::arrange(luma, chroma, &mut out);
         } else {
             let scans = scans::fixed(count);
@@ -769,13 +793,18 @@ impl<'a> Picture<'a> {
             let mut make = ac_scans(0..count, threads);
             let mut candidates = make.count(&scans[1..]);
             if threads < 2 {
+                reserve(&mut out, candidates.iter().map(|scan| scan.least).sum());
                 for candidate in &candidates {
                     make.write(candidate, &mut out);
                 }
             } else {
                 make.code(&mut candidates);
-                for coded in candidates.iter().filter_map(|scan| scan.coded.as_ref()) {
-                    out.extend_from_slice(coded);
+                drop(self.components);
+                let coded = candidates.into_iter().filter_map(|scan| scan.coded);
+                let coded: Vec<Vec<u8>> = coded.collect();
+                out.reserve_exact(coded.iter().map(Vec::len).sum::<usize>() + markers::END.len());
+                for coded in coded {
+                    out.extend_from_slice(&coded);
                 }
             }
         }
@@ -783,6 +812,11 @@ impl<'a> Picture<'a> {
         out
     }
 }
+
+/// The blocks whose levels are chosen by one thread at a time. They are so many
+/// that making the tables for them is a small part of it, and so few that no
+/// thread waits long for the last one.
+pub(super) const BAND_BLOCKS: usize = 2048;
 
 /// Chooses the levels of the whole picture.
 fn choose_levels(
@@ -806,12 +840,9 @@ fn choose_levels(
         }
         return;
     }
-    // A band is large enough that making its tables is a small part of it, and
-    // small enough that no thread waits long for the last one.
-    const BLOCKS: usize = 2048;
     let mut bands = Vec::new();
     for (number, (component, codes)) in components.iter_mut().zip(&codes).enumerate() {
-        let units = BLOCKS.div_ceil(component.stride * component.vertical);
+        let units = BAND_BLOCKS.div_ceil(component.stride * component.vertical);
         let Some(codes) = codes else { continue };
         bands.extend(component.bands(units).map(|band| (number, codes, band)));
     }

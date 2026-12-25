@@ -209,6 +209,12 @@ pub(super) fn search(components: &[usize], most_low: u32, make: &mut impl Make) 
 /// luma and chroma both have come last, so that both get better together.
 pub(super) fn arrange(mut luma: Found, mut chroma: Found, out: &mut Vec<u8>) {
     let both = luma.refinements.len().min(chroma.refinements.len());
+    let all = [&luma, &chroma].map(|found| found.refinements.iter().flatten().chain(&found.first));
+    let coded = all
+        .into_iter()
+        .flatten()
+        .filter_map(|scan| scan.coded.as_ref());
+    out.reserve_exact(coded.map(Vec::len).sum::<usize>() + super::markers::END.len());
     let mut put = |scans: Vec<Candidate>| {
         for coded in scans.into_iter().filter_map(|scan| scan.coded) {
             out.extend_from_slice(&coded);

@@ -1,0 +1,67 @@
+//! How much memory an encode takes.
+
+use super::{
+    Block, EncodeOptions, Subsampling,
+    picture::{self, quantizers},
+    trellis,
+};
+
+/// The most bytes an encode holds at any time, for a picture in colour whose
+/// samples are all noise.
+///
+/// The coefficients are most of it and are known. What is coded depends on the
+/// picture, and noise takes the most bits there are.
+pub(super) fn estimate(
+    options: &EncodeOptions<'_>,
+    width: usize,
+    height: usize,
+    subsampling: Subsampling,
+) -> Option<u64> {
+    let kept = picture::memory(options, width, height, Some(subsampling))? as u64;
+    let (h, v) = subsampling.factors();
+    let units_wide = width.div_ceil(8 * h) as u64;
+    let units = units_wide * height.div_ceil(8 * v) as u64;
+    let luma = (h * v) as u64;
+
+    // The bits of a block of noise.
+    let [luma_bits, chroma_bits] = quantizers(options).map(|quantizer| {
+        let bits = |&entry: &u8| {
+            // The spread of noise in steps of the table, and what the code of
+            // its category takes. The standard codes suit it badly.
+            let code = if options.is_direct() { 5 } else { 3 };
+            u64::from(8 - entry.ilog2()) + code
+        };
+        quantizer.table.iter().map(bits).sum::<u64>()
+    });
+    let coded = units * (luma * luma_bits + 2 * chroma_bits) / 8;
+    let metadata = [options.icc_profile, options.exif, options.xmp];
+    let metadata: usize = metadata.iter().flatten().map(|data| data.len()).sum();
+    let metadata = metadata as u64;
+    let file = coded + metadata + 4096;
+
+    let mut most = kept;
+    if options.is_direct() {
+        // The file grows, and is there twice while it moves.
+        most += 3 * file;
+    } else if options.progressive && options.scan_search {
+        // The best scans so far, those that may be better, and the header.
+        most += 5 * file / 2;
+        // The counts of the symbols of each component.
+        most += 3 * 4 * 16 * 1024;
+    } else {
+        // What comes before the first scan moves once.
+        most += file + file / 64 + metadata;
+    }
+    if options.trellis {
+        let threads = if options.is_direct() {
+            1
+        } else {
+            u64::from(options.threads.max(1))
+        };
+        // No more threads work than there are bands of blocks.
+        let bands = 3 + (kept / size_of::<Block>() as u64).div_ceil(picture::BAND_BLOCKS as u64);
+        most += threads.min(bands) * trellis::memory(units_wide as usize * h) as u64;
+    }
+    // Tables and what is smaller still.
+    Some(most + 64 * 1024)
+}

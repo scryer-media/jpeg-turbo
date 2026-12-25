@@ -75,7 +75,10 @@ pub(super) fn header(
     components: &[Sampling],
     tables: &[[u8; 64]],
 ) -> Vec<u8> {
-    let mut out = vec![0xFF, 0xD8];
+    let metadata = [options.exif, options.xmp, options.icc_profile];
+    let metadata: usize = metadata.iter().flatten().map(|data| data.len()).sum();
+    let mut out = Vec::with_capacity(metadata + metadata / 1024 + 1024);
+    out.extend([0xFF, 0xD8]);
     // Version 1.01, no density, no thumbnail.
     segment(&mut out, APP0, &[b"JFIF\0", &[1, 1, 0, 0, 1, 0, 1, 0, 0]]);
     if let Some(exif) = options.exif {

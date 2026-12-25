@@ -123,6 +123,11 @@ struct Stops {
     least: [f32; 64],
 }
 
+/// The bytes that quantizing rows of this many blocks takes.
+pub(super) const fn memory(blocks: usize) -> usize {
+    size_of::<Trellis<'_>>() + blocks * size_of::<DcStep>()
+}
+
 /// Quantizes the blocks of a component with one table.
 pub(super) struct Trellis<'a> {
     quantizer: &'a Quantizer,

@@ -23,6 +23,7 @@ mod huffman;
 mod kernels;
 mod markers;
 mod masks;
+mod memory;
 mod parallel;
 mod picture;
 mod quant;
@@ -228,21 +229,25 @@ impl<'a> EncodeOptions<'a> {
         self
     }
 
-    /// The bytes that encoding a picture in colour of this size holds, without
-    /// the pixels that come in, the file, and the scans that are tried.
+    /// The most bytes that encoding a picture in colour of this size holds at
+    /// any time, the file among them, without the pixels that come in.
     ///
-    /// A baseline file with the standard Huffman tables needs one row of
-    /// minimum coded units, whatever the height. Any other needs two bytes for
-    /// each sample of the picture: per pixel 6 bytes in 4:4:4, 4 in 4:2:2 and 3
-    /// in 4:2:0. A grey picture takes 2 bytes per pixel, and is not what this
-    /// counts. The scans that are tried take about three times the size of the
-    /// file.
+    /// The coefficients of the picture take two bytes for each sample: per
+    /// pixel 6 bytes in 4:4:4, 4 in 4:2:2 and 3 in 4:2:0. A baseline file with
+    /// the standard Huffman tables needs only those of one row of minimum coded
+    /// units. To this comes what is coded: the file, and up to one and a half
+    /// times as much again for the scans that are tried. How large that is
+    /// depends on the picture, and is counted here for one of noise, which
+    /// takes the most.
+    ///
+    /// So a picture takes at most this, and a smooth one takes less: at quality
+    /// 100 little more than a third of it. With a baseline file of the standard
+    /// tables a picture takes little more than its file does. A grey picture
+    /// takes less than one in colour.
     #[must_use]
     pub fn memory_estimate(&self, width: u32, height: u32) -> u64 {
-        let subsampling = Some(self.chosen_subsampling());
         let [width, height] = [width, height].map(|size| size.min(0xFFFF) as usize);
-        let memory = picture::memory(self, width, height, subsampling);
-        memory.map_or(u64::MAX, |bytes| bytes as u64)
+        memory::estimate(self, width, height, self.chosen_subsampling()).unwrap_or(u64::MAX)
     }
 
     fn chosen_subsampling(&self) -> Subsampling {
