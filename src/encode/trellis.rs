@@ -213,7 +213,7 @@ impl<'a> Trellis<'a> {
         #[cfg(target_arch = "x86_64")]
         if super::kernels::has_avx2() {
             // Without fused operations, which would round otherwise.
-            #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+            #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
             fn wide(this: &mut Trellis<'_>, blocks: &mut [Block], before: &mut i32) {
                 this.row_with(blocks, before);
             }

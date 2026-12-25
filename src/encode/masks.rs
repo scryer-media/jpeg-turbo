@@ -49,6 +49,13 @@ pub(super) trait Vectors: Copy {
     /// See [`refined`].
     fn refined(self, block: &Block, low: u32) -> Refined;
 
+    /// The bits of `bits` that are in `of`, one after the other: the first, which
+    /// is the lowest, comes out highest.
+    #[inline(always)]
+    fn gathered(self, bits: u64, of: u64) -> u64 {
+        gathered(bits, of)
+    }
+
     /// The symbols, in a first scan of all AC coefficients that leaves out `low`
     /// bits, of those that are in `all`: these are the ones that [`present`]
     /// gives, without the DC coefficient. Their magnitudes are below 4096. Of the
@@ -106,6 +113,16 @@ impl Vectors for Base {
         }
         long
     }
+}
+
+#[inline(always)]
+fn gathered(bits: u64, mut of: u64) -> u64 {
+    let mut out = 0;
+    while of != 0 {
+        out = out << 1 | bits >> of.trailing_zeros() & 1;
+        of &= of - 1;
+    }
+    out
 }
 
 /// The coefficients that are not zero.
@@ -307,7 +324,16 @@ mod tests {
         let parts = std::array::from_fn(|at| (at / 11) as u8);
         for low in 0..4 {
             assert_eq!(vectors.present(block, low), portable::present(block, low));
-            assert_eq!(vectors.refined(block, low), portable::refined(block, low));
+            let refined = portable::refined(block, low);
+            assert_eq!(vectors.refined(block, low), refined);
+            for (bits, of) in [
+                (refined.odd, refined.old),
+                (refined.positive, refined.present),
+                (refined.odd, !0),
+                (!0, refined.odd),
+            ] {
+                assert_eq!(vectors.gathered(bits, of), gathered(bits, of));
+            }
             let all = portable::present(block, low) & !1;
             if all == 0 || block.iter().any(|value| value.unsigned_abs() > 4095) {
                 continue;

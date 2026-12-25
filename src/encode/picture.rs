@@ -158,7 +158,7 @@ impl Component {
     fn transform(&mut self, quantizer: &Quantizer, plain: bool, deringing: bool) {
         #[cfg(target_arch = "x86_64")]
         if super::kernels::has_avx2() {
-            #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+            #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
             fn wide(this: &mut Component, quantizer: &Quantizer, plain: bool, deringing: bool) {
                 let widest = super::kernels::Avx512::get();
                 let two = |samples: &[u8], line| match widest {
@@ -334,7 +334,7 @@ fn code<S: Sink>(scan: &Scan, components: &[Component], coder: &mut Coder, sink:
         }
         #[cfg(target_arch = "x86_64")]
         if let Some(vectors) = super::kernels::Avx2::get() {
-            #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+            #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
             fn wide<const KIND: u8, S: Sink>(
                 vectors: super::kernels::Avx2,
                 scan: &Scan,
@@ -1132,7 +1132,7 @@ fn count_plain<const KIND: u8>(
 ) {
     #[cfg(target_arch = "x86_64")]
     if let Some(vectors) = super::kernels::Avx2::get() {
-        #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+        #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
         fn wide<const KIND: u8>(
             vectors: super::kernels::Avx2,
             options: &EncodeOptions<'_>,

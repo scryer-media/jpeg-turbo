@@ -122,7 +122,7 @@ impl Tally {
         }
         #[cfg(target_arch = "x86_64")]
         if let Some(vectors) = super::kernels::Avx2::get() {
-            #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+            #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
             fn wide(this: &mut Tally, vectors: super::kernels::Avx2, blocks: &[Block]) {
                 this.blocks_with(vectors, blocks);
             }

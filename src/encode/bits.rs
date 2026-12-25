@@ -14,6 +14,10 @@ pub(super) trait Sink {
     /// own, so that it can stay in registers, and hands it to every function.
     type State;
 
+    /// Whether it matters which bits [`bits`](Self::bits) is given, and not only
+    /// how many.
+    const WRITES: bool;
+
     /// Takes the state out, for the first symbols that come next.
     fn take(&mut self) -> Self::State;
 
@@ -78,6 +82,7 @@ impl Counter {
 impl Sink for Counter {
     /// The bits that are written as they are.
     type State = u64;
+    const WRITES: bool = false;
 
     #[inline(always)]
     fn take(&mut self) -> u64 {
@@ -243,6 +248,7 @@ fn stuff(out: &mut Vec<u8>, bytes: &[u8]) {
 
 impl Sink for Writer {
     type State = Place;
+    const WRITES: bool = true;
 
     #[inline(always)]
     fn take(&mut self) -> Place {

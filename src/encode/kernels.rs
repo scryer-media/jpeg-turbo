@@ -23,10 +23,10 @@ pub(super) use {avx2::Avx2, avx512::Avx512};
 pub(super) enum Level {
     /// What every x86-64 CPU has.
     Sse2,
-    /// AVX2, BMI1, BMI2 and LZCNT.
+    /// AVX2, BMI1, BMI2, LZCNT and POPCNT.
     Avx2,
-    /// Also POPCNT and, of AVX-512, F, BW, VL, VBMI and VBMI2, which Ice
-    /// Lake was the first to have together, and Zen 4 of AMD's. The CPUs with
+    /// Also, of AVX-512, F, BW, VL, VBMI and VBMI2, which Ice Lake was the
+    /// first to have together, and Zen 4 of AMD's. The CPUs with
     /// less of AVX-512 slow down for it the most, so they use AVX2.
     Avx512,
 }
@@ -46,12 +46,12 @@ impl Level {
         let has_avx2 = is_x86_feature_detected!("avx2")
             && is_x86_feature_detected!("bmi1")
             && is_x86_feature_detected!("bmi2")
-            && is_x86_feature_detected!("lzcnt");
+            && is_x86_feature_detected!("lzcnt")
+            && is_x86_feature_detected!("popcnt");
         if !has_avx2 {
             return Self::Sse2;
         }
-        let has_avx512 = is_x86_feature_detected!("popcnt")
-            && is_x86_feature_detected!("avx512f")
+        let has_avx512 = is_x86_feature_detected!("avx512f")
             && is_x86_feature_detected!("avx512bw")
             && is_x86_feature_detected!("avx512vl")
             && is_x86_feature_detected!("avx512vbmi")

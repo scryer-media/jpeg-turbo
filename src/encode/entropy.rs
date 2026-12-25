@@ -31,13 +31,14 @@
 //
 // Changed here: written in Rust, over a sink that counts symbols or writes
 // them. Blocks are in zigzag order. Which coefficients matter is found with
-// masks, and the correction bits of a block are held as one number. Each kind of
-// scan is compiled by itself.
+// masks, and the correction bits of a block are held as one number. A scan that
+// refines goes from one new coefficient to the next. Each kind of scan is compiled
+// by itself.
 
 use super::{
     Block,
     bits::{AC, DC, Sink},
-    masks::Vectors,
+    masks::{Refined, Vectors},
 };
 
 /// The longest run of blocks without coefficients that one symbol can say.
@@ -249,56 +250,64 @@ impl Coder {
         sink: &mut S,
         state: &mut S::State,
     ) {
-        let Scan { from, to, low, .. } = self.scan;
+        let low = self.scan.low;
         let refined = vectors.refined(block, low);
-        let mut present = refined.present & self.range;
-        // The last coefficient that was zero until now, or the DC coefficient,
-        // which is not in the scan, when there is none.
-        let last_new = 63 - (present & !refined.old | 1).leading_zeros();
+        let old = refined.old & self.range;
+        let zero = self.range & !refined.present;
+        let mut new = refined.present & self.range & !old;
+        // The coefficients after the last symbol.
+        let mut rest = self.range;
 
-        // The correction bits since the last symbol of this block.
-        let (mut fresh, mut fresh_count) = (0_u64, 0);
-        let mut zeros = 0;
-        let mut next = from as u32;
-        while present != 0 {
-            let at = present.trailing_zeros() & 63;
-            present &= present - 1;
-            zeros += at - next;
-            next = at + 1;
+        while new != 0 {
+            let at = new.trailing_zeros() & 63;
+            let mut before = rest & !(!0 << at);
+            rest &= !1 << at;
+            new &= new - 1;
+            self.finish(sink, state);
+            // The correction bits of what a symbol passes over come after it.
             // Runs of zeros behind the last new coefficient go into the end of
             // the block.
-            while zeros > 15 && at <= last_new {
-                self.finish(sink, state);
+            let mut zeros = zero & before;
+            while zeros.count_ones() > 15 {
+                let sixteenth = (0..15).fold(zeros, |zeros, _| zeros & (zeros - 1));
+                let after = !1 << sixteenth.trailing_zeros();
+                let (bits, count) = corrections::<S>(vectors, &refined, old & before & !after);
                 sink.symbol(state, self.ac_table, 0xF0, 0, 0);
-                zeros -= 16;
-                sink.bits(state, fresh, fresh_count);
-                (fresh, fresh_count) = (0, 0);
+                sink.bits(state, bits, count);
+                before &= after;
+                zeros &= after;
             }
-
-            if refined.old >> at & 1 != 0 {
-                fresh = fresh << 1 | refined.odd >> at & 1;
-                fresh_count += 1;
-                continue;
-            }
-            self.finish(sink, state);
+            let (bits, count) = corrections::<S>(vectors, &refined, old & before);
+            let symbol = (zeros.count_ones() << 4 | 1) as u8;
             let positive = (refined.positive >> at & 1) as u32;
-            sink.symbol(state, self.ac_table, (zeros << 4 | 1) as u8, positive, 1);
-            sink.bits(state, fresh, fresh_count);
-            (fresh, fresh_count) = (0, 0);
-            zeros = 0;
+            sink.symbol(state, self.ac_table, symbol, positive, 1);
+            sink.bits(state, bits, count);
         }
 
-        if zeros > 0 || next as usize <= to || fresh_count > 0 {
+        if rest != 0 {
             self.run += 1;
-            if fresh_count > 0 {
-                self.corrections.blocks.push((fresh, fresh_count));
-                self.corrections.count += fresh_count as usize;
+            let (bits, count) = corrections::<S>(vectors, &refined, old & rest);
+            if count > 0 {
+                self.corrections.blocks.push((bits, count));
+                self.corrections.count += count as usize;
             }
             if self.run == MAX_RUN || self.corrections.count > MAX_CORRECTIONS - 63 {
                 self.finish(sink, state);
             }
         }
     }
+}
+
+/// The correction bits of the coefficients in `of`, the first of them highest,
+/// and how many they are. A sink that only counts gets no bits.
+#[inline(always)]
+fn corrections<S: Sink>(vectors: impl Vectors, refined: &Refined, of: u64) -> (u64, u32) {
+    let bits = if S::WRITES {
+        vectors.gathered(refined.odd, of)
+    } else {
+        0
+    };
+    (bits, of.count_ones())
 }
 
 /// The AC coefficients of a block in a sequential scan.
