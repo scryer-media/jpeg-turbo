@@ -8,10 +8,10 @@ use crate::sink::PlaneRows as ComponentRows;
 /// What a component of a picture is. A [`Color`] has these, in the order the
 /// file has them:
 ///
-/// - [`Color::Gray`]: `Luma`
-/// - [`Color::YCbCr`]: `Luma`, `Cb`, `Cr`
-/// - [`Color::Rgb`]: `Red`, `Green`, `Blue`
-/// - [`Color::Cmyk`]: `Cyan`, `Magenta`, `Yellow`, `Black`
+/// - [`Color::Gray`] has `Luma`
+/// - [`Color::YCbCr`] has `Luma`, `Cb`, `Cr`
+/// - [`Color::Rgb`] has `Red`, `Green`, `Blue`
+/// - [`Color::Cmyk`] has `Cyan`, `Magenta`, `Yellow`, `Black`
 /// - [`Color::Ycck`]: `Luma`, `Cb`, `Cr`, `Black`
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]

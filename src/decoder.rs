@@ -312,10 +312,13 @@ pub(crate) struct EntropyTables {
 impl EntropyTables {
     /// Frees what only baseline scans use.
     fn drop_steps(&mut self) {
-        for table in self.dc_huffman.iter_mut().chain(&mut self.ac_huffman) {
-            if let Some(table) = table {
-                Arc::make_mut(table).steps = None;
-            }
+        for table in self
+            .dc_huffman
+            .iter_mut()
+            .chain(&mut self.ac_huffman)
+            .flatten()
+        {
+            Arc::make_mut(table).steps = None;
         }
     }
 }

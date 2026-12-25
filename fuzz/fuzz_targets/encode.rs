@@ -133,12 +133,12 @@ fn options<'a>(input: &Input<'a>) -> EncodeOptions<'a> {
 
 fuzz_target!(|input: Input<'_>| {
     let (width, height) = (u32::from(input.width), u32::from(input.height));
-    let (encode, channels): (fn(&[u8], u32, u32, &EncodeOptions<'_>) -> _, usize) =
-        match input.pixels {
-            Pixels::Rgb => (encode_rgb8, 3),
-            Pixels::Rgba => (encode_rgba8, 4),
-            Pixels::Gray => (encode_gray8, 1),
-        };
+    type Encode = fn(&[u8], u32, u32, &EncodeOptions<'_>) -> Result<Vec<u8>, EncodeError>;
+    let (encode, channels): (Encode, usize) = match input.pixels {
+        Pixels::Rgb => (encode_rgb8, 3),
+        Pixels::Rgba => (encode_rgba8, 4),
+        Pixels::Gray => (encode_gray8, 1),
+    };
     let bytes = usize::from(input.width) * channels;
     let samples = input.samples.iter().copied().chain([128]).cycle();
     let samples: Vec<u8> = samples.take(bytes * usize::from(input.height)).collect();

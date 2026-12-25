@@ -2374,14 +2374,13 @@ mod marker_padding_tests {
             for bits_left in [5, 31, 32, 33, 63] {
                 let mut results = Vec::new();
                 for fast in [true, false] {
-                    let mut dc =
-                        Arc::new(HuffmanTable::new(&dc_codes, [0; 256], true, false).unwrap());
+                    let dc = Arc::new(HuffmanTable::new(&dc_codes, [0; 256], true, false).unwrap());
                     let mut ac_table =
                         HuffmanTable::new(&ac_codes, ac_values, false, false).unwrap();
                     if !fast {
                         ac_table.ac_lookup.as_mut().unwrap().fill(0);
                     }
-                    let mut ac = Arc::new(ac_table);
+                    let ac = Arc::new(ac_table);
                     let bytes = [0xFF, 0x00, 0xFF, 0xD9];
                     let mut reader = ZReader::new(ZCursor::new(&bytes));
                     let mut stream = BitStream::new();
@@ -2390,14 +2389,7 @@ mod marker_padding_tests {
                     stream.aligned_buffer = stream.buffer << (64 - bits_left);
                     let mut block = [0; 64];
                     let length = stream
-                        .decode_mcu_block(
-                            &mut reader,
-                            &mut dc,
-                            &mut ac,
-                            &[7; 64],
-                            &mut block,
-                            &mut 11,
-                        )
+                        .decode_mcu_block(&mut reader, &dc, &ac, &[7; 64], &mut block, &mut 11)
                         .unwrap();
                     assert_eq!(length, 2);
                     assert_eq!(block[0], 77);

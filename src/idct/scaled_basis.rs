@@ -121,7 +121,7 @@ mod tests {
                 .chunks_exact(stride)
                 .flat_map(|row| row[..side].iter())
                 .fold(0xcbf29ce484222325_u64, |hash, &sample| {
-                    (hash ^ u64::try_from(sample).unwrap()).wrapping_mul(0x100000001b3)
+                    (hash ^ u64::from(sample)).wrapping_mul(0x100000001b3)
                 });
             assert_eq!(actual, expected, "native pixels for {side}x{side}");
             for row in output.chunks_exact(stride) {

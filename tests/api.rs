@@ -207,7 +207,7 @@ fn flat(components: &[(u8, i16)]) -> Vec<u8> {
             bits += &"100".repeat(usize::from((factors >> 4) * (factors & 15)) - 1);
         }
     }
-    while bits.len() % 8 != 0 {
+    while !bits.len().is_multiple_of(8) {
         bits.push('1');
     }
     for byte in bits.as_bytes().chunks(8) {

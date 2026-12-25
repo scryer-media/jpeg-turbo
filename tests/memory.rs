@@ -67,7 +67,7 @@ fn picture(width: usize, height: usize, luma: u8, progressive: bool) -> Vec<u8> 
     // Zeros, with ones up to the end of the last byte.
     fn zeros(file: &mut Vec<u8>, bits: usize) {
         file.resize(file.len() + bits / 8, 0);
-        if bits % 8 != 0 {
+        if !bits.is_multiple_of(8) {
             file.push(0xFF >> (bits % 8));
         }
     }

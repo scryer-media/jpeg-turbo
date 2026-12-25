@@ -132,7 +132,8 @@ fn portable(
     scale: &[u16; 64],
 ) -> Block {
     const MAX: u16 = MAX_COEFFICIENT as u16;
-    let shifted = |value: u16, factor: u16| (u32::from(value) * u32::from(factor) >> SHIFT) as u16;
+    let shifted =
+        |value: u16, factor: u16| ((u32::from(value) * u32::from(factor)) >> SHIFT) as u16;
     let mut out = [0; 64];
     for at in 0..64 {
         let value = coefficients[at];

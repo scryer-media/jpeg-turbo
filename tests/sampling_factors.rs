@@ -167,7 +167,7 @@ fn twice_across_sums(row: &[i32]) -> Vec<i32> {
 fn upsampled(rows: &[Vec<i32>], across: usize, down: usize, y: usize) -> Vec<i32> {
     let here = &rows[y / down];
     // The nearest row beside this one, and at the edges the row itself.
-    let beside = if y % 2 == 0 {
+    let beside = if y.is_multiple_of(2) {
         &rows[(y / down).saturating_sub(1)]
     } else {
         &rows[(y / down + 1).min(rows.len() - 1)]

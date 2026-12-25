@@ -19,6 +19,8 @@
 //! quantization tables are those of jpegli. The files that hold ported code say
 //! what it is and where it comes from.
 
+// The constants are kept as jpegli writes them.
+#[allow(clippy::excessive_precision, clippy::approx_constant)]
 mod adaptive;
 mod bits;
 mod deringing;
@@ -26,6 +28,8 @@ mod entropy;
 mod error;
 mod fdct;
 mod huffman;
+// The constants are kept as jpegli writes them.
+#[allow(clippy::excessive_precision, clippy::approx_constant)]
 mod jpegli;
 mod kernels;
 mod markers;

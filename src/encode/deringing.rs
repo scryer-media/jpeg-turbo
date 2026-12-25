@@ -59,7 +59,7 @@ pub(super) fn overshoot(samples: &mut [i16; 64], dc_quant: u8) {
         // How steeply the line comes in and goes out. One sample may have been
         // flattened by the clamp to white, so the steeper of two is taken.
         let before = at(samples, start.saturating_sub(1));
-        let before2 = at(samples, if start >= 2 { start - 2 } else { 0 });
+        let before2 = at(samples, start.saturating_sub(2));
         let after = at(samples, end.min(63));
         let after2 = at(samples, if end < 62 { end + 1 } else { 63 });
         let mut rise = (before - before2).max(MAX - before);

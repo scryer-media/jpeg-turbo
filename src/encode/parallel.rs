@@ -23,7 +23,7 @@ pub(super) fn each<T: Send>(threads: usize, items: Vec<T>, work: impl Fn(T) + Sy
     };
     thread::scope(|scope| {
         for _ in 1..threads {
-            if thread::Builder::new().spawn_scoped(scope, &run).is_err() {
+            if thread::Builder::new().spawn_scoped(scope, run).is_err() {
                 break;
             }
         }

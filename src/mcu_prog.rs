@@ -1089,7 +1089,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 for h in 0..component.horizontal_sample {
                     *units
                         .get_mut(count)
-                        .ok_or_else(|| DecodeErrors::FormatStatic("Invalid image"))? = DcUnit {
+                        .ok_or(DecodeErrors::FormatStatic("Invalid image"))? = DcUnit {
                         component: n,
                         table: component.dc_huff_table,
                         first: (row * component.vertical_sample + v) * (component.width_stride / 8)
@@ -1125,7 +1125,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 for unit in units {
                     let value = buffer[unit.component]
                         .dc(unit.first + col * unit.step)
-                        .ok_or_else(|| DecodeErrors::FormatStatic("Invalid image"))?;
+                        .ok_or(DecodeErrors::FormatStatic("Invalid image"))?;
                     let table = BitStream::get_dc_table(&mut self.entropy_tables, unit.table)?;
                     let component = &mut self.components[unit.component];
                     let mut prediction = component.dc_pred;
@@ -1173,7 +1173,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 for unit in units {
                     let value = buffer[unit.component]
                         .dc(unit.first + col * unit.step)
-                        .ok_or_else(|| DecodeErrors::FormatStatic("Invalid image"))?;
+                        .ok_or(DecodeErrors::FormatStatic("Invalid image"))?;
                     match &mut bits {
                         Some(bits) => {
                             stream.refine_dc(value, *bits >> 63 != 0);
@@ -1503,7 +1503,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
                 let slice = coefficients
                     .get(start..start + step)
-                    .ok_or_else(|| DecodeErrors::FormatStatic("Component buffer too small"))?;
+                    .ok_or(DecodeErrors::FormatStatic("Component buffer too small"))?;
 
                 let temp_channel = &mut component.raw_coeff;
 
