@@ -108,9 +108,9 @@ Removed:
   for fuzzing.
 - Test images whose terms are not known, and the tests that read them.
 
-## 0.1.0 (unreleased)
+## 0.1.0
 
-The first version of the fork.
+The first release.
 
 - `read` opens a file and gives a `Still`, with its size, colours, sampling,
   ICC profile, Exif and XMP. `Still` decodes to RGBA8, RGB8 or grey, into a new
@@ -164,7 +164,6 @@ The first version of the fork.
   is made instead of holding it. `EncodeOptions::memory_estimate_into` is the
   estimate for these, and an error of the writer is `EncodeError::Write`.
 - The encoder holds quantized coefficients in as few bytes as they fit in: 0.2 to
-  0.9 per pixel of a photograph at quality 80 in 4:2:0, where two bytes for each
-  took 3. The trellis reads a picture that is given whole a second time, and
+  0.9 per pixel of a photograph at quality 80 in 4:2:0. The trellis reads a picture that is given whole a second time, and
   `RowEncoder` keeps the samples for it.
 - The encoder uses NEON, SSE2 and, where the processor has it, AVX2.
