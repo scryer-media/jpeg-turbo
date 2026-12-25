@@ -77,11 +77,17 @@ fn save(pixels: &[u8], width: u32, height: u32, icc: &[u8]) -> Result<Vec<u8>, E
 }
 ```
 
-The quality goes from 1 to 100, on the scale of libjpeg and mozjpeg. The
-defaults make the smallest file: progressive, with the scans, the Huffman tables
-and the levels of each block chosen for the picture. `EncodeOptions` turns each
-of them off, for speed or for a baseline file. Chroma is 4:2:0 below quality 80,
-4:2:2 from 80 and 4:4:4 from 90, unless `with_subsampling` says otherwise.
+The quality goes from 1 to 100, on the scale of jpegli, whose quantization
+tables are the default; `with_quant_tables` chooses those of mozjpeg or of the
+standard, on the scale of libjpeg. The defaults make the smallest file:
+progressive, with the scans, the Huffman tables and the levels of each block
+chosen for the picture. `EncodeOptions` turns each of them off, for speed or for
+a baseline file. Chroma is 4:2:0 below quality 80, 4:2:2 from 80 and 4:4:4 from
+90, unless `with_subsampling` says otherwise.
+
+`with_trellis(false)` is faster, and makes larger files.
+`with_adaptive_quantization(true)` then drops fine detail where the picture is
+busy, which pays at low qualities.
 
 `RowEncoder` takes a picture some rows at a time and gives the same file:
 
@@ -163,3 +169,7 @@ Independent JPEG Group, which is in [README.ijg](README.ijg) and applies along
 with one of the three above. Each file with such code says what it is and what
 was changed. This software is based in part on the work of the Independent JPEG
 Group.
+
+The quantization tables and the adaptive quantization come from
+[jpegli](https://github.com/google/jpegli), under the 3-clause BSD licence in
+[LICENSE-BSD-3-Clause](LICENSE-BSD-3-Clause), which applies as well.
