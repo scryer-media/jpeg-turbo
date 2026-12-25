@@ -14,6 +14,8 @@ readme = "README.md"
 keywords = ["jpeg", "jpg", "image", "decoder", "encoder"]
 categories = ["multimedia::images"]
 
+# With `include`, Cargo does not read `.gitignore`, so the files that a desktop,
+# an editor or a patch tool leaves under `src` are refused here by name.
 include = [
     "/src",
     "/LICENSE-APACHE",
@@ -26,6 +28,18 @@ include = [
     "/CHANGELOG.md",
     "/CONTRIBUTORS.md",
     "/COPYRIGHT.md",
+    "!.DS_Store",
+    "!._*",
+    "!Thumbs.db",
+    "!desktop.ini",
+    "!*~",
+    "!.#*",
+    "!*.swp",
+    "!*.swo",
+    "!*.bak",
+    "!*.orig",
+    "!*.rej",
+    "!*.tmp",
 ]
 
 # `fuzz` is a cargo-fuzz crate with a nightly compiler of its own, and each tool
