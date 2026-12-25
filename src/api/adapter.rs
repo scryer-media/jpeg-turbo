@@ -87,7 +87,7 @@ pub(super) struct Source<'a> {
 
 pub(super) fn uses_kernels() -> bool {
     let options = DecoderOptions::default();
-    options.use_avx2() || options.use_neon()
+    options.use_sse2() || options.use_neon()
 }
 
 impl<'a> Source<'a> {
