@@ -1,95 +1,51 @@
-## Version 0.5.7
-- Move scalar idct to wrapping maths.
-- Simd upsampling (mhils)
-- Faster zero idct check (mhils)
-## Version 0.5.6
- - Better support for truncated images (by https://github.com/mhils)
- - fix 4:1:0 chroma subsampling (by https://github.com/mhils)
- - Fix some crashes
- - Fix some bug on last pixel sampling
+# Changelog
 
-## Version 0.5.5
-- Support direct conversion of Luma to RGBA
-## Version 0.5.4
-- Fix overriding color space when decoding Luma colorspace
-## Version 0.5.3
-- Fix some decoding of some images with markers in progressive segments, see https://github.com/etemesi254/zune-image/issues/295
-## Version 0.5.1
+## Fork
 
-- Fix decoding of particular images with a non-standard subsample, (
-  see https://github.com/etemesi254/zune-image/issues/291)
-- Add better RGB color detection of images to match libjpeg and stb_image formats
+How this crate differs from `zune-jpeg` and `zune-core`, of
+[zune-image](https://github.com/etemesi254/zune-image), at the commits it was
+taken from: `31d81fed` (`zune-jpeg` 0.5.15) and `e9eb0002` (`zune-core` 0.5.4).
 
------
+One crate:
 
-## Version 0.3.17
+- The crate is named `jpeg-turbo` and its library `jpeg_turbo`. It has no
+  dependencies.
+- The parts of `zune-core` that the decoder uses are private modules. Their
+  public types are at the crate root: `ZCursor`, `ZByteReaderTrait`,
+  `ZByteIoError`, `ZSeekFrom`, `ColorSpace` and `DecoderOptions`. There is no
+  `zune_core` re-export.
+- There are no cargo features. `std`, `x86` and `neon` were on by default and
+  are always on. `log` and `portable_simd` are gone.
+- The minimum Rust version is 1.94 and the edition is 2024.
 
-- Fix no-std compilation
+Decoding:
 
-## Version 0.3.16
+- `JpegDecoder::decode_rows` hands out each row as it is decoded, with the
+  bytes `decode_into` writes.
+- `JpegDecoder::set_refuse_truncated` makes an image whose data ends early an
+  error, `DecodeErrors::Truncated`. `decode_rows` then only hands out rows
+  that are final.
+- `JpegDecoder::set_progressive_bands`, on by default, has `decode_rows`
+  decode a large progressive image in bands when truncated images are
+  refused, without holding all its coefficients.
+- After `Ok` every byte of the output is written. What the data did not reach
+  is mid grey with opaque alpha.
+- Sizes and DC values that overflowed are computed without overflow.
+- `DecoderOptions::set_use_unsafe(false)` also turns off the entropy
+  decoder's direct reads of the input.
 
-- Add support for decoding to BGR and BGRA
+Removed:
 
-## Version 0.3.14
+- The other crates of zune-image, their tests, images and bindings.
+- From `zune-core`: the writer, the reader for `no_std`, the options of other
+  formats, the switches for single instruction sets, the colour metadata, and
+  the colour spaces no JPEG image is decoded from or to.
+- The error variants of `ZByteIoError` that only the removed code returned.
+- The upsampler for `portable_simd`, and the inverse transform that was public
+  for fuzzing.
+- Test images whose terms are not known, and the tests that read them.
 
-- Add ability to parse exif and ICC chunk.
-- Fix images with one component that were down-sampled.
+## 0.1.0 (unreleased)
 
-### Version 0.3.13
-
-- Allow decoding into pre-allocated buffer
-- Clarify documentation
-
-### Version 0.3.11
-
-- Add guards for SSE and AVX code paths(allows compiling for platforms that do not support it)
-
-### Version 0.3.0
-
-- Overhaul to the whole decoder.
-- Single threaded version
-- Lightweight.
-
-### Version 0.2.0
-
-- New `ZuneJpegOptions` struct, this is the now recommended way to set up decoding options for
-  decoding
-- Deprecated previous options setting functions.
-- More code cleanups
-- Fixed new bugs discovered by fuzzing
-- Removed dependency on `num_cpu`
-
-### Version 0.1.5
-
-- Allow user to set memory limits in during decoding explicitly via `set_limits`
-- Fixed some bugs discovered by fuzzing
-- Correctly handle small images less than 16 pixels
-- Gracefully handle incorrectly sampled images.
-
-### Version 0.1.4
-
-- Remove all `unsafe` instances except platform dependent intrinsics.
-- Numerous bug fixes identified by fuzzing.
-- Expose `ImageInfo` to the crate root.
-
-### Version 0.1.3
-
-- Fix numerous panics found by fuzzing(thanks to @[Shnatsel] for the corpus)
-- Add new method `set_num_threads` that allows one to explicitly set the number of threads to use to decode the image.
-
-### Version 0.1.2
-
-- Add more sub checks, contributed by @[5225225]
-- Privatize some modules.
-
-### Version 0.1.1
-
-- Fix rgba/rgbx decoding when avx optimized functions were used
-- Initial support for fuzzing
-- Remove `align_alloc` method which was unsound (Thanks to @[HeroicKatora] for pointing that out)
-
-[Shnatsel]:https://github.com/Shnatsel
-
-[HeroicKatora]:https://github.com/HeroicKatora
-
-[5225225]:https://github.com/5225225
+The first version of the fork. An image decodes to the pixels `zune-jpeg`
+0.5.15 gives.

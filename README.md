@@ -1,155 +1,111 @@
-# zune-image
+# jpeg-turbo
 
-This workspace features a set of small, independent and performant image codecs that can be used
-for decoding manipulating and sometimes encoding images in a variety of formats.
+[![ci](https://github.com/scryer-media/jpeg-turbo/actions/workflows/ci.yml/badge.svg)](https://github.com/scryer-media/jpeg-turbo/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/jpeg-turbo.svg)](https://crates.io/crates/jpeg-turbo)
+[![docs.rs](https://docs.rs/jpeg-turbo/badge.svg)](https://docs.rs/jpeg-turbo)
 
-The set of codecs aim to have the following features in order of priority:
+JPEG images for Rust: a decoder with no dependencies and no C in the build.
 
-- Performance: Performance should be on par with or better than reference libraries. For example,
-  `zune-jpeg` should easily replace `libjpeg-turbo` without any noticeable speed loss.
-- Safety: Minimal `unsafe` code, with the sole exception of SIMD intrinsics which currently require `unsafe`.
-- Robustness: All decoders should be fuzz tested and found bugs fixed promptly.
-- Ease of use: Consistent API across decoders and encoders.
-- Fast compile times: No dependencies on huge crates. Minimal and relatively well commented code.
+- Reads baseline and progressive JPEG files with 8 bits per sample.
+- Decodes to RGB, RGBA, BGR, BGRA or grey, a whole picture at once or a row at
+  a time.
+- Can refuse a picture whose data ends early, instead of filling the part that
+  is missing.
+- Reads ICC profiles, Exif, XMP and IPTC data.
 
-## Features
+It does not write JPEG files. Lossless and arithmetic-coded files are refused
+with an error that says so.
 
-- Single interface
-    - One image struct holds all the types, including 8-bit, 16-bit animated, non-animated images, this
-      makes your API easier.
+The crate is a fork of `zune-jpeg` and is not related to libjpeg-turbo.
 
+## Use
 
-- Fast
-    - Fast image decoders and encoders: `zune-*` image decoders are some of the fastest,
-      see [benchmarks](https://etemesi254.github.io/posts/Zune-Benchmarks/).
-    - Image filters are also optimized for speed.
-    - Benchmarks are prevalent to catch regressions, with crates like [zune-imageprocs](/crates/zune-imageprocs)
-      containing micro-benchmarks for filters.
-    - Highly optimized simd routines, for things that need the extra juice,
-      e.g [IDCT](https://github.com/etemesi254/zune-image/blob/2c4cb4e407a3c0a0aa50201ae1ba2c722e13cd8a/crates/zune-jpeg/src/idct/avx2.rs#L70)
-      in [zune-jpeg](crates/zune-jpeg),
-      [filter algorithms](https://github.com/etemesi254/zune-image/blob/2c4cb4e407a3c0a0aa50201ae1ba2c722e13cd8a/crates/zune-png/src/filters/sse4.rs#L175)
-      in
-      [zune-png](/crates/zune-png) and
-      [alpha pre-multiplication](https://github.com/etemesi254/zune-image/blob/2c4cb4e407a3c0a0aa50201ae1ba2c722e13cd8a/crates/zune-imageprocs/src/premul_alpha/std_simd.rs#L11)
-      (using portable simd)
-      in [zune-imageprocs](crates/zune-imageprocs).
-    - We utilize multiple threads to speed up compute heavy operations.
-
-
-- Extensive
-    - Support for `u8`, `u16` and `f32` images. This means we support HDR image processing. This isn't limited to image
-      decoders and encoders: image filters support it too.
-    - Limited support for multi-band images, up to 4 billion bands supported.
-    - Image decoders preserve image depth up until you want to change it, this means HDR is handled as HDR, 16-bit png
-      is handled as 16 bit png.
-    - Multiple image filters, we have common image manipulation filters like exposure, contrast, HSL, blurring, computer
-      vision filters like sobel, mean filter, bilateral filters.
-    - Multiple color conversion routines which preserve bit depth, one can go from CMYK to HLS as easy
-      as `image.convert_color`.
-    - A lot of testing, lossless decoders have bit-identical tests with other decoders, lossy decoders have their own
-      type,
-      see more on [Adding a Test](/docs/AddingATest.md) on how we do that.
-
-
-- Easy to use api
-    - Image decoders implement `decode_headers` which allows one to retrieve image information without decoding the
-      image.
-    - All image decoders implement `new` and `new_with_options`, with the former using default options and the latter
-      using custom options
-      allowing you to customize decoding.
-    - Image decoders implement common functions like `depth` for image depth, `colorspace` for image
-      colorspace, `dimensions` for image dimensions.
-    - All image operations implement `OperationsTrait`, decoders `DecoderTrait` and encoders `EncoderTrait`.
-
-
-- Safe
-    - We (99.9%) won't segfault on you, unless you do something silly.
-    - Decoders are fuzz tested in CI when a feature is added and also fuzz tested every day to catch bugs.
-    - Unsafety is kept to almost zero in most crates, with some having `#![forbid(unsafe)]`. Most unsafe comes from `SIMD`
-      routines which will reduce when [portable-simd](https://github.com/rust-lang/portable-simd) becomes mainstream.
-    - Image crashes are treated with the seriousness they deserve, i.e. we fix as quickly as possible and
-      acknowledge, whether it's a less common decoder or a useful routine.
-
-
-- A command line application.
-
-
-- Bindings to other languages
-    - Python via [zune-python](/crates/zune-python)
-    - C-bindings via [zune-capi](/crates/zune-capi)
-    - JS/TS via [zune-wasm](/crates/zune-wasm)
-
-- (Limited) support for animated images
-
-## Formats
-
-| Image Format | Decoder       | Encoder        | `no_std` Support |
-|--------------|---------------|----------------|------------------|
-| jpeg         | zune-jpeg     | [jpeg-encoder] | Yes              |
-| png          | zune-png      | -              | Yes              |
-| ppm          | zune-ppm      | zune-ppm       | Yes              |
-| qoi          | zune-qoi      | zune-qoi       | Yes              |
-| farbfeld     | zune-farbfeld | zune-farbfeld  | Yes              |
-| psd          | zune-psd      | -              | Yes              |
-| jpeg-xl      | [jxl-oxide]   | zune-jpegxl    | Yes [^1]         |
-| hdr          | zune-hdr      | zune-hdr       | No [^2]          |
-
-- [^1] You lose threading capabilities.
-- [^2] Lack of existence of `floor` and `exp` in the `core` library.
-
-## Safety
-
-This workspace **allows only 1 type of unsafe**: platform specific intrinsics (e.g. SIMD), and only where speed really
-matters.
-
-All other types are **explicitly forbidden**.
-
-## Repository structure
-
-- `crates` Contain main image code, each crate is prefixed with `zune-`.
-  The crates are divided into image formats, e.g. `zune-png` deals with `png` decoding.
-- `zune-imageprocs` deals with image processing routines, etc.
-- `tests`: Image testing routines, they mainly read from `test-images`.
-- `benchmarks`: Benchmarking routines, they test the library routines with other popular image libraries.
-- `fuzz-corpus` : Some interesting image files used for fuzzing.
-- `test-images`: Images for testing various aspects of the decoder.
-- `docs`: Documentation on various parts of the library.
-
-## Why yet another image library
-
-Rust already has a good image library i.e. https://github.com/image-rs/image.
-
-But I'll let the overall speed of operations (decoding, applying image operations like blurring) speak for itself when
-compared to other implementations.
-
-## Benchmarks.
-
-Library benchmarks are available [online] and also reproducible offline.
-
-To reproduce benchmarks you can run the following commands.
-
-Tested, on Linux, but should work for most operating systems.
-
-```shell
-git clone https://github.com/etemesi254/zune-image
-cd ./zune-image
-cargo bench --workspace
+```toml
+[dependencies]
+jpeg-turbo = "0.1"
 ```
 
-This will create a criterion directory in target which will contain benchmark
-results of most image decoding operations.
+The build needs Rust 1.94 or newer and nothing else. There are no feature flags.
 
+```rust
+use jpeg_turbo::{ColorSpace, DecodeErrors, DecoderOptions, JpegDecoder, ZCursor};
 
-[online]:https://etemesi254.github.io/posts/Zune-Benchmarks/
+/// The width, the height, and red, green, blue and alpha row by row.
+fn open(file: &[u8]) -> Result<(usize, usize, Vec<u8>), DecodeErrors> {
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(file), options);
+    let pixels = decoder.decode()?;
+    let (width, height) = decoder.dimensions().expect("the headers were read");
+    Ok((width, height, pixels))
+}
+```
 
-## Fuzzing
+`decode_headers` reads the size and the metadata alone, and `decode_into` writes
+to a buffer of the caller's. A file does not have to be in memory: anything that
+is `BufRead` and `Seek` can take the place of `ZCursor`.
 
-Most decoders are tested in CI to ensure new changes do not introduce regressions.
+`decode_rows` hands out each row as soon as it is decoded, for example to a
+resize, so that the pixels are never in memory together:
 
-Critical decoders are fuzz tested in CI once every day to catch any potential issue/bug.
+```rust
+use jpeg_turbo::{DecodeErrors, JpegDecoder, ZCursor};
 
+fn each_row(file: &[u8], mut take: impl FnMut(&[u8])) -> Result<(), DecodeErrors> {
+    let mut decoder = JpegDecoder::new(ZCursor::new(file));
+    decoder.set_refuse_truncated(true);
+    decoder.decode_rows(&mut |row| take(row))
+}
+```
 
-[jpeg-encoder]: https://github.com/vstroebel/jpeg-encoder
+With `set_refuse_truncated` a file whose data ends early gives
+`DecodeErrors::Truncated`. Without it, the rows that are missing are grey. With
+it, `decode_rows` also decodes a large progressive picture in bands, which takes
+less memory and more time; `set_progressive_bands(false)` turns that off.
 
-[jxl-oxide]: https://github.com/tirr-c/jxl-oxide
+## Untrusted files
+
+A file of a few bytes can declare a picture of any size the format has. A
+picture wider or taller than 16384 is refused, and `DecoderOptions` takes other
+limits, for the number of scans of a progressive file too:
+
+```rust
+use jpeg_turbo::DecoderOptions;
+
+let options = DecoderOptions::default()
+    .set_max_width(4096)
+    .set_max_height(4096)
+    .jpeg_set_max_scans(20);
+```
+
+[SECURITY.md](SECURITY.md) says how to report a vulnerability.
+[docs/unsafe.md](https://github.com/scryer-media/jpeg-turbo/blob/main/docs/unsafe.md)
+lists the `unsafe` code and what checks it.
+
+## Processors
+
+The portable Rust code is complete on its own. On x86 and x86-64 there are also
+kernels for SSE2, SSE4.1 and AVX2, and on AArch64 for NEON. They are chosen when
+the program runs.
+
+## Moving from zune-jpeg
+
+The types and their methods are the same. Only the paths change:
+
+| zune-jpeg and zune-core | jpeg-turbo |
+| --- | --- |
+| `zune_jpeg::JpegDecoder` | `jpeg_turbo::JpegDecoder` |
+| `zune_jpeg::errors::DecodeErrors` | `jpeg_turbo::errors::DecodeErrors`, or `jpeg_turbo::DecodeErrors` |
+| `zune_core::bytestream::ZCursor` | `jpeg_turbo::ZCursor` |
+| `zune_core::colorspace::ColorSpace` | `jpeg_turbo::ColorSpace` |
+| `zune_core::options::DecoderOptions` | `jpeg_turbo::DecoderOptions` |
+
+The [changelog](CHANGELOG.md) lists what is different.
+
+## Licence
+
+`MIT OR Apache-2.0 OR Zlib`, at your option: [MIT](LICENSE-MIT),
+[Apache-2.0](LICENSE-APACHE), [Zlib](LICENSE-ZLIB).
+
+The code comes from [zune-image](https://github.com/etemesi254/zune-image) by
+Caleb Etemesi and contributors. [CONTRIBUTORS.md](CONTRIBUTORS.md) names the
+people whose work this is.

@@ -1,0 +1,56 @@
+# Unsafe code
+
+What kinds of `unsafe` code there are, where, how many, and what checks each.
+
+## How many
+
+Counted in the source text of `src/`, comments left out, tests and the code of
+every architecture included. "Blocks" are `unsafe {` and "functions" are
+`unsafe fn`. There is no `unsafe impl`.
+
+| Where | Blocks | Functions |
+| --- | --: | --: |
+| x86 kernels (`idct/{sse2,avx2}.rs`, `color_convert/{x86,avx}.rs`, `upsampler/avx2.rs`, `unsafe_utils_avx2.rs`) | 35 | 44 |
+| AArch64 kernels (`idct/neon.rs`, `color_convert/neon64.rs`, `upsampler/neon.rs`, `unsafe_utils_neon.rs`) | 33 | 21 |
+| Loads and stores of samples (`sample.rs`) | 8 | 12 |
+| Choice of a kernel (`idct.rs`, `upsampler.rs`) | 21 | 1 |
+| Entropy decoding (`bitstream.rs`, `mcu.rs`, `mcu_prog.rs`) | 8 | 0 |
+| **All** | **105** | **78** |
+
+## What kinds, and what checks each
+
+**Vector kernels.** Intrinsics from `core::arch`. A kernel may run only on a CPU
+that has its features, and loads and stores through pointers. A kernel is
+reached through `DecoderOptions::use_sse2`, `use_sse41`, `use_avx2` and
+`use_neon`, which ask the CPU. Those in `bitstream.rs` use NEON on AArch64 and SSE2 on x86-64,
+which every such CPU has.
+
+- Tests give the kernels and the portable code the same input and compare.
+- `tests/pixels.rs` decodes every test image with and without vector code and
+  compares both with recorded values.
+- AddressSanitizer sees every load and store.
+
+**Direct reads of the input.** `bitstream.rs` takes the bytes of the input that
+are in memory as a slice, by its pointer and length, while the reader is not
+otherwise used.
+
+- Tests decode every image with and without it, and cut short at many places.
+- Miri and AddressSanitizer.
+
+**A block of coefficients read as `u64`.** `class_from_coeffs` in `mcu_prog.rs`
+reads the 128 bytes of a block as 16 unaligned numbers.
+
+- The size of the block is part of its type.
+
+**Arrays taken as registers.** Two `transmute` calls, in a test of
+`unsafe_utils_neon.rs`. The compiler checks that the sizes are equal.
+
+## The lanes
+
+| Command | What runs | What it does not see |
+| --- | --- | --- |
+| `cargo xtask ci miri` | tests of the reader and the options, and three small pictures decoded without vector code | vector kernels, direct reads of the input |
+| `cargo xtask ci asan` | all tests, on x86-64 and on AArch64 | |
+| `cargo xtask ci fuzz` | builds the fuzz target, which runs with AddressSanitizer | |
+
+They use the nightly compiler that `fuzz/rust-toolchain.toml` names.
