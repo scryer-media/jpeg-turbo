@@ -1248,14 +1248,13 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             && !*stream.seen_eoi()
         {
             // if no marker and we are to reset RST, look for the marker, this matches
-            // libjpeg-turbo behaviour and allows us to decode images in
-            // https://github.com/etemesi254/zune-image/issues/261
+            // libjpeg-turbo behaviour and allows us to decode images met in use.
             let _start = self.stream.position()?;
             // skip bytes until we find marker
             let marker = get_marker(&mut self.stream, stream);
 
             // In some images, the RST marker on the last section may not be available
-            // as it is maybe stopped by an EOI marker, see in the case of https://github.com/etemesi254/zune-image/issues/292
+            // as it is maybe stopped by an EOI marker;
             // what happened was that we would go looking for the RST marker exhausting all the data
             // in the image and this would return an error, so for now
             // translate it to a warning, but return the image decoded up

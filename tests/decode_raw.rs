@@ -487,7 +487,7 @@ fn decode_raw_content_matches_decode_within_upsample_tolerance() {
     // close to the regular RGB output. This guards against plane-ordering,
     // stride, and clamp-cast regressions.
     //
-    // Tolerance is loose because zune-jpeg uses a fancier upsampler than the
+    // Tolerance is loose because the decoder uses a fancier upsampler than the
     // nearest-neighbour we apply in test code; we only assert that the mean
     // absolute difference per channel is small.
     // A plane swap, stride bug, or wrong YCbCr->RGB matrix would produce

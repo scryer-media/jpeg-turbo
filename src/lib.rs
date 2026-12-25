@@ -85,12 +85,11 @@
 //! [`uses_assembly`] tells whether both sides have some, and
 //! [`DecoderOptions::set_use_unsafe`] turns it off for a [`JpegDecoder`].
 //!
-//! # The types of zune-jpeg
+//! # The decoder by itself
 //!
-//! The crate is a fork of `zune-jpeg`. A program that used that crate finds
-//! the types it knows, those of `zune-core` included, at the root of this one:
 //! [`JpegDecoder`], [`DecoderOptions`], [`DecodeErrors`] and what goes with
-//! them.
+//! them are at the root of the crate, for a program that sets the decoder up
+//! option by option.
 //!
 //! ```no_run
 //! use jpeg_turbo::{ColorSpace, DecoderOptions, JpegDecoder, ZCursor};

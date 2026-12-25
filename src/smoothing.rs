@@ -1,7 +1,6 @@
 /*
  * Ported from src/jdcoefct.c of libjpeg-turbo (decompress_smooth_data and
- * smoothing_ok), by way of zune-jpeg at zune-image commit 4863e620. The notice
- * of that file:
+ * smoothing_ok). The notice of that file:
  *
  * This file was part of the Independent JPEG Group's software:
  * Copyright (C) 1994-1997, Thomas G. Lane.

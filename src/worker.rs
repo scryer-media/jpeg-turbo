@@ -525,7 +525,7 @@ fn color_convert_ycbcr(
             let mut cb_out = [0; 16];
             let mut cr_out = [0; 16];
             // copy those small widths to that buffer
-            // Use a min with 16 to prevent some panics, see https://github.com/etemesi254/zune-image/issues/331
+            // Use a min with 16 to prevent some panics
             y_out[0..min(y_width.len(), 16)].copy_from_slice(&y_width[0..min(y_width.len(), 16)]);
             cb_out[0..min(cb_width.len(), 16)]
                 .copy_from_slice(&cb_width[0..min(cb_width.len(), 16)]);

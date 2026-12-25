@@ -744,7 +744,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     if all_components_in_first_scan {
                         self.decode_mcu_width::<false>(&mut mcu_width_context)
                     } else {
-                        /* NB: (cae). This code was added due to the issue at https://github.com/etemesi254/zune-image/issues/277
+                        /* NB: (cae). This code was added for a set of files met in use.
                         *
                         * There is a particular set of images that interleave the start of scan (SOS) with the MCU,
                         * E.g if it's a three component image, we have SOS->MCU ->SOS->MCU ->SOS->MCU
@@ -1942,7 +1942,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         // This allows even corrupt images to render something,
                         // even if its bad, matching browsers.
                         //
-                        // See example in https://github.com/etemesi254/zune-image/issues/293
                         let Ok(len) = result else {
                             let err = result.err().unwrap();
                             self.check_pending_dnl_entropy(stream)?;
