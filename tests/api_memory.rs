@@ -388,3 +388,29 @@ fn a_file_over_the_limits_takes_no_memory() {
     assert!(read(&file, DecodeLimits::default()).is_err());
     assert!(MOST.load(SeqCst) - before < 1024);
 }
+
+/// Metadata is copied by `read`, so that its limit on memory is held against
+/// it before.
+#[test]
+fn metadata_over_the_limit_is_not_copied() {
+    let _alone = alone();
+    let segments: Vec<_> = (1..=100)
+        .map(|number| {
+            let mut data = b"ICC_PROFILE\0".to_vec();
+            data.extend([number, 100]);
+            data.resize(65_000, 7);
+            (0xE2, data)
+        })
+        .collect();
+    let file = with_segments(&picture(8, 8, I420, Scans::One), &segments);
+    let limits = DecodeLimits::default().with_max_memory(1 << 20);
+    let before = USED.load(SeqCst);
+    MOST.store(before, SeqCst);
+    assert!(matches!(
+        read(&file, limits),
+        Err(DecodeError::TooMuchMemory { .. })
+    ));
+    let taken = MOST.load(SeqCst) - before;
+    // The list of where the parts are.
+    assert!(taken < 16 << 10, "{taken}");
+}

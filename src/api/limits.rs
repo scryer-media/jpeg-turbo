@@ -1,6 +1,6 @@
 //! What a file may ask for.
 
-use super::MAX_PIXELS;
+use super::{DecodeError, MAX_PIXELS};
 
 /// The most bytes of application and comment segments under the defaults.
 const MAX_METADATA_BYTES: u64 = 16 << 20;
@@ -117,6 +117,17 @@ impl DecodeLimits {
     #[must_use]
     pub const fn max_memory(&self) -> u64 {
         self.max_memory
+    }
+
+    /// Refuses what may take `estimate` bytes when that is over the limit.
+    pub(super) fn check_memory(&self, estimate: u64) -> Result<(), DecodeError> {
+        if estimate > self.max_memory {
+            return Err(DecodeError::TooMuchMemory {
+                estimate,
+                limits: *self,
+            });
+        }
+        Ok(())
     }
 
     /// Whether a picture of this size may be decoded, and its RGBA8 pixels

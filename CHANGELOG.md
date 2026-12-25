@@ -62,6 +62,8 @@ The first version of the fork. An image decodes to the pixels `zune-jpeg`
 - `DecodeLimits` bounds the pixels, width, height, scans and metadata of a
   file, and the memory of a decode. `Still::memory_estimate` gives the most
   memory a form of output may take.
+- `Still` decodes no more of a file than `read` held to the limits, and `read`
+  refuses a file in which it and the decoder find different headers.
 - `DecodeError` tells a file that is cut short, malformed, unsupported or over
   a limit apart.
 - `uses_assembly` tells whether decoding uses vector kernels.

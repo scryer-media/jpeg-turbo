@@ -3,7 +3,7 @@
 //! Each part is named after the code that allocates it. The parts are at
 //! least what that code asks for, so their sum bounds the decode.
 
-use super::{Mode, Pixels, Source, Truncated, uses_kernels};
+use super::{Frame, Mode, Pixels, Source, Truncated, uses_kernels};
 use crate::{
     components::Components, decoder::ExtendedXmpSegment, huffman::HuffmanTable,
     mcu_prog_band::ScanCursor,
@@ -48,12 +48,11 @@ pub(in crate::api) fn decoder_bytes(
         };
         coefficients + shape.pixel_work(shape.fused().map(|_| 2))
     };
-    headers(source) + rows + decode
+    header_bytes(&source.frame) + rows + decode
 }
 
 /// The components, and the copies that the decoder makes of the metadata.
-fn headers(source: &Source<'_>) -> u64 {
-    let frame = &source.frame;
+pub(in crate::api) fn header_bytes(frame: &Frame) -> u64 {
     // The longest segment, in a buffer that grew to it.
     let segment = frame.metadata_bytes.min(u64::from(u16::MAX)) * 3;
     // Extended XMP is put together beside its segments. Lists double their

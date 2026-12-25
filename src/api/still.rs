@@ -279,17 +279,21 @@ impl<'a> Still<'a> {
     ///
     /// None at present.
     pub fn memory_estimate(&self, output: DecodeOutput) -> Result<u64, DecodeError> {
+        Ok(self.estimate(output, self.mode))
+    }
+
+    fn estimate(&self, output: DecodeOutput, mode: Mode) -> u64 {
         let (pixels, target) = output.parts();
         let (from, convert) = self.route(pixels);
         let by_rows = target == Target::Rows || convert.is_some();
-        let decoder = decoder_bytes(&self.source, from, self.mode, by_rows);
+        let decoder = decoder_bytes(&self.source, from, mode, by_rows);
         let own = match target {
             Target::Write => 0,
             Target::New => self.len(pixels),
             Target::Rows if convert.is_some() => self.row_len(pixels),
             Target::Rows => 0,
         };
-        Ok(decoder.saturating_add(own as u64))
+        decoder.saturating_add(own as u64)
     }
 
     /// Decodes to RGBA8 in a new buffer. The alpha is 255.
@@ -507,7 +511,7 @@ impl<'a> Still<'a> {
         if self.limits.max_memory() == u64::MAX {
             return Ok(());
         }
-        self.within_memory(self.memory_estimate(output)?)
+        self.limits.check_memory(self.estimate(output, self.mode))
     }
 
     /// Refuses a picture that no form of output is within the limits for.
@@ -517,22 +521,15 @@ impl<'a> Still<'a> {
         }
         let mut least = u64::MAX;
         for truncated in [Truncated::Refuse, Truncated::Fill] {
-            let still = self.clone().with_truncated(truncated);
             for output in DecodeOutput::ALL {
-                least = least.min(still.memory_estimate(output)?);
+                let mode = Mode {
+                    truncated,
+                    ..self.mode
+                };
+                least = least.min(self.estimate(output, mode));
             }
         }
-        self.within_memory(least)
-    }
-
-    fn within_memory(&self, estimate: u64) -> Result<(), DecodeError> {
-        if estimate > self.limits.max_memory() {
-            return Err(DecodeError::TooMuchMemory {
-                estimate,
-                limits: self.limits,
-            });
-        }
-        Ok(())
+        self.limits.check_memory(least)
     }
 }
 

@@ -5,7 +5,7 @@ mod memory;
 
 use std::cell::Cell;
 
-pub(super) use memory::decoder_bytes;
+pub(super) use memory::{decoder_bytes, header_bytes};
 
 use super::{Color, DecodeError, Malformed, Truncated, Unsupported, walk::Frame};
 use crate::{
@@ -59,8 +59,13 @@ pub(super) fn uses_kernels() -> bool {
 impl<'a> Source<'a> {
     /// Has the decoder read the headers of `file`, and refuses a frame that
     /// it would not decode to the right pixels.
+    ///
+    /// The limits were held against what the walk saw. So the decoder gets no
+    /// more of the file than that, and has to find the same frame and the
+    /// same start of the first scan.
     pub(super) fn open(file: &'a [u8], frame: Frame) -> Result<Self, DecodeError> {
         check_sampling(&frame)?;
+        let file = &file[..frame.end];
         let go_on = Cell::new(true);
         let mut decoder = JpegDecoder::new_with_options(
             Input::new(file, &go_on),
@@ -68,6 +73,23 @@ impl<'a> Source<'a> {
         );
         decoder.set_refuse_truncated(true);
         decoder.decode_headers().map_err(error)?;
+        let found = (
+            u32::from(decoder.info.width),
+            u32::from(decoder.info.height),
+            usize::from(decoder.info.components),
+            decoder.is_progressive,
+            decoder.stream.position().ok(),
+        );
+        let walked = (
+            frame.width,
+            frame.height,
+            frame.factors().len(),
+            frame.progressive,
+            Some(frame.data as u64),
+        );
+        if found != walked {
+            return Err(Malformed::Segment.into());
+        }
         let stored = decoder
             .input_colorspace()
             .ok_or(DecodeError::Malformed(Malformed::Frame))?;
@@ -124,11 +146,13 @@ impl<'a> Source<'a> {
             .map_err(|reason| self.error(reason))
     }
 
-    /// Where the decoder cannot fill in what a cut file lacks, it says that a
-    /// marker is missing.
+    /// Where the file ends for the decoder, it says that data or a marker is
+    /// missing. The walk knows why it ends there.
     fn error(&self, reason: DecodeErrors) -> DecodeError {
         match error(reason) {
-            DecodeError::Malformed(Malformed::Data) if self.frame.cut => DecodeError::Truncated,
+            missing @ (DecodeError::Truncated | DecodeError::Malformed(Malformed::Data)) => {
+                self.frame.stop.unwrap_or(missing)
+            }
             other => other,
         }
     }
