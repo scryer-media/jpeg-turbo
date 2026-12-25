@@ -166,6 +166,19 @@ fn bands_take_their_coefficients_after_the_map_is_freed() {
     let (width, height) = (2000, 1504);
     let blocks = width * height / 64 * 3 / 2;
     let taken = rows(&picture(width, height, 0x22, true), true);
-    // A map of 8 bytes and a DC coefficient for each block.
-    assert!(taken <= blocks * 10 + TABLES, "{taken}");
+    // A map of 8 bytes for each block.
+    assert!(taken <= blocks * 8 + TABLES, "{taken}");
+}
+
+#[test]
+fn a_progressive_image_takes_its_coefficients_and_a_byte_a_block() {
+    let _alone = alone();
+    let (width, height) = (2000, 1504);
+    let blocks = width * height / 64 * 3 / 2;
+    let samples = width * 16 * 3 / 2;
+    let taken = rows(&picture(width, height, 0x22, true), false);
+    assert!(
+        taken <= blocks * (64 * 2 + 1) + samples + 14 * width + TABLES,
+        "{taken}"
+    );
 }

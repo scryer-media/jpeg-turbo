@@ -113,6 +113,7 @@ mod mcu;
 mod mcu_prog;
 mod mcu_prog_band;
 mod misc;
+mod nonzero;
 mod options;
 mod plan;
 #[cfg(test)]

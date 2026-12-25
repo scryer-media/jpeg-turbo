@@ -38,6 +38,7 @@ use crate::marker::Marker;
 use crate::mcu::DCT_BLOCK;
 use crate::mcu_prog_band::Bands;
 use crate::misc::SOFMarkers;
+use crate::nonzero::{last_of, nonzero_mask};
 use crate::sink::{Fill, PlaneRows, PlaneSink, RowSink, Sink, WholeSink};
 use crate::upsampler::{
     choose_horizontal_samp_function, choose_hv_samp_function, choose_v_samp_function,
@@ -526,12 +527,14 @@ pub struct JpegDecoder<T> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ProgressiveCoefficients {
     /// 64 coefficients per block in natural order, or with `map_only` each
-    /// block's DC coefficient alone.
+    /// block's DC coefficient alone, if that.
     pub(crate) values: Vec<i16>,
-    /// One mask per block; bit `k` is set when the AC coefficient at zigzag index `k` is
-    /// non-zero. It saves Huffman refinement scans from reading the coefficients to find out.
-    ///
-    /// Bit 0 (DC) is never set.
+    /// For each block the highest zigzag index of an AC coefficient that is
+    /// not zero, or one above it; 0 if there is none. It saves reading the
+    /// coefficients of most blocks to find out. None with `map_only`.
+    pub(crate) last: Vec<u8>,
+    /// With `map_only`, one mask per block; bit `k` is set when the AC
+    /// coefficient at zigzag index `k` is not zero.
     pub(crate) nonzero: Vec<u64>,
     /// Hold only what the parse of a later scan depends on.
     pub(crate) map_only: bool,
@@ -541,10 +544,19 @@ pub(crate) struct ProgressiveCoefficients {
     pub(crate) scratch: [i16; DCT_BLOCK],
 }
 
+/// Blocks in which an AC scan is decoded.
+pub(crate) enum AcBlocks<'a> {
+    /// Their coefficients, and [`ProgressiveCoefficients::last`].
+    Kept(&'a mut [[i16; DCT_BLOCK]], &'a mut [u8]),
+    /// Only [`ProgressiveCoefficients::nonzero`].
+    Map(&'a mut [u64]),
+}
+
 impl Default for ProgressiveCoefficients {
     fn default() -> Self {
         Self {
             values: Vec::new(),
+            last: Vec::new(),
             nonzero: Vec::new(),
             map_only: false,
             first: 0,
@@ -554,44 +566,60 @@ impl Default for ProgressiveCoefficients {
 }
 
 impl ProgressiveCoefficients {
-    /// The coefficients and nonzero mask of block `index` of the image.
+    /// Has `decode` decode an AC scan's part of block `index` of the image,
+    /// from its coefficients and the mask of those that are not zero. The mask
+    /// is only right for a scan that refines them.
     #[inline(always)]
-    pub(crate) fn block(&mut self, index: usize) -> Option<(&mut [i16; DCT_BLOCK], &mut u64)> {
+    pub(crate) fn decode_block<const REFINE: bool, R>(
+        &mut self,
+        index: usize,
+        decode: impl FnOnce(&mut [i16; DCT_BLOCK], &mut u64) -> R,
+    ) -> Option<R> {
         let index = index.checked_sub(self.first)?;
-        let nonzero = self.nonzero.get_mut(index)?;
         if self.map_only {
             // The parse branches on the mask alone; the values are dropped.
+            let nonzero = self.nonzero.get_mut(index)?;
             self.scratch = [0; DCT_BLOCK];
-            return Some((&mut self.scratch, nonzero));
+            return Some(decode(&mut self.scratch, nonzero));
         }
-        let start = index * DCT_BLOCK;
-        let values = self.values.get_mut(start..start + DCT_BLOCK)?;
-        Some((values.try_into().ok()?, nonzero))
+        let last = self.last.get_mut(index)?;
+        let (blocks, _) = self.values.as_chunks_mut();
+        let block = blocks.get_mut(index)?;
+        let mut nonzero = if REFINE {
+            nonzero_mask(block, *last)
+        } else {
+            0
+        };
+        let result = decode(block, &mut nonzero);
+        *last = (*last).max(last_of(nonzero));
+        Some(result)
     }
 
-    /// The `count` blocks of the image from `first` on, without their
-    /// coefficients if those are not kept, and their masks.
+    /// The `count` blocks of the image from `first` on.
     #[inline(always)]
-    pub(crate) fn blocks(
-        &mut self,
-        first: usize,
-        count: usize,
-    ) -> Option<(Option<&mut [[i16; DCT_BLOCK]]>, &mut [u64])> {
+    pub(crate) fn blocks(&mut self, first: usize, count: usize) -> Option<AcBlocks<'_>> {
         let first = first.checked_sub(self.first)?;
         let end = first.checked_add(count)?;
-        let nonzero = self.nonzero.get_mut(first..end)?;
         if self.map_only {
-            return Some((None, nonzero));
+            return Some(AcBlocks::Map(self.nonzero.get_mut(first..end)?));
         }
         let (blocks, _) = self.values.as_chunks_mut();
-        Some((Some(blocks.get_mut(first..end)?), nonzero))
+        Some(AcBlocks::Kept(
+            blocks.get_mut(first..end)?,
+            self.last.get_mut(first..end)?,
+        ))
     }
 
     /// The DC coefficient of block `index` of the image.
     #[inline(always)]
     pub(crate) fn dc(&mut self, index: usize) -> Option<&mut i16> {
+        let index = index.checked_sub(self.first)?;
+        if self.map_only && index < self.nonzero.len() {
+            // Not needed until all scans are known.
+            return Some(&mut self.scratch[0]);
+        }
         let unit = self.unit();
-        self.values.get_mut(index.checked_sub(self.first)? * unit)
+        self.values.get_mut(index * unit)
     }
 
     /// Elements of `values` per block.
@@ -5188,7 +5216,7 @@ mod planar_layout_helpers {
             decoder
                 .progressive_mcus_buffer
                 .iter()
-                .all(|buffer| buffer.values.capacity() == 0 && buffer.nonzero.capacity() == 0)
+                .all(|buffer| buffer.values.capacity() == 0 && buffer.last.capacity() == 0)
         );
         assert!(
             decoder

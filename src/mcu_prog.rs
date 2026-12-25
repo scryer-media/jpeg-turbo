@@ -72,17 +72,16 @@ pub(crate) fn progressive_coefficient_count(
     Ok(len)
 }
 
-/// Make room for `len` coefficients and their masks; `None` if the allocation fails.
+/// Make room for the `len` coefficients of some blocks; `None` if the allocation fails.
 fn reserve_progressive_coefficients(
     buffer: &mut ProgressiveCoefficients,
     len: usize,
 ) -> Option<()> {
-    let (values, nonzero) = (&mut buffer.values, &mut buffer.nonzero);
+    let (values, last) = (&mut buffer.values, &mut buffer.last);
     values
         .try_reserve_exact(len.saturating_sub(values.len()))
         .ok()?;
-    nonzero
-        .try_reserve_exact((len / DCT_BLOCK).saturating_sub(nonzero.len()))
+    last.try_reserve_exact((len / DCT_BLOCK).saturating_sub(last.len()))
         .ok()
 }
 
@@ -98,18 +97,18 @@ fn prepare_progressive_coefficients(
         progressive_coefficient_count(mcu_width, mcu_height, horizontal_sample, vertical_sample)?;
     buffer.map_only = false;
     buffer.first = 0;
-    if buffer.len() != len || buffer.nonzero.len() != len / DCT_BLOCK {
+    if buffer.len() != len || buffer.last.len() != len / DCT_BLOCK {
         // Reserve before clearing so failure preserves the previous coefficients.
         reserve_progressive_coefficients(buffer, len).ok_or(DecodeErrors::FormatStatic(
             "Could not allocate progressive coefficient buffer",
         ))?;
         buffer.values.clear();
         buffer.values.resize(len, 0);
-        buffer.nonzero.clear();
-        buffer.nonzero.resize(len / DCT_BLOCK, 0);
+        buffer.last.clear();
+        buffer.last.resize(len / DCT_BLOCK, 0);
     } else if reinitialize {
         buffer.values.fill(0);
-        buffer.nonzero.fill(0);
+        buffer.last.fill(0);
     }
     Ok(())
 }
@@ -123,17 +122,15 @@ fn render_progressive_scaled_component(
     vertical_sample: usize,
     mcu_x: usize,
     slice: &[i16],
-    nonzero: Option<&[u64]>,
+    last: &[u8],
     qt_table: &[i32; 64],
     smoothing: Option<&ProgressiveSmoothing<'_>>,
     tmp: &mut [i32; 64],
 ) -> Result<(), DecodeErrors> {
-    const SPARSE_AC_ZIGZAG_MASK: u64 = ((1u64 << 10) - 1) & !1;
     let row_stride = mcu_x * DCT_BLOCK;
     for k in 0..vertical_sample {
         let width_stride = k * row_stride;
         let block_row = mcu_row * vertical_sample + k;
-        let block_row_offset = block_row * mcu_x;
         for j in 0..mcu_x {
             let start = j * DCT_BLOCK + width_stride;
             let Some(qt_slice) = slice.get(start..start + DCT_BLOCK) else {
@@ -141,10 +138,8 @@ fn render_progressive_scaled_component(
                     "Invalid slice , would panic, invalid image",
                 ));
             };
-            let ac_mask = nonzero
-                .and_then(|masks| masks.get(block_row_offset + j).copied())
-                .map(|mask| mask & !1);
-            let coeff_count = if smoothing.is_none() && ac_mask == Some(0) {
+            let last = last.get(k * mcu_x + j).copied().unwrap_or(63);
+            let coeff_count = if smoothing.is_none() && last == 0 {
                 tmp[0] = i32::from(qt_slice[0]) * qt_table[0];
                 1
             } else {
@@ -154,10 +149,7 @@ fn render_progressive_scaled_component(
                 if let Some(smoothing) = smoothing {
                     smoothing.apply(j, block_row, tmp);
                 }
-                match ac_mask {
-                    Some(mask) if (mask & !SPARSE_AC_ZIGZAG_MASK) == 0 => 10,
-                    _ => 64,
-                }
+                if last < 10 { 10 } else { 64 }
             };
             scaled.write_block(position, j, block_row, tmp, coeff_count)?;
         }
@@ -447,7 +439,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         for idx in 0..MAX_COMPONENTS {
             if !touched_components[idx] {
                 scan_block[idx].values.clear();
-                scan_block[idx].nonzero.clear();
+                scan_block[idx].last.clear();
                 continue;
             }
 
@@ -456,7 +448,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     DecodeErrors::FormatStatic("Could not allocate progressive scan buffer"),
                 )?;
                 scan_block[idx].values.clone_from(&block[idx].values);
-                scan_block[idx].nonzero.clone_from(&block[idx].nonzero);
+                scan_block[idx].last.clone_from(&block[idx].last);
             } else if scan_block[idx].len() != block[idx].len() {
                 return Err(DecodeErrors::FormatStatic(
                     "Progressive resume scratch buffer has invalid length",
@@ -969,12 +961,12 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     *stream.eob_run() -= 1;
                 } else {
                     let index = j + i * width_stride;
-                    let (data, nonzero) = coefficients
-                        .block(index)
-                        .ok_or_else(|| DecodeErrors::FormatStatic("Slice to Small"))?;
-
                     let ac_table = BitStream::get_ac_table(&mut self.entropy_tables, ac_pos)?;
-                    stream.decode_mcu_ac_first(&mut self.stream, ac_table, data, nonzero)?;
+                    coefficients
+                        .decode_block::<false, _>(index, |data, nonzero| {
+                            stream.decode_mcu_ac_first(&mut self.stream, ac_table, data, nonzero)
+                        })
+                        .ok_or(DecodeErrors::FormatStatic("Slice to Small"))??;
                 }
 
                 self.todo -= 1;
@@ -1018,12 +1010,12 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     break;
                 }
                 let index = j + i * width_stride;
-                let (data, nonzero) = coefficients
-                    .block(index)
-                    .ok_or_else(|| DecodeErrors::FormatStatic("Slice to Small"))?;
-
                 let ac_table = BitStream::get_ac_table(&mut self.entropy_tables, ac_pos)?;
-                stream.decode_mcu_ac_refine(&mut self.stream, ac_table, data, nonzero)?;
+                coefficients
+                    .decode_block::<true, _>(index, |data, nonzero| {
+                        stream.decode_mcu_ac_refine(&mut self.stream, ac_table, data, nonzero)
+                    })
+                    .ok_or(DecodeErrors::FormatStatic("Slice to Small"))??;
 
                 self.todo -= 1;
                 self.handle_rst_main(stream)?;
@@ -1045,12 +1037,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     ) -> Result<usize, DecodeErrors> {
         // The block that a restart comes after is left out.
         let count = count.min(self.todo.saturating_sub(1));
-        let Some((blocks, nonzero)) = coefficients.blocks(first, count) else {
+        let Some(blocks) = coefficients.blocks(first, count) else {
             return Ok(0);
         };
         let table = BitStream::get_ac_table(&mut self.entropy_tables, ac_pos)?;
-        let done =
-            stream.decode_ac_blocks::<REFINE, _>(&mut self.stream, table, blocks, nonzero)?;
+        let done = stream.decode_ac_blocks::<REFINE, _>(&mut self.stream, table, blocks)?;
         self.todo -= done;
         Ok(done)
     }
@@ -1522,7 +1513,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         component.vertical_sample,
                         mcu_x,
                         slice,
-                        Some(&coefficients.nonzero),
+                        coefficients.last.get(start_block..).unwrap_or_default(),
                         qt_table,
                         smoothing.as_ref(),
                         &mut tmp,
@@ -1544,17 +1535,17 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                 "Invalid slice , would panic, invalid image",
                             ));
                         };
-                        // The coefficients that are not zero, by zigzag index. With
-                        // smoothing, zeros become others.
-                        let mask = match &smoothing {
+                        // The last coefficient that is not zero, by zigzag index.
+                        // With smoothing, zeros become others.
+                        let last = match &smoothing {
                             None => coefficients
-                                .nonzero
+                                .last
                                 .get(start_block + k * mcu_x + j)
                                 .copied()
-                                .unwrap_or(u64::MAX),
-                            Some(_) => u64::MAX,
+                                .unwrap_or(63),
+                            Some(_) => 63,
                         };
-                        let idct = if mask & !1 == 0 {
+                        let idct = if last == 0 {
                             tmp[0] = i32::from(qt_slice[0]) * qt_table[0];
                             self.idct_1x1_func
                         } else {
@@ -1567,7 +1558,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                             if let Some(smoothing) = &smoothing {
                                 smoothing.apply(j, i * component.vertical_sample + k, &mut tmp);
                             }
-                            if mask < 1 << 10 {
+                            if last < 10 {
                                 self.idct_4x4_func
                             } else {
                                 self.idct_func
@@ -2756,26 +2747,26 @@ mod tests {
 
         super::prepare_progressive_coefficients(&mut buffer, 1, 1, 1, 1, true).unwrap();
         assert_eq!(buffer.values, [0; super::DCT_BLOCK]);
-        assert_eq!(buffer.nonzero, [0]);
+        assert_eq!(buffer.last, [0]);
         assert_eq!(buffer.values.capacity(), capacity);
 
         buffer = filled_coefficients();
         super::prepare_progressive_coefficients(&mut buffer, 2, 1, 1, 1, false).unwrap();
         assert_eq!(buffer.values, [0; 2 * super::DCT_BLOCK]);
-        assert_eq!(buffer.nonzero, [0; 2]);
+        assert_eq!(buffer.last, [0; 2]);
         assert!(buffer.values.capacity() >= 2 * super::DCT_BLOCK);
     }
 
     fn filled_coefficients() -> super::ProgressiveCoefficients {
         super::ProgressiveCoefficients {
             values: vec![7; super::DCT_BLOCK],
-            nonzero: vec![!1],
+            last: vec![63],
             ..super::ProgressiveCoefficients::default()
         }
     }
 
     #[test]
-    fn progressive_nonzero_masks_match_coefficients() {
+    fn the_last_nonzero_coefficient_is_known() {
         // The odd sizes store more blocks per row than their non-interleaved AC scans code.
         let images: [&[u8]; 4] = [
             include_bytes!("../tests/images/progressive_422_65x67.jpg"),
@@ -2797,14 +2788,14 @@ mod tests {
             for component in &direct {
                 assert_eq!(
                     component.values.len(),
-                    component.nonzero.len() * super::DCT_BLOCK
+                    component.last.len() * super::DCT_BLOCK
                 );
-                for (block, &nonzero) in component.values.chunks_exact(64).zip(&component.nonzero) {
+                for (block, &last) in component.values.chunks_exact(64).zip(&component.last) {
                     let expected = (1..64)
-                        .filter(|&k| block[crate::misc::UN_ZIGZAG[k]] != 0)
-                        .fold(0_u64, |mask, k| mask | 1 << k);
-                    assert_eq!(nonzero, expected);
-                    nonzero_blocks += usize::from(nonzero != 0);
+                        .rfind(|&k| block[crate::misc::UN_ZIGZAG[k]] != 0)
+                        .unwrap_or(0);
+                    assert_eq!(usize::from(last), expected);
+                    nonzero_blocks += usize::from(last != 0);
                 }
             }
             assert!(nonzero_blocks > 0);

@@ -460,6 +460,32 @@ fn progressive_bands_off_never_takes_the_band_path() {
     assert!(d.progressive_bands(), "bands are on by default");
 }
 
+/// An image whose scans leave coefficients out is smoothed, which reads the
+/// DC coefficients of other rows, in bands as well.
+#[test]
+fn bands_of_an_image_without_all_its_scans_are_smoothed() {
+    for &(name, b) in PROGRESSIVE {
+        let scans = scans(b);
+        for (_, _, end) in &scans[..scans.len() - 1] {
+            let b = with_eoi(&b[..*end]);
+            for o in ways() {
+                let decode = |bands| {
+                    let mut d = JpegDecoder::new_with_options(ZCursor::new(&b), o);
+                    d.set_refuse_truncated(true);
+                    d.band_mode = Some(bands);
+                    let mut out = Vec::new();
+                    d.decode_rows(&mut |r| out.extend_from_slice(r)).unwrap();
+                    assert_eq!(d.band_used, bands);
+                    assert!(d.progressive_smoothing_enabled());
+                    out
+                };
+                let what = label(name, &format!("up to {end}"), o);
+                assert!(decode(true) == decode(false), "{what}");
+            }
+        }
+    }
+}
+
 /// Cut at every byte of a progressive image's data, both paths refuse it
 /// and hand over no row.
 #[test]

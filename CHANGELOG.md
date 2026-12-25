@@ -35,6 +35,8 @@ Decoding:
   one or two rows at a time. zune-jpeg holds two bytes for each, and the whole
   MCU row again after upsampling. With truncated images refused the MCU row
   that waits for the next one is held as samples too, not as pixels.
+- The first pass of a decode in bands holds 8 bytes for each block of 64
+  coefficients, and a decode that holds all coefficients 129.
 - `JpegDecoder::try_decode_rows` has a row callback that can stop the decode,
   and `JpegDecoder::decode_planes` hands out rows of the components as they are
   stored.

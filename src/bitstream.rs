@@ -53,12 +53,13 @@ use crate::bit_window::{BitWindow, CLEAR_BYTES, has_ff_byte};
 use crate::bytestream::{ZByteIoError, ZByteReaderTrait, ZReader};
 use crate::log::warn;
 
-use crate::decoder::EntropyTables;
+use crate::decoder::{AcBlocks, EntropyTables};
 use crate::errors::DecodeErrors;
 use crate::huffman::{HUFF_LOOKAHEAD, HuffmanTable, STEP_LOOKAHEAD};
 use crate::marker::Marker;
 use crate::mcu::DCT_BLOCK;
 use crate::misc::UN_ZIGZAG;
+use crate::nonzero::{last_of, nonzero_mask};
 
 const BAD_CODE: &str = "Bad Huffman Code Corrupt JPEG";
 
@@ -1189,13 +1190,11 @@ impl BitStream {
     /// Returns how many.
     ///
     /// The first scan of a band and those that refine it differ in `REFINE`.
-    /// Without `blocks` only the masks are kept.
     pub(crate) fn decode_ac_blocks<const REFINE: bool, T: ZByteReaderTrait>(
         &mut self,
         reader: &mut ZReader<T>,
         table: &HuffmanTable,
-        blocks: Option<&mut [[i16; 64]]>,
-        nonzero: &mut [u64],
+        blocks: AcBlocks<'_>,
     ) -> Result<usize, DecodeErrors> {
         if !self.is_undisturbed() {
             return Ok(0);
@@ -1206,19 +1205,30 @@ impl BitStream {
             u32::from(self.bits_left),
         );
         let mut done = 0;
-        let result = if let Some(blocks) = blocks {
-            blocks
-                .iter_mut()
-                .zip(nonzero)
-                .try_for_each(|(block, nonzero)| {
+        let result = match blocks {
+            AcBlocks::Kept(blocks, last) => {
+                blocks.iter_mut().zip(last).try_for_each(|(block, last)| {
                     done += 1;
-                    self.decode_ac_block::<REFINE, _>(&mut window, table, block, nonzero)
+                    if !REFINE && self.eob_run > 0 {
+                        self.eob_run -= 1;
+                        return Ok(());
+                    }
+                    // Bit 0 stands for whatever else is in the block.
+                    let mut nonzero = match *last {
+                        0 => 0,
+                        last if REFINE => nonzero_mask(block, last),
+                        _ => 1,
+                    };
+                    let result =
+                        self.decode_ac_block::<REFINE, _>(&mut window, table, block, &mut nonzero);
+                    *last = (*last).max(last_of(nonzero));
+                    result
                 })
-        } else {
-            nonzero.iter_mut().try_for_each(|nonzero| {
+            }
+            AcBlocks::Map(nonzero) => nonzero.iter_mut().try_for_each(|nonzero| {
                 done += 1;
                 self.decode_ac_block::<REFINE, _>(&mut window, table, &mut Dropped, nonzero)
-            })
+            }),
         };
         // No block came near a marker or the end, so that the reader's own way
         // to refill has not met it either. How many zeros follow data that is cut short depends on where
@@ -2489,6 +2499,9 @@ mod window_tests {
     use crate::huffman::HuffmanTable;
     use crate::misc::UN_ZIGZAG;
 
+    use crate::decoder::AcBlocks;
+    use crate::nonzero::{last_of, nonzero_mask};
+
     use super::{BitStream, DecodeErrors};
 
     const BLOCKS: usize = 40;
@@ -2566,33 +2579,40 @@ mod window_tests {
         keep_values: bool,
     ) -> Outcome {
         let mut reader = ZReader::new(ZCursor::new(data));
+        let mut last: Vec<_> = nonzero.iter().map(|mask| last_of(*mask)).collect();
         let mut done = 0;
         let mut decode = || -> Result<(), DecodeErrors> {
             while done < BLOCKS {
                 if in_runs {
-                    done += stream.decode_ac_blocks::<REFINE, _>(
-                        &mut reader,
-                        table,
-                        keep_values.then_some(&mut blocks[done..]),
-                        &mut nonzero[done..],
-                    )?;
+                    let blocks = if keep_values {
+                        AcBlocks::Kept(&mut blocks[done..], &mut last[done..])
+                    } else {
+                        AcBlocks::Map(&mut nonzero[done..])
+                    };
+                    done += stream.decode_ac_blocks::<REFINE, _>(&mut reader, table, blocks)?;
                     if done == BLOCKS {
                         break;
                     }
                 }
                 let mut scratch = [0; 64];
-                let block = if keep_values {
-                    &mut blocks[done]
+                let mut mask = nonzero_mask(&blocks[done], last[done]);
+                let (block, nonzero) = if keep_values {
+                    (&mut blocks[done], &mut mask)
                 } else {
-                    &mut scratch
+                    (&mut scratch, &mut nonzero[done])
                 };
+                let mut result = Ok(());
                 if REFINE {
-                    stream.decode_mcu_ac_refine(&mut reader, table, block, &mut nonzero[done])?;
+                    result = stream
+                        .decode_mcu_ac_refine(&mut reader, table, block, nonzero)
+                        .map(drop);
                 } else if stream.eob_run > 0 {
                     stream.eob_run -= 1;
                 } else {
-                    stream.decode_mcu_ac_first(&mut reader, table, block, &mut nonzero[done])?;
+                    result = stream.decode_mcu_ac_first(&mut reader, table, block, nonzero);
                 }
+                last[done] = last[done].max(last_of(*nonzero));
+                result?;
                 done += 1;
             }
             Ok(())
@@ -2602,6 +2622,12 @@ mod window_tests {
             let _ = stream.refill(&mut reader);
             stream.aligned_buffer >> 32
         });
+        if keep_values {
+            for ((block, last), nonzero) in blocks.iter().zip(last).zip(&mut nonzero) {
+                *nonzero = nonzero_mask(block, 63);
+                assert!(last >= last_of(*nonzero));
+            }
+        }
         (
             blocks,
             nonzero,
