@@ -19,6 +19,8 @@ cargo xtask ci <check>...
   docs    the crate's documentation, without warnings
   msrv    everything compiles with the oldest Rust the crate names, which has
           to be installed
+  doctests
+          the examples in the crate's documentation and README alone
   test    tests of the crate
   test-levels
           the same tests once for each CPU level with vector code of its own,
@@ -169,6 +171,7 @@ pub fn ci(args: impl Iterator<Item = String>) -> ExitCode {
             "docs" => all(DOCS),
             "msrv" => msrv(),
             "test" => all(TEST),
+            "doctests" => all(&TEST[1..]),
             "test-levels" => test_levels(),
             "fuzz" => fuzz(),
             "miri" => miri(),

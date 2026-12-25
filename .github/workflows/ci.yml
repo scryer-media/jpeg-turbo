@@ -28,6 +28,47 @@ env:
 # Every check is a command of `cargo xtask ci`, which runs it the same way on
 # any machine.
 jobs:
+  # A change that touches only Markdown or docs/ builds no Rust. README.md
+  # holds doctests, so a change to it still runs those, in `docs`.
+  # A run started by hand checks everything.
+  changes:
+    name: changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.changed.outputs.rust }}
+      readme: ${{ steps.changed.outputs.readme }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: changed
+        env:
+          EVENT: ${{ github.event_name }}
+          PULL_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BASE: ${{ github.event.before }}
+        run: |
+          set -eu
+          case "$EVENT" in
+            pull_request) base="$PULL_BASE" ;;
+            push) base="$PUSH_BASE" ;;
+            *) base="" ;;
+          esac
+          rust=true
+          readme=true
+          if [ -n "$base" ] && git cat-file -e "$base^{commit}" 2>/dev/null; then
+            files="$(git diff --name-only "$base" HEAD)"
+            if ! printf '%s\n' "$files" | grep -qvE '(^docs/|\.md$)'; then
+              rust=false
+            fi
+            if ! printf '%s\n' "$files" | grep -qx 'README.md'; then
+              readme=false
+            fi
+          fi
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+          echo "readme=$readme" >> "$GITHUB_OUTPUT"
+
   hygiene:
     name: hygiene
     runs-on: ubuntu-24.04
@@ -59,6 +100,8 @@ jobs:
 
   fmt:
     name: fmt
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -74,6 +117,8 @@ jobs:
   # On both architectures: each compiles only its own vector code.
   clippy:
     name: clippy (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -92,6 +137,8 @@ jobs:
 
   docs:
     name: docs
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.readme == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -101,11 +148,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - run: cargo run --locked --quiet -p xtask -- ci docs
+      - if: needs.changes.outputs.rust == 'true'
+        run: cargo run --locked --quiet -p xtask -- ci docs
+      # README.md reaches the build only through its doctests, which the test
+      # job runs when Rust changed.
+      - if: needs.changes.outputs.rust != 'true'
+        run: cargo run --locked --quiet -p xtask -- ci doctests
 
   # The oldest Rust that Cargo.toml names builds the crate, its tasks and its tests.
   msrv:
     name: msrv
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -124,6 +178,8 @@ jobs:
   # same recorded values everywhere.
   test:
     name: test (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -145,6 +201,8 @@ jobs:
   # The same tests with the crate held to each CPU level in turn.
   test-levels:
     name: test-levels (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -166,6 +224,8 @@ jobs:
   # Builds the fuzz target, with its sanitizer, and does not run it.
   fuzz-build:
     name: fuzz-build
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -185,6 +245,8 @@ jobs:
   # there for.
   miri:
     name: miri
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -204,6 +266,8 @@ jobs:
   # an intact file that differs fails it.
   oracle:
     name: oracle (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -238,10 +302,22 @@ jobs:
   ci-complete:
     name: ci-complete
     if: always()
-    needs: [hygiene, fmt, clippy, docs, msrv, test, test-levels, fuzz-build, miri, oracle]
+    needs: [changes, hygiene, fmt, clippy, docs, msrv, test, test-levels, fuzz-build, miri, oracle]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      # A job may be skipped only when `changes` said it has nothing to check.
       - env:
           RESULTS: ${{ toJSON(needs) }}
-        run: python3 -c 'import json, os; assert all(j["result"] == "success" for j in json.loads(os.environ["RESULTS"]).values()), os.environ["RESULTS"]'
+        run: |
+          python3 - <<'PY'
+          import json, os
+          needs = json.loads(os.environ["RESULTS"])
+          changes = needs["changes"]
+          assert changes["result"] == "success", needs
+          rust = changes["outputs"]["rust"] == "true"
+          readme = changes["outputs"]["readme"] == "true"
+          for name, job in needs.items():
+              runs = name in ("changes", "hygiene") or rust or (name == "docs" and readme)
+              assert job["result"] == ("success" if runs else "skipped"), (name, needs)
+          PY
