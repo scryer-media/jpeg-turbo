@@ -180,6 +180,15 @@ fn a_small_file_is_handed_from_thread_to_thread() {
 }
 
 #[test]
+fn a_still_decodes_on_threads_to_the_same_pixels() {
+    for file in [C420, PROGRESSIVE] {
+        let still = crate::read(file, crate::DecodeLimits::default()).unwrap();
+        let one = still.to_rgb8().unwrap();
+        assert!(still.with_threads(3).to_rgb8().unwrap() == one);
+    }
+}
+
+#[test]
 fn a_caller_that_stops_gets_the_same_rows() {
     for file in [C420, PROGRESSIVE] {
         for stop in 1..40 {

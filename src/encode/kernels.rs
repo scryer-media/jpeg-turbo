@@ -2,8 +2,8 @@
 //!
 //! What runs everywhere is beside each caller, and is the definition: a kernel
 //! gives the same integers for every input it is given. NEON and SSE2 are there
-//! on every CPU of their architectures; whether AVX2 and AVX-512 are, is asked at
-//! run time.
+//! on every CPU of their architectures, and only a build that tests a level can
+//! go without them; whether AVX2 and AVX-512 are, is asked at run time.
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
@@ -17,18 +17,33 @@ pub(super) mod x86;
 #[cfg(target_arch = "x86_64")]
 pub(super) use {avx2::Avx2, avx512::Avx512};
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", jpeg_turbo_cpu_level))]
 use crate::cpu;
 
 /// Whether there are any for this architecture.
 pub(crate) const HAS_KERNELS: bool = cfg!(any(target_arch = "aarch64", target_arch = "x86_64"));
+
+/// Whether those that every CPU of the architecture can run are used.
+#[cfg(not(jpeg_turbo_cpu_level))]
+#[inline(always)]
+pub(super) const fn has_base() -> bool {
+    HAS_KERNELS
+}
+
+/// Whether those that every CPU of the architecture can run are used: at every
+/// level but the portable one.
+#[cfg(jpeg_turbo_cpu_level)]
+#[inline(always)]
+pub(super) fn has_base() -> bool {
+    HAS_KERNELS && cpu::level() != cpu::Level::Portable
+}
 
 /// The levels of [`cpu::Level`](crate::cpu::Level) between which the encoder
 /// tells. Each has all that those before it have.
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Level {
-    /// What every x86-64 CPU has. It is used at every level below AVX2.
+    /// What every x86-64 CPU has. [`has_base`] says whether that is used.
     Sse2,
     Avx2,
     Avx512,
@@ -73,7 +88,7 @@ pub(super) fn each_level(mut run: impl FnMut(&'static str)) {
     {
         let most = Level::get();
         for (name, level) in [
-            ("sse2", Level::Sse2),
+            (if has_base() { "sse2" } else { "portable" }, Level::Sse2),
             ("avx2", Level::Avx2),
             ("avx512icl", Level::Avx512),
         ] {
@@ -85,7 +100,7 @@ pub(super) fn each_level(mut run: impl FnMut(&'static str)) {
         HERE.set(None);
     }
     #[cfg(target_arch = "aarch64")]
-    run("neon");
+    run(if has_base() { "neon" } else { "portable" });
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     run("portable");
 }

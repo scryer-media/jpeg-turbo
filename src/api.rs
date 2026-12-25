@@ -50,11 +50,13 @@ const _: () = {
     shared::<DecodeError>();
 };
 
-/// Every AArch64 processor has NEON.
+/// Every AArch64 processor has NEON. A build that tests a level may be held to go
+/// without.
 #[test]
 fn kernels_are_used_where_there_are_some() {
-    if cfg!(target_arch = "aarch64") && !cfg!(miri) {
-        assert!(uses_assembly());
+    if cfg!(target_arch = "aarch64") {
+        let is_held = crate::cpu::level() == crate::cpu::Level::Portable;
+        assert_eq!(uses_assembly(), !is_held);
     }
     if cfg!(target_arch = "x86") {
         assert!(!uses_assembly());

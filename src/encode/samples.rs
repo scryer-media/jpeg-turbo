@@ -31,6 +31,7 @@
 // Changed here: written in Rust, a row at a time, with multiplications in place
 // of the tables, or by a kernel.
 
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use super::kernels;
 
 /// A constant of JFIF's conversion, with 16 bits of fraction.
@@ -51,8 +52,12 @@ pub(super) fn ycbcr_row<const N: usize>(
     cr: &mut [u8],
 ) {
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: every CPU that Rust's AArch64 targets are for has NEON.
-    let done = unsafe { kernels::neon::ycbcr_row::<N>(pixels, luma, cb, cr) };
+    let done = if kernels::has_base() {
+        // SAFETY: every CPU that Rust's AArch64 targets are for has NEON.
+        unsafe { kernels::neon::ycbcr_row::<N>(pixels, luma, cb, cr) }
+    } else {
+        0
+    };
     #[cfg(target_arch = "x86_64")]
     let done = if kernels::has_avx2() {
         // SAFETY: the CPU has AVX2.

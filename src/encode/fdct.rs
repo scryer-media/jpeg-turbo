@@ -19,7 +19,9 @@
 //! The accurate integer forward transform, "islow", after Loeffler, Ligtenberg
 //! and Moschytz.
 
-use super::{kernels, tables::ZIGZAG};
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+use super::kernels;
+use super::tables::ZIGZAG;
 
 const CONST_BITS: u32 = 13;
 /// Bits of fraction the values have between the two passes.
@@ -34,15 +36,16 @@ const COLUMNS: bool = false;
 #[inline]
 pub(super) fn forward(samples: &[i16; 64]) -> [i16; 64] {
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: every CPU that Rust's AArch64 targets are for has NEON.
-    return unsafe { kernels::neon::forward(samples) };
+    if kernels::has_base() {
+        // SAFETY: every CPU that Rust's AArch64 targets are for has NEON.
+        return unsafe { kernels::neon::forward(samples) };
+    }
     #[cfg(target_arch = "x86_64")]
-    {
+    if kernels::has_base() {
         // SAFETY: every x86-64 CPU has SSE2.
         let rows = unsafe { kernels::x86::forward(samples) };
         return ZIGZAG.map(|place| rows[usize::from(place) & 63]);
     }
-    #[allow(unreachable_code)]
     portable(samples)
 }
 
@@ -51,14 +54,13 @@ pub(super) fn forward(samples: &[i16; 64]) -> [i16; 64] {
 #[inline(always)]
 pub(super) fn forward_bytes(samples: &[u8], line: usize, or_white: bool) -> Option<[i16; 64]> {
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: every CPU that Rust's AArch64 targets are for has NEON.
-    return unsafe { kernels::neon::forward_bytes(samples, line, or_white) };
-    #[allow(unreachable_code)]
-    {
-        let samples = less_centre(samples, line);
-        let is_white = or_white && samples.iter().fold(0, |most, &s| s.max(most)) == 127;
-        (!is_white).then(|| forward(&samples))
+    if kernels::has_base() {
+        // SAFETY: every CPU that Rust's AArch64 targets are for has NEON.
+        return unsafe { kernels::neon::forward_bytes(samples, line, or_white) };
     }
+    let samples = less_centre(samples, line);
+    let is_white = or_white && samples.iter().fold(0, |most, &s| s.max(most)) == 127;
+    (!is_white).then(|| forward(&samples))
 }
 
 /// The samples of a block less 128, row by row.
@@ -73,7 +75,6 @@ pub(super) fn less_centre(samples: &[u8], line: usize) -> [i16; 64] {
     out
 }
 
-#[cfg_attr(any(target_arch = "aarch64", target_arch = "x86_64"), allow(dead_code))]
 fn portable(samples: &[i16; 64]) -> [i16; 64] {
     let mut data = [0_i32; 64];
     for (out, &sample) in data.iter_mut().zip(samples) {

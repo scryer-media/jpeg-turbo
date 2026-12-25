@@ -39,7 +39,8 @@ so nothing chooses them, and the type of the block gives its length.
 - AddressSanitizer sees every load and store.
 
 **Vector kernels of the encoder.** Those with NEON and SSE2 run on every CPU of
-their architectures, those with AVX2 or AVX-512 after asking the CPU for every
+their architectures, unless a build that tests a level is held to the portable
+one, and those with AVX2 or AVX-512 after asking the CPU for every
 feature they are compiled for. `Avx2::get` and `Avx512::get` in
 `encode/kernels/` ask `cpu.rs`, as the decoder does, and give a value without
 which their kernels cannot be called. Loads and stores go through pointers of
@@ -52,8 +53,8 @@ blocks are compiled a third time for AVX-512.
 
 - Tests give the kernels and the portable code the same input, noise and the
   extremes, and compare. A kernel the CPU has no features for is left out.
-- `cargo xtask ci test-levels` runs the encoder's tests at each level too. Below
-  AVX2 they use SSE2, and on AArch64 always NEON.
+- `cargo xtask ci test-levels` runs the encoder's tests at each level too. At
+  the levels between the portable one and AVX2 they use SSE2.
 - `tests/encode_pinned.rs` holds the bytes of the files to recorded hashes, on
   every architecture.
 - AddressSanitizer sees every load and store.
@@ -90,8 +91,10 @@ Reading the input, entropy decoding and everything else is safe code.
 
 | Command | What runs | What it does not see |
 | --- | --- | --- |
-| `cargo xtask ci miri` | tests of the reader and the options, and three small pictures decoded without vector code | vector kernels |
+| `cargo xtask ci miri` | tests of the reader and the options, the decoder's threads, and small pictures decoded, encoded and passed on by rows, all held to the portable level | vector kernels |
 | `cargo xtask ci asan` | all tests, on x86-64 and on AArch64 | |
 | `cargo xtask ci fuzz` | builds the fuzz targets, which run with AddressSanitizer | |
 
-They use the nightly compiler that `fuzz/rust-toolchain.toml` names.
+They use the nightly compiler that `fuzz/rust-toolchain.toml` names, which rustup
+has to have. In the fuzz targets, as in the unit tests, the smallest picture is
+divided among threads when several are asked for.

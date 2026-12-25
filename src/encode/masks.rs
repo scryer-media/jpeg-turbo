@@ -6,6 +6,8 @@
 //! [`Vectors`] has them, and those with AVX2 and AVX-512, for the code that is
 //! compiled for each.
 
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+use super::kernels;
 use super::{Block, entropy::category};
 
 /// What a scan that adds the bit `low` needs to know.
@@ -129,12 +131,15 @@ fn gathered(bits: u64, mut of: u64) -> u64 {
 #[inline(always)]
 pub(super) fn nonzero(block: &Block) -> u64 {
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: every CPU that Rust's AArch64 targets are for has NEON.
-    return unsafe { neon::nonzero(block) };
+    if kernels::has_base() {
+        // SAFETY: every CPU that Rust's AArch64 targets are for has NEON.
+        return unsafe { neon::nonzero(block) };
+    }
     #[cfg(target_arch = "x86_64")]
-    // SAFETY: every x86-64 CPU has SSE2.
-    return unsafe { sse2::nonzero(block) };
-    #[allow(unreachable_code)]
+    if kernels::has_base() {
+        // SAFETY: every x86-64 CPU has SSE2.
+        return unsafe { sse2::nonzero(block) };
+    }
     portable::present(block, 0)
 }
 
@@ -142,28 +147,33 @@ pub(super) fn nonzero(block: &Block) -> u64 {
 #[inline(always)]
 pub(super) fn present(block: &Block, low: u32) -> u64 {
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: every CPU that Rust's AArch64 targets are for has NEON.
-    return unsafe { neon::present(block, low) };
+    if kernels::has_base() {
+        // SAFETY: every CPU that Rust's AArch64 targets are for has NEON.
+        return unsafe { neon::present(block, low) };
+    }
     #[cfg(target_arch = "x86_64")]
-    // SAFETY: every x86-64 CPU has SSE2.
-    return unsafe { sse2::present(block, low) };
-    #[allow(unreachable_code)]
+    if kernels::has_base() {
+        // SAFETY: every x86-64 CPU has SSE2.
+        return unsafe { sse2::present(block, low) };
+    }
     portable::present(block, low)
 }
 
 #[inline(always)]
 pub(super) fn refined(block: &Block, low: u32) -> Refined {
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: every CPU that Rust's AArch64 targets are for has NEON.
-    return unsafe { neon::refined(block, low) };
+    if kernels::has_base() {
+        // SAFETY: every CPU that Rust's AArch64 targets are for has NEON.
+        return unsafe { neon::refined(block, low) };
+    }
     #[cfg(target_arch = "x86_64")]
-    // SAFETY: every x86-64 CPU has SSE2.
-    return unsafe { sse2::refined(block, low) };
-    #[allow(unreachable_code)]
+    if kernels::has_base() {
+        // SAFETY: every x86-64 CPU has SSE2.
+        return unsafe { sse2::refined(block, low) };
+    }
     portable::refined(block, low)
 }
 
-#[cfg_attr(any(target_arch = "aarch64", target_arch = "x86_64"), allow(dead_code))]
 mod portable {
     use super::{Block, Refined};
 

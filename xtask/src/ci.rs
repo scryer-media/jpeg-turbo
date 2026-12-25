@@ -3,11 +3,13 @@
 
 use std::{
     env,
-    path::Path,
-    process::{Command, ExitCode},
+    ffi::OsString,
+    iter,
+    path::{Path, PathBuf},
+    process::{Command, ExitCode, Stdio},
 };
 
-use crate::cmd::repo_root;
+use crate::cmd::{capture, repo_root};
 
 const USAGE: &str = "\
 cargo xtask ci <check>...
@@ -20,7 +22,7 @@ cargo xtask ci <check>...
   test    tests of the crate
   test-levels
           the same tests once for each CPU level with vector code of its own,
-          and once with the decoder's portable code
+          and once with the portable code
   fuzz    builds the fuzz targets, for which cargo-fuzz has to be installed
   miri    runs tests of the portable code in Miri, which has to be installed
           for the compiler of the fuzz target
@@ -109,32 +111,30 @@ const TEST_AT_LEVEL: &[&str] = &[
     "--no-fail-fast",
 ];
 
-/// What Miri runs: the reader, the options, the headers, and small pictures
-/// all the way through without vector code. The rest is left to
-/// AddressSanitizer.
-const MIRI: &[&[&str]] = &[
-    &[
-        "miri",
-        "test",
-        "--locked",
-        "-p",
-        "jpeg-turbo",
-        "--lib",
-        "--",
-        "bytestream",
-        "options",
-    ],
-    &[
-        "miri",
-        "test",
-        "--locked",
-        "-p",
-        "jpeg-turbo",
-        "--test",
-        "pixels",
-        "--",
-        "a_small_picture_without_vector_code",
-    ],
+const MIRI: &[&str] = &["miri", "test", "--locked", "-p", "jpeg-turbo"];
+
+/// What Miri runs, all of it with the portable code: the reader, the options,
+/// the threads of the decoder, and small pictures decoded, encoded and passed on
+/// by rows. Each is where the tests are and the full names of those to run, or
+/// none for all of them. The rest is left to AddressSanitizer.
+const MIRI_TESTS: &[(&[&str], &[&str])] = &[
+    (
+        &["--lib"],
+        &[
+            "bytestream::reader::tests::not_enough_bytes_is_recoverable",
+            "bytestream::reader::tests::std_other_io_error_is_not_recoverable",
+            "bytestream::reader::tests::std_unexpected_eof_is_recoverable",
+            "options::tests::set_use_unsafe_false_disables_intrinsics",
+            "threads_tests::a_file_that_ends_early_is_refused_on_threads_too",
+            "threads_tests::a_small_file_is_handed_from_thread_to_thread",
+            "threads_tests::a_still_decodes_on_threads_to_the_same_pixels",
+        ],
+    ),
+    (
+        &["--test", "pixels"],
+        &["a_small_picture_without_vector_code"],
+    ),
+    (&["--test", "portable"], &[]),
 ];
 
 const ASAN: &[&str] = &[
@@ -270,21 +270,6 @@ fn test_levels() -> bool {
     !results.iter().any(|result| result.ends_with("failed"))
 }
 
-/// Builds the fuzz target with the compiler `fuzz/rust-toolchain.toml` pins.
-fn fuzz() -> bool {
-    // rustup hands down the toolchain it started this program with, in front
-    // of the one the directory asks for.
-    let in_fuzz = |args: &[&str]| {
-        let mut command = Command::new("cargo");
-        command.args(args).current_dir("fuzz");
-        command.env_remove("RUSTUP_TOOLCHAIN");
-        run(&mut command, args)
-    };
-    // `cargo fuzz` has no `--locked`, so what that would refuse is looked for
-    // first.
-    in_fuzz(&["tree", "--locked", "--quiet", "--depth", "0"]) && in_fuzz(&["fuzz", "build"])
-}
-
 /// The compiler `fuzz/rust-toolchain.toml` pins, which Miri and the sanitizers
 /// need too.
 fn nightly() -> String {
@@ -306,23 +291,110 @@ fn minimum() -> String {
     version.trim_matches('"').to_owned()
 }
 
+/// The programs of one toolchain. Its folder goes in front of the others on
+/// `PATH`, as `RUSTUP_TOOLCHAIN` alone is only followed by the programs that
+/// rustup has put there: a `cargo` from elsewhere takes no notice of it, and
+/// `cargo miri` is not found where rustup has made no link to it.
+struct Toolchain {
+    name: String,
+    path: OsString,
+    cargo: PathBuf,
+}
+
+impl Toolchain {
+    /// Finds it, or says what is missing.
+    fn find(name: String) -> Option<Self> {
+        let which = ["which", "--toolchain", &name, "cargo"];
+        let Some(cargo) = capture("rustup", &which) else {
+            eprintln!("ci: rustup has no toolchain '{name}' with a cargo");
+            return None;
+        };
+        let cargo = PathBuf::from(cargo);
+        let folder = cargo.parent()?.to_path_buf();
+        let others = env::var_os("PATH").unwrap_or_default();
+        let path = env::join_paths(iter::once(folder).chain(env::split_paths(&others))).ok()?;
+        Some(Self { name, path, cargo })
+    }
+
+    fn cargo(&self) -> Command {
+        println!("ci: with {}", self.name);
+        self.with(Command::new(&self.cargo))
+    }
+
+    fn with(&self, mut command: Command) -> Command {
+        command
+            .env("PATH", &self.path)
+            .env("RUSTUP_TOOLCHAIN", &self.name);
+        command
+    }
+
+    /// The target it builds for when none is named.
+    fn host(&self) -> Option<String> {
+        let rustc = self.cargo.with_file_name("rustc");
+        let output = self.with(Command::new(rustc)).arg("-vV").output().ok()?;
+        let version = String::from_utf8(output.stdout).ok()?;
+        let host = version
+            .lines()
+            .find_map(|line| line.strip_prefix("host: "))?;
+        Some(host.to_owned())
+    }
+}
+
+/// Builds the fuzz targets.
+fn fuzz() -> bool {
+    let Some(toolchain) = Toolchain::find(nightly()) else {
+        return false;
+    };
+    let in_fuzz = |args: &[&str]| run(toolchain.cargo().args(args).current_dir("fuzz"), args);
+    // `cargo fuzz` has no `--locked`, so what that would refuse is looked for
+    // first.
+    in_fuzz(&["tree", "--locked", "--quiet", "--depth", "0"]) && in_fuzz(&["fuzz", "build"])
+}
+
 /// Compiles everything with the oldest compiler.
 fn msrv() -> bool {
     let args = ["check", "--locked", "--workspace", "--all-targets"];
-    let mut command = Command::new("cargo");
-    let version = minimum();
-    println!("ci: RUSTUP_TOOLCHAIN='{version}'");
-    command.args(args).env("RUSTUP_TOOLCHAIN", version);
-    run(&mut command, &args)
+    let Some(toolchain) = Toolchain::find(minimum()) else {
+        return false;
+    };
+    run(toolchain.cargo().args(args), &args)
 }
 
-/// Runs a few tests in Miri.
+/// Runs a few tests in Miri, with the crate held to its portable code. A test
+/// that is named and not there fails the check: it would be left out in silence.
 fn miri() -> bool {
+    let Some(toolchain) = Toolchain::find(nightly()) else {
+        return false;
+    };
     let mut passed = true;
-    for args in MIRI {
-        let mut command = Command::new("cargo");
-        command.args(*args).env("RUSTUP_TOOLCHAIN", nightly());
-        passed &= run(&mut command, args);
+    for (place, names) in MIRI_TESTS {
+        let command = |args: &[&str]| {
+            let mut command = toolchain.cargo();
+            command
+                .args(args)
+                .env(LEVEL_CFG.0, LEVEL_CFG.1)
+                .env(LEVEL_VARIABLE, "portable")
+                // Miri keeps the environment from the program otherwise.
+                .env("MIRIFLAGS", format!("-Zmiri-env-forward={LEVEL_VARIABLE}"));
+            command
+        };
+        if !names.is_empty() {
+            let list = [MIRI, place, &["--", "--list", "--format", "terse"]].concat();
+            let Ok(list) = command(&list).stderr(Stdio::inherit()).output() else {
+                return false;
+            };
+            let list = String::from_utf8_lossy(&list.stdout).into_owned();
+            let is_there = |name: &str| {
+                let mut tests = list.lines().filter_map(|line| line.strip_suffix(": test"));
+                tests.any(|test| test == name)
+            };
+            for name in names.iter().filter(|name| !is_there(name)) {
+                eprintln!("ci: miri: there is no test '{name}'");
+                passed = false;
+            }
+        }
+        let args = [MIRI, place, &["--", "--exact"], names].concat();
+        passed &= run(&mut command(&args), &args);
     }
     passed
 }
@@ -330,19 +402,16 @@ fn miri() -> bool {
 /// Runs the tests with AddressSanitizer. A target has to be named, or build
 /// scripts and procedural macros would be built with it too.
 fn asan() -> bool {
-    let version = Command::new("rustc").arg("-vV").output();
-    let version = String::from_utf8(version.expect("run rustc").stdout).expect("text");
-    let host = version
-        .lines()
-        .find_map(|line| line.strip_prefix("host: "))
-        .expect("a host in what rustc says");
-    let mut args = ASAN.to_vec();
-    args.push(host);
-    let mut command = Command::new("cargo");
-    command
-        .args(&args)
-        .env("RUSTUP_TOOLCHAIN", nightly())
-        .env("RUSTFLAGS", "-Zsanitizer=address");
+    let Some(toolchain) = Toolchain::find(nightly()) else {
+        return false;
+    };
+    let Some(host) = toolchain.host() else {
+        eprintln!("ci: asan: rustc does not say what it builds for");
+        return false;
+    };
+    let args = [ASAN, &[&host]].concat();
+    let mut command = toolchain.cargo();
+    command.args(&args).env("RUSTFLAGS", "-Zsanitizer=address");
     run(&mut command, &args)
 }
 

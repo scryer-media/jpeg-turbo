@@ -29,9 +29,7 @@
 // limited to 255, and the division by a table entry has its own multiplier,
 // which for NEON is split in two of 15 bits.
 
-#[cfg(target_arch = "aarch64")]
-use super::kernels;
-use super::{Block, tables::ZIGZAG};
+use super::{Block, kernels, tables::ZIGZAG};
 
 /// mozjpeg's table 3, its default, which it has from ImageMagick; for luma and
 /// for chroma.
@@ -52,18 +50,21 @@ pub(super) const MAX_COEFFICIENT: i32 = 1023;
 
 /// What follows a multiplication in [`Quantizer`]: NEON has an instruction for
 /// this with 15 bits, and SSE2 one with 16.
-const SHIFT: u32 = if cfg!(target_arch = "aarch64") {
-    15
-} else {
-    16
-};
+#[inline(always)]
+fn shift() -> u32 {
+    if cfg!(target_arch = "aarch64") && kernels::has_base() {
+        15
+    } else {
+        16
+    }
+}
 
 /// A quantization table in zigzag order, with what divides by it.
 #[derive(Clone)]
 pub(super) struct Quantizer {
     pub(super) table: [u8; 64],
     /// For each entry half the divisor and two factors, each of which is
-    /// followed by a shift of [`SHIFT`] bits. The divisor is eight times the
+    /// followed by a shift of [`shift`] bits. The divisor is eight times the
     /// entry, as the transform's output is scaled by eight.
     half: [u16; 64],
     factor: [u16; 64],
@@ -98,9 +99,9 @@ impl Quantizer {
             table,
             half: divisor.map(|divisor| (divisor / 2) as u16),
             factor: std::array::from_fn(|at| {
-                (whole(15 + more[at], divisor[at]) << (SHIFT - 15)) as u16
+                (whole(15 + more[at], divisor[at]) << (shift() - 15)) as u16
             }),
-            scale: more.map(|more| 1 << (SHIFT - more)),
+            scale: more.map(|more| 1 << (shift() - more)),
         }
     }
 
@@ -110,8 +111,12 @@ impl Quantizer {
     pub(super) fn quantize(&self, coefficients: &Block) -> Block {
         let (half, factor, scale) = (&self.half, &self.factor, &self.scale);
         #[cfg(target_arch = "aarch64")]
-        // SAFETY: every CPU that Rust's AArch64 targets are for has NEON.
-        let mut out = unsafe { kernels::neon::quantize(coefficients, half, factor, scale) };
+        let mut out = if kernels::has_base() {
+            // SAFETY: every CPU that Rust's AArch64 targets are for has NEON.
+            unsafe { kernels::neon::quantize(coefficients, half, factor, scale) }
+        } else {
+            portable(coefficients, half, factor, scale)
+        };
         #[cfg(not(target_arch = "aarch64"))]
         let mut out = portable(coefficients, half, factor, scale);
         // The DC coefficient of a black block goes one further down, where the
@@ -123,7 +128,6 @@ impl Quantizer {
     }
 }
 
-#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[inline(always)]
 fn portable(
     coefficients: &Block,
@@ -133,7 +137,7 @@ fn portable(
 ) -> Block {
     const MAX: u16 = MAX_COEFFICIENT as u16;
     let shifted =
-        |value: u16, factor: u16| ((u32::from(value) * u32::from(factor)) >> SHIFT) as u16;
+        |value: u16, factor: u16| ((u32::from(value) * u32::from(factor)) >> shift()) as u16;
     let mut out = [0; 64];
     for at in 0..64 {
         let value = coefficients[at];
