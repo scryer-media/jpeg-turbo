@@ -173,8 +173,15 @@ impl Room {
     /// Takes room for a scan of about so many bytes, if that is left. It is given
     /// back when the scan is dropped.
     pub(super) fn keep(&self, bytes: usize) -> Option<Kept> {
-        let left = |left: usize| left.checked_sub(bytes);
-        self.0.fetch_update(Relaxed, Relaxed, left).ok()?;
+        // `try_update` would say this, but it is newer than the oldest Rust the
+        // crate builds with.
+        let mut left = self.0.load(Relaxed);
+        while let Err(now) =
+            self.0
+                .compare_exchange_weak(left, left.checked_sub(bytes)?, Relaxed, Relaxed)
+        {
+            left = now;
+        }
         let mut kept = Kept {
             bytes: Vec::new(),
             taken: bytes,

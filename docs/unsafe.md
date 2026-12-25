@@ -49,7 +49,8 @@ eight rows of a block from the samples of a row of blocks, whose length is
 checked for the last of them. The trellis, the entropy coder and the walk over
 the blocks have no intrinsics for AVX2 but are compiled a second time with it and
 with BMI, which needs the same question. The entropy coder and the walk over the
-blocks are compiled a third time for AVX-512.
+blocks are compiled a third time for AVX-512. What that level brings is in
+[measurements.md](measurements.md#avx-512).
 
 - Tests give the kernels and the portable code the same input, noise and the
   extremes, and compare. A kernel the CPU has no features for is left out.
