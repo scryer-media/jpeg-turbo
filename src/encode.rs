@@ -190,7 +190,7 @@ pub enum Effort {
     /// The smallest file: [trellis](EncodeOptions::with_trellis),
     /// [progressive](EncodeOptions::with_progressive), [`Scans::Search`].
     Best,
-    /// Trellis, progressive, [`Scans::Simple`].
+    /// Trellis, progressive, [`Scans::Simple`]. The default.
     Balanced,
     /// Progressive, [`Scans::Simple`], and no trellis.
     Fast,
@@ -202,7 +202,7 @@ pub enum Effort {
 
 impl Effort {
     /// What [`EncodeOptions::new`] starts with.
-    pub const DEFAULT: Self = Self::Best;
+    pub const DEFAULT: Self = Self::Balanced;
 }
 
 /// How to encode a picture.
@@ -245,7 +245,7 @@ impl<'a> EncodeOptions<'a> {
             progressive: true,
             optimized_huffman: true,
             trellis: true,
-            scans: Scans::Search,
+            scans: Scans::Simple,
             subsampling: None,
             adaptive: false,
             deringing: true,
