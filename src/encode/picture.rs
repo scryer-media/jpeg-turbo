@@ -109,6 +109,31 @@ struct Component {
     blocks: Vec<Block>,
 }
 
+/// For [`Component::transform_with`].
+const NO_TWO: Option<fn(&[u8], usize) -> [Option<Block>; 2]> = None;
+
+/// What is kept of a block that [`fdct::forward_bytes`] transformed, or did not
+/// as it has white samples. These are bent first.
+#[inline(always)]
+fn finished(
+    block: Option<Block>,
+    samples: &[u8],
+    line: usize,
+    quantizer: &Quantizer,
+    plain: bool,
+) -> Block {
+    let block = block.unwrap_or_else(|| {
+        let mut block = fdct::less_centre(samples, line);
+        deringing::overshoot(&mut block, quantizer.table[0]);
+        fdct::forward(&block)
+    });
+    if plain {
+        quantizer.quantize(&block)
+    } else {
+        block
+    }
+}
+
 impl Component {
     /// The next row of samples, for the caller to fill up to the width.
     fn next_row(&mut self) -> &mut [u8] {
@@ -131,16 +156,27 @@ impl Component {
         if super::kernels::has_avx2() {
             #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
             fn wide(this: &mut Component, quantizer: &Quantizer, plain: bool, deringing: bool) {
-                this.transform_with(quantizer, plain, deringing);
+                let two = |samples: &[u8], line| {
+                    super::kernels::x86::forward_two(samples, line, deringing)
+                };
+                this.transform_with(quantizer, plain, deringing, Some(two));
             }
             // SAFETY: the CPU has these features.
             return unsafe { wide(self, quantizer, plain, deringing) };
         }
-        self.transform_with(quantizer, plain, deringing);
+        self.transform_with(quantizer, plain, deringing, NO_TWO);
     }
 
+    /// `two` is [`fdct::forward_bytes`] for two blocks beside each other, where
+    /// that is faster.
     #[inline(always)]
-    fn transform_with(&mut self, quantizer: &Quantizer, plain: bool, deringing: bool) {
+    fn transform_with(
+        &mut self,
+        quantizer: &Quantizer,
+        plain: bool,
+        deringing: bool,
+        two: Option<impl Fn(&[u8], usize) -> [Option<Block>; 2]>,
+    ) {
         // Below the picture its last row goes on.
         let line = self.stride * 8;
         let last = (self.filled - 1) * line;
@@ -157,25 +193,26 @@ impl Component {
                 self.blocks.extend((0..self.stride).map(|_| [0; 64]));
                 continue;
             }
-            for column in 0..self.stride {
-                if column >= self.blocks_wide {
-                    self.blocks.push([0; 64]);
-                    continue;
+            let samples = &self.samples[row * 8 * line..];
+            let mut done = 0;
+            if let Some(two) = &two {
+                while done + 2 <= self.blocks_wide {
+                    let samples = &samples[done * 8..];
+                    let [left, right] = two(samples, line);
+                    let right = finished(right, &samples[8..], line, quantizer, plain);
+                    let left = finished(left, samples, line, quantizer, plain);
+                    self.blocks.extend([left, right]);
+                    done += 2;
                 }
-                let start = row * 8 * line + column * 8;
-                let samples = &self.samples[start..];
-                // Only a block with white samples is bent.
-                let block = fdct::forward_bytes(samples, line, deringing).unwrap_or_else(|| {
-                    let mut block = fdct::less_centre(samples, line);
-                    deringing::overshoot(&mut block, quantizer.table[0]);
-                    fdct::forward(&block)
-                });
-                self.blocks.push(if plain {
-                    quantizer.quantize(&block)
-                } else {
-                    block
-                });
             }
+            for column in done..self.blocks_wide {
+                let samples = &samples[column * 8..];
+                let block = fdct::forward_bytes(samples, line, deringing);
+                self.blocks
+                    .push(finished(block, samples, line, quantizer, plain));
+            }
+            let empty = self.stride - self.blocks_wide;
+            self.blocks.extend((0..empty).map(|_| [0; 64]));
         }
     }
 

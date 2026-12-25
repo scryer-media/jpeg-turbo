@@ -13,17 +13,153 @@
 // Changed here: written in Rust with vector instructions, for 8-bit samples
 // only, and with 16 bits for a value where that is exact.
 
-//! For x86-64: the transform with SSE2, which every such CPU has, and the
-//! conversion of colours with AVX2.
+//! For x86-64: the transform of a block with SSE2, which every such CPU has, and
+//! that of two and the conversion of colours with AVX2.
 
 use core::arch::x86_64::*;
 
+use super::super::tables::ZIGZAG;
+
+/// The transform of one block with vectors of 128 bits, or of two with vectors of
+/// 256: every instruction does the same in both halves of these.
+///
+/// The samples, less 128, must be from -158 to 158. With that the sums of 16
+/// bits do not overflow: the first pass gives at most 8 * 4 * 158 = 5056, and the
+/// second adds up at most four of these before it goes to 32 bits.
+macro_rules! transform {
+    (
+        $name:ident, $feature:literal, $vector:ident,
+        $set1:ident, $add16:ident, $sub16:ident, $shl16:ident,
+        $add32:ident, $sar32:ident, $madd:ident, $pack:ident,
+        $low16:ident, $high16:ident, $low32:ident, $high32:ident, $low64:ident, $high64:ident
+    ) => {
+        mod $name {
+            use core::arch::x86_64::*;
+
+            /// Gives the coefficients row by row.
+            #[inline]
+            #[target_feature(enable = $feature)]
+            pub(super) fn both_passes(rows: [$vector; 8]) -> [$vector; 8] {
+                pass::<false, 15>(transpose(pass::<true, 11>(transpose(rows))))
+            }
+
+            #[inline]
+            #[target_feature(enable = $feature)]
+            fn transpose(rows: [$vector; 8]) -> [$vector; 8] {
+                let [a, b, c, d, e, f, g, h] = rows;
+                let two = |a, b| ($low16(a, b), $high16(a, b));
+                let four = |a, b| ($low32(a, b), $high32(a, b));
+                let ((ab0, ab4), (cd0, cd4)) = (two(a, b), two(c, d));
+                let ((ef0, ef4), (gh0, gh4)) = (two(e, f), two(g, h));
+                let ((top0, top2), (top4, top6)) = (four(ab0, cd0), four(ab4, cd4));
+                let ((low0, low2), (low4, low6)) = (four(ef0, gh0), four(ef4, gh4));
+                [
+                    $low64(top0, low0),
+                    $high64(top0, low0),
+                    $low64(top2, low2),
+                    $high64(top2, low2),
+                    $low64(top4, low4),
+                    $high64(top4, low4),
+                    $low64(top6, low6),
+                    $high64(top6, low6),
+                ]
+            }
+
+            /// Two values and their factors, one after the other.
+            type Pairs = ($vector, $vector);
+
+            #[inline]
+            #[target_feature(enable = $feature)]
+            fn pairs(a: $vector, b: $vector) -> Pairs {
+                ($low16(a, b), $high16(a, b))
+            }
+
+            /// The sums of each pair, multiplied by `x` and `y`.
+            #[inline]
+            #[target_feature(enable = $feature)]
+            fn sums(pairs: Pairs, x: i16, y: i16) -> Pairs {
+                let factors = $set1(i32::from(y) << 16 | i32::from(x) & 0xFFFF);
+                ($madd(pairs.0, factors), $madd(pairs.1, factors))
+            }
+
+            #[inline]
+            #[target_feature(enable = $feature)]
+            fn rounded<const BITS: i32>(sums: Pairs) -> $vector {
+                let half = $set1(1 << (BITS - 1));
+                let low = $sar32::<BITS>($add32(sums.0, half));
+                let high = $sar32::<BITS>($add32(sums.1, half));
+                $pack(low, high)
+            }
+
+            /// One pass, with the constants of sums multiplied out. `BITS` of
+            /// fraction are rounded away.
+            #[inline]
+            #[target_feature(enable = $feature)]
+            fn pass<const FIRST: bool, const BITS: i32>(d: [$vector; 8]) -> [$vector; 8] {
+                let (tmp0, tmp7) = ($add16(d[0], d[7]), $sub16(d[0], d[7]));
+                let (tmp1, tmp6) = ($add16(d[1], d[6]), $sub16(d[1], d[6]));
+                let (tmp2, tmp5) = ($add16(d[2], d[5]), $sub16(d[2], d[5]));
+                let (tmp3, tmp4) = ($add16(d[3], d[4]), $sub16(d[3], d[4]));
+
+                let (tmp10, tmp13) = ($add16(tmp0, tmp3), $sub16(tmp0, tmp3));
+                let (tmp11, tmp12) = ($add16(tmp1, tmp2), $sub16(tmp1, tmp2));
+                let (out0, out4) = if FIRST {
+                    (
+                        $shl16::<2>($add16(tmp10, tmp11)),
+                        $shl16::<2>($sub16(tmp10, tmp11)),
+                    )
+                } else {
+                    let even = pairs(tmp10, tmp11);
+                    (
+                        rounded::<2>(sums(even, 1, 1)),
+                        rounded::<2>(sums(even, 1, -1)),
+                    )
+                };
+                let even = pairs(tmp13, tmp12);
+                let out2 = rounded::<BITS>(sums(even, 4433 + 6270, 4433));
+                let out6 = rounded::<BITS>(sums(even, 4433, 4433 - 15137));
+
+                let z = pairs($add16(tmp4, tmp6), $add16(tmp5, tmp7));
+                let (z3, z4) = (sums(z, 9633 - 16069, 9633), sums(z, 9633, 9633 - 3196));
+                let (outer, inner) = (pairs(tmp4, tmp7), pairs(tmp5, tmp6));
+                let odd = |z: Pairs, pairs, x, y| {
+                    let sums = sums(pairs, x, y);
+                    rounded::<BITS>(($add32(z.0, sums.0), $add32(z.1, sums.1)))
+                };
+                [
+                    out0,
+                    odd(z4, outer, -7373, 12299 - 7373),
+                    out2,
+                    odd(z3, inner, -20995, 25172 - 20995),
+                    out4,
+                    odd(z4, inner, 16819 - 20995, -20995),
+                    out6,
+                    odd(z3, outer, 2446 - 7373, -7373),
+                ]
+            }
+        }
+    };
+}
+
+#[rustfmt::skip]
+transform!(
+    one, "sse2", __m128i,
+    _mm_set1_epi32, _mm_add_epi16, _mm_sub_epi16, _mm_slli_epi16,
+    _mm_add_epi32, _mm_srai_epi32, _mm_madd_epi16, _mm_packs_epi32,
+    _mm_unpacklo_epi16, _mm_unpackhi_epi16, _mm_unpacklo_epi32, _mm_unpackhi_epi32,
+    _mm_unpacklo_epi64, _mm_unpackhi_epi64
+);
+#[rustfmt::skip]
+transform!(
+    two, "avx2", __m256i,
+    _mm256_set1_epi32, _mm256_add_epi16, _mm256_sub_epi16, _mm256_slli_epi16,
+    _mm256_add_epi32, _mm256_srai_epi32, _mm256_madd_epi16, _mm256_packs_epi32,
+    _mm256_unpacklo_epi16, _mm256_unpackhi_epi16, _mm256_unpacklo_epi32, _mm256_unpackhi_epi32,
+    _mm256_unpacklo_epi64, _mm256_unpackhi_epi64
+);
+
 /// See [`forward`](super::super::fdct::forward), but with the coefficients row
 /// by row. The samples, less 128, must be from -158 to 158.
-///
-/// With that the sums of 16 bits do not overflow: the first pass gives at most
-/// 8 * 4 * 158 = 5056, and the second adds up at most four of these before it
-/// goes to 32 bits.
 #[inline]
 #[target_feature(enable = "sse2")]
 pub(in super::super) fn forward(samples: &[i16; 64]) -> [i16; 64] {
@@ -33,10 +169,13 @@ pub(in super::super) fn forward(samples: &[i16; 64]) -> [i16; 64] {
         // is read. It needs no alignment.
         *row = unsafe { _mm_loadu_si128(samples.as_ptr().cast()) };
     }
-    let rows = pass::<true, 11>(transpose(rows));
-    let rows = pass::<false, 15>(transpose(rows));
     let mut out = [0; 64];
-    for (out, row) in out.as_chunks_mut::<8>().0.iter_mut().zip(rows) {
+    for (out, row) in out
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(one::both_passes(rows))
+    {
         // SAFETY: the pointer is that of eight values of 16 bits borrowed for
         // writing, which is what is written. It needs no alignment.
         unsafe { _mm_storeu_si128(out.as_mut_ptr().cast(), row) };
@@ -44,100 +183,87 @@ pub(in super::super) fn forward(samples: &[i16; 64]) -> [i16; 64] {
     out
 }
 
+/// See [`forward_bytes`](super::super::fdct::forward_bytes), but for a block and
+/// the one on its right.
 #[inline]
-#[target_feature(enable = "sse2")]
-fn transpose(rows: [__m128i; 8]) -> [__m128i; 8] {
-    let [a, b, c, d, e, f, g, h] = rows;
-    let two = |a, b| (_mm_unpacklo_epi16(a, b), _mm_unpackhi_epi16(a, b));
-    let four = |a, b| (_mm_unpacklo_epi32(a, b), _mm_unpackhi_epi32(a, b));
-    let ((ab0, ab4), (cd0, cd4)) = (two(a, b), two(c, d));
-    let ((ef0, ef4), (gh0, gh4)) = (two(e, f), two(g, h));
-    let ((top0, top2), (top4, top6)) = (four(ab0, cd0), four(ab4, cd4));
-    let ((low0, low2), (low4, low6)) = (four(ef0, gh0), four(ef4, gh4));
+#[target_feature(enable = "avx2")]
+pub(in super::super) fn forward_two(
+    samples: &[u8],
+    line: usize,
+    or_white: bool,
+) -> [Option<[i16; 64]>; 2] {
+    assert!(line <= 1 << 17 && samples.len() >= 7 * line + 16);
+    let mut rows = [_mm_setzero_si128(); 8];
+    for (number, row) in rows.iter_mut().enumerate() {
+        // SAFETY: the row starts at 7 * line at the most, and `samples` has the
+        // 16 bytes from there that are read. They need no alignment.
+        *row = unsafe { _mm_loadu_si128(samples.as_ptr().add(number * line).cast()) };
+    }
+    let white = if or_white {
+        let [a, b, c, d, e, f, g, h] = rows;
+        let top = _mm_max_epu8(_mm_max_epu8(a, b), _mm_max_epu8(c, d));
+        let bottom = _mm_max_epu8(_mm_max_epu8(e, f), _mm_max_epu8(g, h));
+        let most = _mm_max_epu8(top, bottom);
+        _mm_movemask_epi8(_mm_cmpeq_epi8(most, _mm_set1_epi8(-1)))
+    } else {
+        0
+    };
+    let centre = _mm256_set1_epi16(128);
+    // Eight samples of each block in a half of its own.
+    let rows = rows.map(|row| _mm256_sub_epi16(_mm256_cvtepu8_epi16(row), centre));
+    let rows = two::both_passes(rows);
+
+    let mut blocks = [[0; 64]; 2];
+    let [left, right] = &mut blocks;
+    let blocks_of = left.as_chunks_mut::<8>().0.iter_mut();
+    let blocks_of = blocks_of.zip(right.as_chunks_mut::<8>().0);
+    for ((left, right), from) in blocks_of.zip(const { &places() }) {
+        let mut eight = _mm256_setzero_si256();
+        for (row, from) in rows.iter().zip(from) {
+            // The compiler leaves out the rows from which nothing comes.
+            if let Some(from) = from {
+                // SAFETY: the pointer is that of 16 bytes, which is what is read.
+                // It needs no alignment.
+                let from = unsafe { _mm_loadu_si128(from.as_ptr().cast()) };
+                let from = _mm256_broadcastsi128_si256(from);
+                eight = _mm256_or_si256(eight, _mm256_shuffle_epi8(*row, from));
+            }
+        }
+        // SAFETY: the pointers are those of eight values of 16 bits each,
+        // borrowed for writing, which is what is written. They need no alignment.
+        unsafe {
+            _mm_storeu_si128(left.as_mut_ptr().cast(), _mm256_castsi256_si128(eight));
+            _mm_storeu_si128(
+                right.as_mut_ptr().cast(),
+                _mm256_extracti128_si256::<1>(eight),
+            );
+        }
+    }
+    let [left, right] = blocks;
     [
-        _mm_unpacklo_epi64(top0, low0),
-        _mm_unpackhi_epi64(top0, low0),
-        _mm_unpacklo_epi64(top2, low2),
-        _mm_unpackhi_epi64(top2, low2),
-        _mm_unpacklo_epi64(top4, low4),
-        _mm_unpackhi_epi64(top4, low4),
-        _mm_unpacklo_epi64(top6, low6),
-        _mm_unpackhi_epi64(top6, low6),
+        (white & 0xFF == 0).then_some(left),
+        (white >> 8 == 0).then_some(right),
     ]
 }
 
-/// One pass of [`forward`](super::super::fdct::forward), with the constants of
-/// sums multiplied out. `BITS` of fraction are rounded away.
-#[inline]
-#[target_feature(enable = "sse2")]
-fn pass<const FIRST: bool, const BITS: i32>(d: [__m128i; 8]) -> [__m128i; 8] {
-    /// Two values and their factors, one after the other.
-    type Pairs = (__m128i, __m128i);
-
-    #[inline]
-    #[target_feature(enable = "sse2")]
-    fn pairs(a: __m128i, b: __m128i) -> Pairs {
-        (_mm_unpacklo_epi16(a, b), _mm_unpackhi_epi16(a, b))
+/// For each eight coefficients of the zigzag order, and each row that has some of
+/// them, where in the row their bytes are.
+const fn places() -> [[Option<[i8; 16]>; 8]; 8] {
+    let mut places = [[None; 8]; 8];
+    let mut at = 0;
+    while at < 64 {
+        let (row, column) = (ZIGZAG[at] / 8, ZIGZAG[at] % 8);
+        let entry = &mut places[at / 8][row as usize];
+        let mut bytes = match *entry {
+            Some(bytes) => bytes,
+            None => [-1; 16],
+        };
+        bytes[at % 8 * 2] = column as i8 * 2;
+        bytes[at % 8 * 2 + 1] = column as i8 * 2 + 1;
+        *entry = Some(bytes);
+        at += 1;
     }
-    /// The sums of each pair, multiplied by `x` and `y`.
-    #[inline]
-    #[target_feature(enable = "sse2")]
-    fn sums(pairs: Pairs, x: i16, y: i16) -> Pairs {
-        let factors = _mm_set1_epi32(i32::from(y) << 16 | i32::from(x) & 0xFFFF);
-        (
-            _mm_madd_epi16(pairs.0, factors),
-            _mm_madd_epi16(pairs.1, factors),
-        )
-    }
-    #[inline]
-    #[target_feature(enable = "sse2")]
-    fn rounded<const BITS: i32>(sums: Pairs) -> __m128i {
-        let half = _mm_set1_epi32(1 << (BITS - 1));
-        let low = _mm_srai_epi32::<BITS>(_mm_add_epi32(sums.0, half));
-        let high = _mm_srai_epi32::<BITS>(_mm_add_epi32(sums.1, half));
-        _mm_packs_epi32(low, high)
-    }
-
-    let (tmp0, tmp7) = (_mm_add_epi16(d[0], d[7]), _mm_sub_epi16(d[0], d[7]));
-    let (tmp1, tmp6) = (_mm_add_epi16(d[1], d[6]), _mm_sub_epi16(d[1], d[6]));
-    let (tmp2, tmp5) = (_mm_add_epi16(d[2], d[5]), _mm_sub_epi16(d[2], d[5]));
-    let (tmp3, tmp4) = (_mm_add_epi16(d[3], d[4]), _mm_sub_epi16(d[3], d[4]));
-
-    let (tmp10, tmp13) = (_mm_add_epi16(tmp0, tmp3), _mm_sub_epi16(tmp0, tmp3));
-    let (tmp11, tmp12) = (_mm_add_epi16(tmp1, tmp2), _mm_sub_epi16(tmp1, tmp2));
-    let (out0, out4) = if FIRST {
-        (
-            _mm_slli_epi16::<2>(_mm_add_epi16(tmp10, tmp11)),
-            _mm_slli_epi16::<2>(_mm_sub_epi16(tmp10, tmp11)),
-        )
-    } else {
-        let even = pairs(tmp10, tmp11);
-        (
-            rounded::<2>(sums(even, 1, 1)),
-            rounded::<2>(sums(even, 1, -1)),
-        )
-    };
-    let even = pairs(tmp13, tmp12);
-    let out2 = rounded::<BITS>(sums(even, 4433 + 6270, 4433));
-    let out6 = rounded::<BITS>(sums(even, 4433, 4433 - 15137));
-
-    let z = pairs(_mm_add_epi16(tmp4, tmp6), _mm_add_epi16(tmp5, tmp7));
-    let (z3, z4) = (sums(z, 9633 - 16069, 9633), sums(z, 9633, 9633 - 3196));
-    let (outer, inner) = (pairs(tmp4, tmp7), pairs(tmp5, tmp6));
-    let odd = |z: Pairs, pairs, x, y| {
-        let sums = sums(pairs, x, y);
-        rounded::<BITS>((_mm_add_epi32(z.0, sums.0), _mm_add_epi32(z.1, sums.1)))
-    };
-    [
-        out0,
-        odd(z4, outer, -7373, 12299 - 7373),
-        out2,
-        odd(z3, inner, -20995, 25172 - 20995),
-        out4,
-        odd(z4, inner, 16819 - 20995, -20995),
-        out6,
-        odd(z3, outer, 2446 - 7373, -7373),
-    ]
+    places
 }
 
 /// See [`ycbcr_row`](super::super::samples::ycbcr_row). Converts as many pixels

@@ -13,7 +13,8 @@
 //
 // Changed here: written in Rust, for 8-bit samples only. The two passes share
 // one function, and the coefficients come out in zigzag order. Where there are
-// vector instructions a kernel does the same.
+// vector instructions a kernel does the same, also from the bytes of a picture and
+// for two blocks at once.
 
 //! The accurate integer forward transform, "islow", after Loeffler, Ligtenberg
 //! and Moschytz.
@@ -175,6 +176,25 @@ mod tests {
             let is_white = samples.iter().any(|&sample| sample >= 127);
             let expected = (!is_white).then_some(coefficients);
             assert_eq!(forward_bytes(&rows, 11, true), expected);
+            #[cfg(target_arch = "x86_64")]
+            if kernels::has_avx2() {
+                // The block on the right is this one moved by three samples.
+                let mut wide = [7; 7 * 23 + 16];
+                for (at, sample) in wide.iter_mut().enumerate() {
+                    let (x, y) = (at % 23, at / 23);
+                    *sample = rows[y * 11 + if x < 8 { x } else { (x - 5) % 8 }];
+                }
+                let right = less_centre(&wide[8..], 23);
+                let is_white = right.contains(&127);
+                let right = portable(&right);
+                for or_white in [false, true] {
+                    // SAFETY: the CPU has AVX2.
+                    let two = unsafe { kernels::x86::forward_two(&wide, 23, or_white) };
+                    let left = forward_bytes(&rows, 11, or_white);
+                    let right = (!or_white || !is_white).then_some(right);
+                    assert_eq!(two, [left, right]);
+                }
+            }
         };
         for round in 0..20_000 {
             check(std::array::from_fn(|at| match round % 5 {
