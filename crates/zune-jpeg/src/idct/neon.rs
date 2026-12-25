@@ -57,7 +57,9 @@ unsafe fn condense_bottom_16(a: int32x4x2_t, b: int32x4x2_t) -> int16x8x2_t {
     unused_assignments,
     clippy::zero_prefixed_literal
 )]
-pub unsafe fn idct_neon(in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize) {
+pub unsafe fn idct_neon<T: crate::sample::Sample>(
+    in_vector: &mut [i32; 64], out_vector: &mut [T], stride: usize
+) {
     unsafe {
         let mut pos = 0;
 
@@ -103,15 +105,14 @@ pub unsafe fn idct_neon(in_vector: &mut [i32; 64], out_vector: &mut [i16], strid
 
             macro_rules! store {
                 ($pos:tt,$value:tt) => {
-                    let mut tmp = [0; 8];
+                    let mut tmp = [T::default(); 8];
 
                     // store
-                    vst1q_s16(
+                    T::st8(
                         out_vector
                             .get_mut($pos..$pos + 8)
                             .unwrap_or(&mut tmp)
-                            .as_mut_ptr()
-                            .cast(),
+                            .as_mut_ptr(),
                         $value,
                     );
                     $pos += stride;
@@ -209,28 +210,26 @@ pub unsafe fn idct_neon(in_vector: &mut [i32; 64], out_vector: &mut [i16], strid
             ($x:tt,$y:tt,$index:tt,$out:tt) => {
                 let a = condense_bottom_16($x, $y);
 
-                let mut tmp = [0;8];
+                let mut tmp = [T::default(); 8];
 
                 // Clamp the values after packing, we can clamp more values at once
                 let b = clamp256_neon(a);
 
                 // store first vector
-                vst1q_s16(
+                T::st8(
                     ($out)
                         .get_mut($index..$index + 8)
                         .unwrap_or(&mut tmp)
-                        .as_mut_ptr()
-                        .cast(),
+                        .as_mut_ptr(),
                     b.0,
                 );
                 $index += stride;
                 // second vector
-                vst1q_s16(
+                T::st8(
                     ($out)
                         .get_mut($index..$index + 8)
                         .unwrap_or(&mut tmp)
-                        .as_mut_ptr()
-                        .cast(),
+                        .as_mut_ptr(),
                     b.1,
                 );
                 $index += stride;
@@ -241,6 +240,106 @@ pub unsafe fn idct_neon(in_vector: &mut [i32; 64], out_vector: &mut [i16], strid
         permute_store!((row2.mm256), (row3.mm256), pos, out_vector);
         permute_store!((row4.mm256), (row5.mm256), pos, out_vector);
         permute_store!((row6.mm256), (row7.mm256), pos, out_vector);
+    }
+}
+
+/// Transpose four rows of four `i32`.
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn transpose4(
+    a: int32x4_t, b: int32x4_t, c: int32x4_t, d: int32x4_t
+) -> (int32x4_t, int32x4_t, int32x4_t, int32x4_t) {
+    let t0 = vtrn1q_s32(a, b);
+    let t1 = vtrn2q_s32(a, b);
+    let t2 = vtrn1q_s32(c, d);
+    let t3 = vtrn2q_s32(c, d);
+    let w = vreinterpretq_s64_s32;
+    let n = vreinterpretq_s32_s64;
+    (
+        n(vtrn1q_s64(w(t0), w(t2))),
+        n(vtrn1q_s64(w(t1), w(t3))),
+        n(vtrn2q_s64(w(t0), w(t2))),
+        n(vtrn2q_s64(w(t1), w(t3)))
+    )
+}
+
+/// `scalar::idct4x4` with vectors: the same wrapping integer steps, so the
+/// output is the same. Only the top-left 4x4 coefficients may be nonzero; the
+/// input is read, never written, so the zeros outside it stay.
+#[target_feature(enable = "neon")]
+#[allow(clippy::similar_names)]
+pub unsafe fn idct_neon_4x4<T: crate::sample::Sample>(
+    in_vector: &mut [i32; 64], out_vector: &mut [T], stride: usize
+) {
+    unsafe {
+        let r0 = vld1q_s32(in_vector.as_ptr());
+        let r1 = vld1q_s32(in_vector[8..].as_ptr());
+        let r2 = vld1q_s32(in_vector[16..].as_ptr());
+        let r3 = vld1q_s32(in_vector[24..].as_ptr());
+
+        // vertical pass, one lane per column
+        let i0 = vaddq_s32(vshlq_n_s32::<12>(r0), vdupq_n_s32(512));
+        let p1 = vmulq_n_s32(r2, 2217);
+        let p3 = vmulq_n_s32(r2, 5352);
+        let x0 = vaddq_s32(i0, p3);
+        let x1 = vaddq_s32(i0, p1);
+        let x2 = vsubq_s32(i0, p1);
+        let x3 = vsubq_s32(i0, p3);
+        let p5 = vmulq_n_s32(vaddq_s32(r3, r1), 4816);
+        let q1 = vmlaq_n_s32(p5, r1, -3685);
+        let q2 = vmlaq_n_s32(p5, r3, -10497);
+        let t3 = vmlaq_n_s32(p5, r1, 867);
+        let t2 = vmlaq_n_s32(p5, r3, -5945);
+        let t1 = vmlaq_n_s32(q2, r1, -1597);
+        let t0 = vmlaq_n_s32(q1, r3, -8034);
+        let o = [
+            vshrq_n_s32::<10>(vaddq_s32(x0, t3)),
+            vshrq_n_s32::<10>(vaddq_s32(x1, t2)),
+            vshrq_n_s32::<10>(vaddq_s32(x2, t1)),
+            vshrq_n_s32::<10>(vaddq_s32(x3, t0)),
+            vshrq_n_s32::<10>(vsubq_s32(x3, t0)),
+            vshrq_n_s32::<10>(vsubq_s32(x2, t1)),
+            vshrq_n_s32::<10>(vsubq_s32(x1, t2)),
+            vshrq_n_s32::<10>(vsubq_s32(x0, t3))
+        ];
+
+        let mut pos = 0;
+        for h in 0..2 {
+            // horizontal pass for four rows, one lane per row
+            let (c0, c1, c2, c3) = transpose4(o[4 * h], o[4 * h + 1], o[4 * h + 2], o[4 * h + 3]);
+            let e0 = vaddq_s32(vshlq_n_s32::<12>(c0), vdupq_n_s32(SCALE_BITS));
+            let e2 = vmulq_n_s32(c2, 2217);
+            let e3 = vmulq_n_s32(c2, 5352);
+            let x0 = vaddq_s32(e0, e3);
+            let x3 = vsubq_s32(e0, e3);
+            let x1 = vaddq_s32(e0, e2);
+            let x2 = vsubq_s32(e0, e2);
+            let p5 = vmulq_n_s32(vaddq_s32(c3, c1), 4816);
+            let q1 = vmlaq_n_s32(p5, c1, -3685);
+            let q2 = vmlaq_n_s32(p5, c3, -10497);
+            let t3 = vmlaq_n_s32(p5, c1, 867);
+            let t2 = vmlaq_n_s32(p5, c3, -5945);
+            let t1 = vmlaq_n_s32(q2, c1, -1597);
+            let t0 = vmlaq_n_s32(q1, c3, -8034);
+            let (a0, a1, a2, a3) = transpose4(
+                vshrq_n_s32::<17>(vaddq_s32(x0, t3)),
+                vshrq_n_s32::<17>(vaddq_s32(x1, t2)),
+                vshrq_n_s32::<17>(vaddq_s32(x2, t1)),
+                vshrq_n_s32::<17>(vaddq_s32(x3, t0))
+            );
+            let (b0, b1, b2, b3) = transpose4(
+                vshrq_n_s32::<17>(vsubq_s32(x3, t0)),
+                vshrq_n_s32::<17>(vsubq_s32(x2, t1)),
+                vshrq_n_s32::<17>(vsubq_s32(x1, t2)),
+                vshrq_n_s32::<17>(vsubq_s32(x0, t3))
+            );
+            for (lo, hi) in [(a0, b0), (a1, b1), (a2, b2), (a3, b3)] {
+                let row = clamp_neon(vcombine_s16(vqmovn_s32(lo), vqmovn_s32(hi)));
+                let mut tmp = [T::default(); 8];
+                T::st8(out_vector.get_mut(pos..pos + 8).unwrap_or(&mut tmp).as_mut_ptr(), row);
+                pos += stride;
+            }
+        }
     }
 }
 

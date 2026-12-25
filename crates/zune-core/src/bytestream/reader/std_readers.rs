@@ -97,6 +97,11 @@ impl<T: io::BufRead + io::Seek> ZByteReaderTrait for T {
     fn read_remaining(&mut self, sink: &mut Vec<u8>) -> Result<usize, ZByteIoError> {
         self.read_to_end(sink).map_err(ZByteIoError::from)
     }
+
+    #[inline(always)]
+    fn peek_window(&mut self) -> &[u8] {
+        self.fill_buf().unwrap_or(&[])
+    }
 }
 
 impl<T: AsRef<[u8]>> std::io::Read for ZCursor<T> {

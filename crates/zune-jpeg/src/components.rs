@@ -70,6 +70,12 @@ pub(crate) struct Components {
     /// current row, used to handle MCU boundaries again
     pub row: Vec<i16>,
     pub first_row_upsample_dest: Vec<i16>,
+    /// `u8` counterparts of `raw_coeff`, `row`, `row_up` and
+    /// `first_row_upsample_dest`, used instead of them by the fused row paths.
+    pub raw_u8: Vec<u8>,
+    pub row_u8: Vec<u8>,
+    pub row_up_u8: Vec<u8>,
+    pub first_u8: Vec<u8>,
     pub idct_pos: usize,
     pub x: usize,
     pub w2: usize,
@@ -169,6 +175,10 @@ impl Components {
             upsample_dest: vec![],
             row_up: vec![],
             row: vec![],
+            raw_u8: vec![],
+            row_u8: vec![],
+            row_up_u8: vec![],
+            first_u8: vec![],
             idct_pos: 0,
             x: 0,
             y: 0,
@@ -187,13 +197,31 @@ impl Components {
     ///
     /// # Requirements
     ///  - width stride of this element is set for the component.
-    pub fn setup_upsample_scanline(&mut self) {
-        self.row = vec![0; self.width_stride * self.vertical_sample];
-        self.row_up = vec![0; self.width_stride * self.vertical_sample];
-        self.first_row_upsample_dest =
-            vec![128; self.vertical_sample * self.width_stride * self.sample_ratio.sample()];
-        self.upsample_dest =
-            vec![0; self.width_stride * self.sample_ratio.sample() * self.fix_an_annoying_bug * 8];
+    pub fn setup_upsample_scanline(&mut self, vertically_sampled: bool) {
+        // The carried rows are read only when some component is V or HV
+        // sampled; a horizontal-only image never touches them.
+        if vertically_sampled {
+            self.row = vec![0; self.width_stride * self.vertical_sample];
+            self.row_up = vec![0; self.width_stride * self.vertical_sample];
+            self.first_row_upsample_dest =
+                vec![128; self.vertical_sample * self.width_stride * self.sample_ratio.sample()];
+        } else {
+            self.row = Vec::new();
+            self.row_up = Vec::new();
+            self.first_row_upsample_dest = Vec::new();
+        }
+        // Allocated on first use (`upsample_h_dest`): unsampled components
+        // and the fused colour paths never read it.
+        self.upsample_dest = Vec::new();
+    }
+    fn upsample_dest_len(&self) -> Vec<i16> {
+        vec![0; self.width_stride * self.sample_ratio.sample() * self.fix_an_annoying_bug * 8]
+    }
+    /// The H destination, allocated as `setup_upsample_scanline` used to.
+    pub(crate) fn upsample_h_dest(&mut self) {
+        if self.upsample_dest.is_empty() {
+            self.upsample_dest = self.upsample_dest_len();
+        }
     }
 }
 

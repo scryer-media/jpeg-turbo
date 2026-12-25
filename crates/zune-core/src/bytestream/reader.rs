@@ -164,6 +164,12 @@ impl<T: ZByteReaderTrait> ZReader<T> {
     pub fn consume(self) -> T {
         self.inner
     }
+    /// The bytes available from the current position without further I/O
+    /// (possibly empty). The position does not move.
+    #[inline(always)]
+    pub fn window(&mut self) -> &[u8] {
+        self.inner.peek_window()
+    }
     /// Skip ahead ignoring `num` bytes
     ///
     /// For more advanced seek methods see [Self::seek] that allows

@@ -22,8 +22,13 @@ use crate::errors::DecodeErrors;
 use crate::marker::Marker;
 use crate::mcu_prog::get_marker;
 use crate::misc::{calculate_padded_width, setup_component_params};
+use crate::sink::Sink;
 use crate::worker::{color_convert, upsample};
 use crate::JpegDecoder;
+
+/// A block whose position lies outside its component's sample buffer
+/// (sampling layouts the decoder does not lay out correctly).
+const BLOCK_OUTSIDE: DecodeErrors = DecodeErrors::FormatStatic("Block outside its component buffer");
 
 /// The size of a DC block for a MCU.
 
@@ -86,7 +91,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     )]
     #[inline(never)]
     pub(crate) fn decode_mcu_ycbcr_baseline(
-        &mut self, pixels: &mut [u8]
+        &mut self, pixels: &mut Sink<'_>
     ) -> Result<(), DecodeErrors> {
         setup_component_params(self)?;
 
@@ -107,7 +112,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             mcu_width = (self.info.width as usize + 7) / 8;
             mcu_height = (self.info.height as usize + 7) / 8;
         }
+        let luma_up = self.luma_needs_upsample();
         if self.is_interleaved
+            && !luma_up
             && self.input_colorspace.num_components() > 1
             && self.options.jpeg_get_out_colorspace().num_components() == 1
             && (self.info.sample_ratio == SampleRatios::V
@@ -131,18 +138,27 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
             self.reset_params();
 
-            mcu_width = ((self.info.width + 7) / 8) as usize;
-            mcu_height = ((self.info.height + 7) / 8) as usize;
+            mcu_width = usize::from(self.info.width).div_ceil(8);
+            mcu_height = usize::from(self.info.height).div_ceil(8);
         }
         let width = usize::from(self.info.width);
 
         let padded_width = calculate_padded_width(width, self.info.sample_ratio);
 
         let mut stream = BitStream::new();
+        stream.set_fast(self.options.use_unsafe());
         let mut tmp = [0_i32; DCT_BLOCK];
 
         let comp_len = self.components.len();
 
+        // Without every component in this scan, the colour pass runs from
+        // `finish_baseline_decoding`, which picks its own path.
+        self.fused = 0;
+        self.fused_u8 = false;
+        if usize::from(self.num_scans) == self.components.len() {
+            self.set_fused(width, padded_width, true);
+        }
+        let fused_u8 = self.fused_u8;
         for (pos, comp) in self.components.iter_mut().enumerate() {
             // Allocate only needed components.
             //
@@ -153,6 +169,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 pos
             ) == pos
                 || comp_len == 4
+                || luma_up
             // Special colorspace
             {
                 // allocate enough space to hold a whole MCU width
@@ -161,7 +178,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 let len = comp.width_stride * comp.vertical_sample * 8;
 
                 comp.needed = true;
-                comp.raw_coeff = vec![0; len];
+                if fused_u8 {
+                    comp.raw_u8 = vec![0; len];
+                } else {
+                    comp.raw_coeff = vec![0; len];
+                }
             } else {
                 comp.needed = false;
             }
@@ -185,10 +206,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         }
 
         let mut pixels_written = 0;
+        let mut grey_after_finish = false;
 
         let is_hv = usize::from(self.is_interleaved);
         let upsampler_scratch_size = is_hv * self.components.iter().map(|x| x.width_stride).max().unwrap_or(0) * 8;
-        let mut upsampler_scratch_space = vec![0; upsampler_scratch_size];
+        let mut upsampler_scratch_space = crate::worker::Scratch::new(upsampler_scratch_size);
 
         'sos: loop {
             trace!(
@@ -200,7 +222,14 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
             for i in 0..mcu_height {
                 if stream.overread_by > 0 {
-                    pixels.get_mut(pixels_written..).map(|v| v.fill(128));
+                    // A whole buffer is greyed now and the scan-by-scan path
+                    // below paints over it; rows wait for that path, then
+                    // the rows it did not reach are greyed.
+                    if all_components_in_first_scan || !pixels.is_rows() {
+                        pixels.fill_rest(pixels_written);
+                    } else {
+                        grey_after_finish = true;
+                    }
                     if self.options.strict_mode() {
                         return Err(DecodeErrors::FormatStatic("Premature end of buffer"));
                     };
@@ -249,7 +278,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 // process that width up until it's impossible. This is faster than allocation the
                 // full components, which we skipped earlier.
                 if all_components_in_first_scan {
-                    self.post_process(
+                    self.post_process_into(
                         pixels,
                         i,
                         mcu_height,
@@ -279,7 +308,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     }
                     McuContinuation::Terminate => {
                         warn!("Got terminate signal, will not process further");
-                        pixels.get_mut(pixels_written..).map(|v| v.fill(128));
+                        pixels.fill_rest(pixels_written);
                         return Ok(());
                     }
                 }
@@ -292,6 +321,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
         if !all_components_in_first_scan {
             self.finish_baseline_decoding(&progressive_mcus, mcu_width, pixels)?;
+            if grey_after_finish {
+                pixels.fill_rest(0);
+            }
         }
 
         // it may happen that some images don't have the whole buffer
@@ -325,18 +357,21 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     #[allow(clippy::too_many_lines)]
     #[allow(clippy::cast_sign_loss)]
     pub(crate) fn finish_baseline_decoding(
-        &mut self, block: &[Vec<i16>; MAX_COMPONENTS], _mcu_width: usize, pixels: &mut [u8]
+        &mut self, block: &[Vec<i16>; MAX_COMPONENTS], _mcu_width: usize, pixels: &mut Sink<'_>
     ) -> Result<(), DecodeErrors> {
         let mcu_height = self.mcu_y;
 
         // Size of our output image(width*height)
         let is_hv = usize::from(self.is_interleaved);
-        let upsampler_scratch_size = is_hv * self.components[0].width_stride;
+        // Sized from the widest component, as the first need not be the widest
+        // (e.g. 1x1, 2x2, 1x1); a 2x2 upsample of any narrower one fits.
+        let upsampler_scratch_size = is_hv * self.components.iter().map(|c| c.width_stride).max().unwrap_or(0);
         let width = usize::from(self.info.width);
         let padded_width = calculate_padded_width(width, self.info.sample_ratio);
 
-        let mut upsampler_scratch_space = vec![0; upsampler_scratch_size];
+        let mut upsampler_scratch_space = crate::worker::Scratch::new(upsampler_scratch_size);
 
+        let luma_up = self.luma_needs_upsample();
         for (pos, comp) in self.components.iter_mut().enumerate() {
             // Mark only needed components for computing output colors.
             if min(
@@ -345,6 +380,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             ) == pos
                 || self.input_colorspace == ColorSpace::YCCK
                 || self.input_colorspace == ColorSpace::CMYK
+                || luma_up
             {
                 comp.needed = true;
             } else {
@@ -352,6 +388,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             }
         }
 
+        self.set_fused(width, padded_width, false);
         let mut pixels_written = 0;
 
         // dequantize and idct have been performed, only color convert.
@@ -371,16 +408,22 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 //
                 // For interleaved images, this gives us the exact pixels comprising a whole MCU
                 // block
-                let step = block[position].len() / mcu_height;
+                // One MCU row of this component's plane. Taken from its
+                // geometry, not `block.len() / mcu_height`: Luma output can
+                // size `block` for a different row count.
+                let step = component.width_stride * component.vertical_sample * 8;
 
                 // where we will be reading our pixels from.
-                let slice = &block[position][i * step..][..step];
-                let temp_channel = &mut component.raw_coeff;
-                temp_channel[..step].copy_from_slice(slice);
+                let (Some(slice), Some(temp_channel)) =
+                    (block[position].get(i * step..(i + 1) * step), component.raw_coeff.get_mut(..step))
+                else {
+                    return Err(DecodeErrors::FormatStatic("Missing samples"));
+                };
+                temp_channel.copy_from_slice(slice);
             }
 
             // process that whole stripe of MCUs
-            self.post_process(
+            self.post_process_into(
                 pixels,
                 i,
                 mcu_height,
@@ -409,7 +452,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         //
         // We statically specialize on this to improve code generation of the common case a little
         // bit. We could also special case common sub-sampling cases but be mindful of code bloat.
-        if is_one_by_one {
+        let r = if is_one_by_one {
             self.inner_decode_mcu_width::<PROGRESSIVE, false>(
                 mcu_width,
                 mcu_height,
@@ -425,7 +468,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 stream,
                 progressive
             )
-        }
+        };
+        stream.fast_end(&mut self.stream);
+        r
     }
 
     // Inline-never ensures we do get this function optimize on its own, into two different
@@ -437,6 +482,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         &mut self, mcu_width: usize, mcu_height: usize, tmp: &mut [i32; 64],
         stream: &mut BitStream, progressive: &mut [Vec<i16>; 4]
     ) -> Result<McuContinuation, DecodeErrors> {
+        #[cfg(any(all(feature = "neon", target_arch = "aarch64"), all(feature = "x86", target_arch = "x86_64")))]
+        let (fused_u8, simd) = (self.fused_u8, self.simd);
         let z_order = self.z_order;
         let z_scans = &z_order[..usize::from(self.num_scans)];
 
@@ -447,29 +494,28 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         // coefficient data which was written into `tmp`.
         let mut clobber_more_than_4x4 = true;
 
-        // For non-interleaved scans (PROGRESSIVE=true), each scan contains a single component
-        // and we iterate over that component's actual data unit count, not the interleaved MCU
-        // width multiplied by sampling factor.
-        let mut scan_du_width = if PROGRESSIVE {
-            let k = z_scans[0];
-            let comp = &self.components[k];
-            // Calculate actual data units for this component: ceil(width / (8 * subsampling_ratio))
-            (self.info.width as usize * comp.horizontal_sample + self.h_max * 8 - 1)
-                / (self.h_max * 8)
+        // A scan of one component (PROGRESSIVE=true, scan-by-scan decoding) is not
+        // interleaved: its data units run in raster order over that component's own
+        // block grid, ceil(width * h / h_max / 8) by ceil(height * v / v_max / 8), so
+        // one MCU row of the frame holds `vertical_sample` rows of its blocks. A scan
+        // of several components is interleaved, with the frame's MCUs.
+        let single = PROGRESSIVE && z_scans.len() == 1;
+        let (scan_du_width, block_rows) = if single {
+            let comp = &self.components[z_scans[0]];
+            let across = (self.info.width as usize * comp.horizontal_sample + self.h_max * 8 - 1)
+                / (self.h_max * 8);
+            let down = (self.info.height as usize * comp.vertical_sample + self.v_max * 8 - 1)
+                / (self.v_max * 8);
+            let first = mcu_height * comp.vertical_sample;
+            (across, down.saturating_sub(first).min(comp.vertical_sample))
         } else {
-            mcu_width
+            (mcu_width, 1)
         };
-        // In malformed scans that list multiple components, clamp to the smallest row capacity
-        // to avoid writing past the row buffer.
-        if PROGRESSIVE && z_scans.len() > 1 {
-            let min_du = z_scans
-                .iter()
-                .map(|&k| self.components[k].width_stride / 8)
-                .min()
-                .unwrap_or(0);
-            scan_du_width = scan_du_width.min(min_du);
-        }
 
+        if !PROGRESSIVE {
+            stream.fast_begin(&mut self.stream);
+        }
+        'rows: for block_row in 0..block_rows {
         for j in 0..scan_du_width {
             // iterate over components
             for &k in z_scans {
@@ -482,11 +528,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
                 let dc_table = self.dc_huffman_tables[component.dc_huff_table % MAX_COMPONENTS]
                     .as_ref()
-                    .ok_or(DecodeErrors::FormatStatic("DC table not found"))?;
+                    .ok_or_else(|| DecodeErrors::FormatStatic("DC table not found"))?;
 
                 let ac_table = self.ac_huffman_tables[component.ac_huff_table % MAX_COMPONENTS]
                     .as_ref()
-                    .ok_or(DecodeErrors::FormatStatic("AC table not found"))?;
+                    .ok_or_else(|| DecodeErrors::FormatStatic("AC table not found"))?;
 
                 let qt_table = &component.quantization_table;
                 let channel = if PROGRESSIVE {
@@ -513,11 +559,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 // For PROGRESSIVE (non-interleaved), we iterate data units directly so
                 // h_samp/v_samp loops run exactly once.
                 let v_step =
-                    if SAMPLED && !PROGRESSIVE { 0..component.vertical_sample } else { 0..1 };
+                    if SAMPLED && !single { 0..component.vertical_sample } else { 0..1 };
 
                 for v_samp in v_step {
                     let h_step =
-                        if SAMPLED && !PROGRESSIVE { 0..component.horizontal_sample } else { 0..1 };
+                        if SAMPLED && !single { 0..component.horizontal_sample } else { 0..1 };
 
                     for h_samp in h_step {
                         let result = if component_samples_needed {
@@ -533,7 +579,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
                             tmp[..clobber_len].fill(0);
 
-                            stream.decode_mcu_block(
+                            stream.decode_mcu_block_any(
                                 &mut self.stream,
                                 dc_table,
                                 ac_table,
@@ -543,6 +589,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                             )
                         } else {
                             // We do not touch tmp so there is no need to reset it.
+                            stream.fast_end(&mut self.stream);
                             stream.discard_mcu_block(&mut self.stream, dc_table, ac_table)
                         };
 
@@ -569,9 +616,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                             // tmp was only written partially, note that len is in ZigZag order.
                             clobber_more_than_4x4 = len > 10;
 
-                            let idct_position = if PROGRESSIVE {
+                            let idct_position = if single {
                                 // For non-interleaved, j indexes data units directly
-                                j * 8
+                                component.width_stride * block_row * 8 + j * 8
                             } else {
                                 // derived from stb and rewritten for my tastes
                                 let c2 = v_samp * 8;
@@ -580,7 +627,27 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                 component.width_stride * c2 + c3
                             };
 
-                            let idct_pos = channel.get_mut(idct_position..).unwrap();
+                            #[cfg(any(all(feature = "neon", target_arch = "aarch64"), all(feature = "x86", target_arch = "x86_64")))]
+                            if !PROGRESSIVE && fused_u8 {
+                                let stride = component.width_stride;
+                                let out = match component.raw_u8.get_mut(idct_position..) {
+                                    Some(out) if len > 1 || out.len() >= 7 * stride + 8 => out,
+                                    _ => return Err(BLOCK_OUTSIDE)
+                                };
+                                if len <= 1 {
+                                    crate::idct::idct_1x1_any(tmp, out, stride);
+                                } else {
+                                    // SAFETY: `fused_u8` implies a supported `simd` tier.
+                                    unsafe { crate::idct::idct_u8(simd, len <= 10, tmp, out, stride) };
+                                }
+                                continue;
+                            }
+                            // A DC-only block must fit whole (the other transforms
+                            // drop rows past the end, as upstream's do).
+                            let idct_pos = match channel.get_mut(idct_position..) {
+                                Some(out) if len > 1 || out.len() >= 7 * component.width_stride + 8 => out,
+                                _ => return Err(BLOCK_OUTSIDE)
+                            };
 
                             if len <= 1 {
                                 (self.idct_1x1_func)(tmp, idct_pos, component.width_stride);
@@ -603,10 +670,29 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             }
 
             if stream.marker.is_some() && stream.bits_left == 0 {
-                break;
+                break 'rows;
+            }
+        }
+            // A lone component's grid can be narrower than the frame's MCU
+            // columns: repeat its edge into those columns, as the upsampler
+            // reads one sample past the edge (libjpeg repeats the edge too).
+            if single {
+                let k = z_scans[0];
+                let comp = &self.components[k];
+                let (stride, used) = (comp.width_stride, scan_du_width * 8);
+                let base = (mcu_height * comp.vertical_sample + block_row) * 8 * stride;
+                if comp.needed && used > 0 && used < stride {
+                    for r in 0..8 {
+                        if let Some(row) = progressive[k].get_mut(base + r * stride..base + (r + 1) * stride) {
+                            let edge = row[used - 1];
+                            row[used..].fill(edge);
+                        }
+                    }
+                }
             }
         }
 
+        stream.fast_end(&mut self.stream);
         self.check_stream_marker_after_mcu_width(stream)
     }
 
@@ -784,11 +870,237 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         }
         Ok(())
     }
+    /// The fused upsample-and-colour paths picked by `fused_kind`, over
+    /// `i16` or `u8` samples, with the vector tier `set_fused` picked.
+    #[cfg(any(all(feature = "neon", target_arch = "aarch64"), all(feature = "x86", target_arch = "x86_64")))]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn fused_rows<S: crate::sample::Sample>(
+        &mut self, pixels: &mut [u8], i: usize, mcu_height: usize, width: usize,
+        padded_width: usize, pixels_written: &mut usize,
+        per_row: Option<(&mut dyn FnMut(&[u8]), usize)>
+    ) -> Result<(), DecodeErrors> {
+        let out_colorspace_components = self.options.jpeg_get_out_colorspace().num_components();
+        let mut px = *pixels_written;
+        let comps = &mut self.components[..];
+        match self.fused {
+            1 => {
+                let row = crate::color_convert::h2v1_row_fn::<S>(self.simd, out_colorspace_components);
+                let nc = out_colorspace_components;
+                let cw = comps[1].width_stride;
+                let num_iters = 8 * self.coeff * self.v_max;
+                let (y_c, c) = comps.split_at_mut(1);
+                let (cb_c, cr_c) = c.split_at_mut(1);
+                let (y_raw, cb_raw, cr_raw) =
+                    (&*S::bufs(&mut y_c[0]).raw, &*S::bufs(&mut cb_c[0]).raw, &*S::bufs(&mut cr_c[0]).raw);
+                let mut dest = RowDest::new(pixels, width * nc, per_row);
+                for pos in 0..num_iters {
+                    if !dest.room(px) {
+                        break;
+                    }
+                    let y = y_raw.get(pos * padded_width..(pos + 1) * padded_width);
+                    let cb = cb_raw.get(pos * cw..(pos + 1) * cw);
+                    let cr = cr_raw.get(pos * cw..(pos + 1) * cw);
+                    let (Some(y), Some(cb), Some(cr)) = (y, cb, cr) else {
+                        return Err(DecodeErrors::FormatStatic("Missing samples"));
+                    };
+                    dest.write(&mut px, |output| {
+                        // SAFETY: fused_kind checked the tier is supported.
+                        unsafe { row(y, cb, cr, output, width) }
+                    });
+                }
+                *pixels_written = px;
+                return Ok(());
+            }
+            2 => {
+                // `upsample` and the colour pass over the HV destination rows,
+                // with each destination row computed as it is converted: chroma
+                // row `pos` gives output rows `2 pos` (against the row above) and
+                // `2 pos + 1` (against the row below); the last chroma row of a
+                // block row waits for the next block row, as there.
+                let row = crate::color_convert::h2v2_row_fn::<S>(self.simd, out_colorspace_components);
+                let cw = comps[1].width_stride;
+                let pw = padded_width;
+                let last_i = i == mcu_height.saturating_sub(1);
+                let (y_c, c) = comps.split_at_mut(1);
+                let (cb_c, cr_c) = c.split_at_mut(1);
+                let (y_c, cb_c, cr_c) =
+                    (S::bufs(&mut y_c[0]), S::bufs(&mut cb_c[0]), S::bufs(&mut cr_c[0]));
+                let mut dest = RowDest::new(pixels, width * out_colorspace_components, per_row);
+                let mut emit = |px: &mut usize, y: &[S], cb: (&[S], &[S]), cr: (&[S], &[S])| {
+                    if dest.room(*px) {
+                        dest.write(px, |out| {
+                            // SAFETY: fused_kind checked the tier is supported.
+                            unsafe { row(y, cb.0, cb.1, cr.0, cr.1, out, width) }
+                        });
+                    }
+                };
+                if i > 0 {
+                    // The previous block row's last chroma row, with this block
+                    // row's first as the row below.
+                    let yf = &y_c.first;
+                    let (cbr, crr) = (&cb_c.raw[0..cw], &cr_c.raw[0..cw]);
+                    emit(&mut px, &yf[..pw], (&cb_c.row[..], &cb_c.row_up[..]), (&cr_c.row[..], &cr_c.row_up[..]));
+                    emit(&mut px, &yf[pw..2 * pw], (&cb_c.row[..], cbr), (&cr_c.row[..], crr));
+                }
+                let size = 2 * pw;
+                let last_y = y_c.raw.rchunks_exact(size).next().unwrap();
+                y_c.first.copy_from_slice(last_y);
+                for pos in 0..8 {
+                    let cur = pos * cw..(pos + 1) * cw;
+                    let (up, down) = if i == 0 && pos == 0 {
+                        (cur.clone(), cw..2 * cw)
+                    } else if i > 0 && pos == 0 {
+                        (usize::MAX..0, cw..2 * cw)
+                    } else if last_i && pos == 7 {
+                        ((pos - 1) * cw..pos * cw, cur.clone())
+                    } else if pos > 0 && pos < 7 {
+                        ((pos - 1) * cw..pos * cw, (pos + 1) * cw..(pos + 2) * cw)
+                    } else {
+                        // Kept for the next block row.
+                        cb_c.row_up.copy_from_slice(&cb_c.raw[(pos - 1) * cw..pos * cw]);
+                        cb_c.row.copy_from_slice(&cb_c.raw[cur.clone()]);
+                        cr_c.row_up.copy_from_slice(&cr_c.raw[(pos - 1) * cw..pos * cw]);
+                        cr_c.row.copy_from_slice(&cr_c.raw[cur]);
+                        continue;
+                    };
+                    let (cbr, crr) = (&cb_c.raw, &cr_c.raw);
+                    let (cb_up, cr_up): (&[S], &[S]) = if up.start == usize::MAX {
+                        (&cb_c.row[..], &cr_c.row[..])
+                    } else {
+                        (&cbr[up.clone()], &crr[up])
+                    };
+                    let yr = &y_c.raw;
+                    emit(
+                        &mut px,
+                        &yr[2 * pos * pw..(2 * pos + 1) * pw],
+                        (&cbr[cur.clone()], cb_up),
+                        (&crr[cur.clone()], cr_up)
+                    );
+                    emit(
+                        &mut px,
+                        &yr[(2 * pos + 1) * pw..(2 * pos + 2) * pw],
+                        (&cbr[cur.clone()], &cbr[down.clone()]),
+                        (&crr[cur], &crr[down])
+                    );
+                }
+                *pixels_written = px;
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        Ok(())
+    }
+    /// Pick the fused row path for this decode once the needed components'
+    /// `raw_coeff` are allocated. With `as_u8`, the samples it reads are
+    /// kept as `u8` instead: the `i16` buffers are released and `u8` ones of
+    /// the same sample counts allocated.
+    pub(crate) fn set_fused(&mut self, width: usize, padded_width: usize, as_u8: bool) {
+        self.simd = self.simd_tier();
+        self.fused = self.fused_kind(width, padded_width);
+        self.fused_u8 = as_u8 && self.fused != 0;
+        if self.fused_u8 {
+            for c in &mut self.components {
+                // Release each `i16` buffer before its `u8` one is made.
+                let n = core::mem::take(&mut c.raw_coeff).len();
+                c.raw_u8 = vec![0; n];
+                let n = core::mem::take(&mut c.row).len();
+                c.row_u8 = vec![0; n];
+                let n = core::mem::take(&mut c.row_up).len();
+                c.row_up_u8 = vec![0; n];
+                let n = core::mem::take(&mut c.first_row_upsample_dest).len();
+                c.first_u8 = vec![128; n];
+            }
+        }
+    }
+    /// The vector tier this CPU and the options allow for the fused paths.
+    pub(crate) fn simd_tier(&self) -> u8 {
+        use crate::sample::simd;
+        #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+        if self.options.use_neon() {
+            return simd::NEON;
+        }
+        #[cfg(all(feature = "x86", target_arch = "x86_64"))]
+        {
+            if self.options.use_avx2() {
+                return simd::AVX2;
+            }
+            if self.options.use_sse41() {
+                return simd::SSE41;
+            }
+            if self.options.use_sse2() {
+                return simd::SSE2;
+            }
+        }
+        simd::NONE
+    }
+    /// Which fused upsample-and-colour path `post_process` takes:
+    /// 1 for h2v1, 2 for h2v2, 0 for the generic path. Those paths produce
+    /// one output row at a time, so a row sink needs only a one-row buffer.
+    #[allow(unused_variables)]
+    pub(crate) fn fused_kind(&self, width: usize, padded_width: usize) -> u8 {
+        #[cfg(any(all(feature = "neon", target_arch = "aarch64"), all(feature = "x86", target_arch = "x86_64")))]
+        {
+            let comps = &self.components[..];
+            let base = self.is_interleaved
+                && self.simd != crate::sample::simd::NONE
+                && self.input_colorspace == ColorSpace::YCbCr
+                && matches!(
+                    self.options.jpeg_get_out_colorspace(),
+                    ColorSpace::RGB | ColorSpace::RGBA
+                )
+                && comps.len() == 3
+                && width >= 16
+                && width <= padded_width;
+            if !base {
+                return 0;
+            }
+            let vertical = comps
+                .iter()
+                .any(|c| c.sample_ratio == SampleRatios::HV || c.sample_ratio == SampleRatios::V);
+            if !vertical
+                && comps[0].sample_ratio == SampleRatios::None
+                && comps[1].sample_ratio == SampleRatios::H
+                && comps[2].sample_ratio == SampleRatios::H
+                && comps[1].width_stride == comps[2].width_stride
+                && comps[1].width_stride >= 10
+                && padded_width == 2 * comps[1].width_stride
+            {
+                return 1;
+            }
+            if vertical
+                && self.coeff * self.v_max == 2
+                && comps[0].sample_ratio == SampleRatios::None
+                && comps[0].vertical_sample == 2
+                && comps[0].width_stride == padded_width
+                && comps[1..].iter().all(|c| {
+                    c.sample_ratio == SampleRatios::HV
+                        && c.vertical_sample == 1
+                        && c.width_stride == comps[1].width_stride
+                })
+                && comps[1].width_stride >= 16
+                && padded_width == 2 * comps[1].width_stride
+            {
+                return 2;
+            }
+        }
+        0
+    }
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     pub(crate) fn post_process(
         &mut self, pixels: &mut [u8], i: usize, mcu_height: usize, width: usize,
-        padded_width: usize, pixels_written: &mut usize, upsampler_scratch_space: &mut [i16]
+        padded_width: usize, pixels_written: &mut usize, upsampler_scratch_space: &mut crate::worker::Scratch,
+        per_row: Option<(&mut dyn FnMut(&[u8]), usize)>
     ) -> Result<(), DecodeErrors> {
+        #[cfg(any(all(feature = "neon", target_arch = "aarch64"), all(feature = "x86", target_arch = "x86_64")))]
+        if self.fused != 0 {
+            return if self.fused_u8 {
+                self.fused_rows::<u8>(pixels, i, mcu_height, width, padded_width, pixels_written, per_row)
+            } else {
+                self.fused_rows::<i16>(pixels, i, mcu_height, width, padded_width, pixels_written, per_row)
+            };
+        }
+        debug_assert!(per_row.is_none());
         let out_colorspace_components = self.options.jpeg_get_out_colorspace().num_components();
 
         let mut px = *pixels_written;
@@ -839,17 +1151,18 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 Ok(())
             };
 
+        let upsample_all =
+            self.is_interleaved && (self.options.jpeg_get_out_colorspace() != ColorSpace::Luma || self.luma_needs_upsample());
         let comps = &mut self.components[..];
 
-        if self.is_interleaved && self.options.jpeg_get_out_colorspace() != ColorSpace::Luma {
+        if upsample_all {
+            let scratch: &mut [i16] = if comps.iter().any(|c| c.sample_ratio == SampleRatios::HV) {
+                upsampler_scratch_space.get()
+            } else {
+                &mut []
+            };
             for comp in comps.iter_mut() {
-                upsample(
-                    comp,
-                    mcu_height,
-                    i,
-                    upsampler_scratch_space,
-                    is_vertically_sampled
-                )?;
+                upsample(comp, mcu_height, i, scratch, is_vertically_sampled)?;
             }
 
             if is_vertically_sampled {
@@ -954,4 +1267,40 @@ enum McuContinuation {
     /// The caller should parse it and scan for the next SOS.
     InterScanMarker(Marker),
     Terminate
+}
+
+
+/// Output for the fused row paths: the whole-image buffer, or a one-row
+/// buffer handed to the row callback as soon as each row is written.
+struct RowDest<'p, 'f> {
+    pixels: &'p mut [u8],
+    rb: usize,
+    per_row: Option<(&'f mut dyn FnMut(&[u8]), usize)>
+}
+
+impl<'p, 'f> RowDest<'p, 'f> {
+    fn new(pixels: &'p mut [u8], rb: usize, per_row: Option<(&'f mut dyn FnMut(&[u8]), usize)>) -> Self {
+        RowDest { pixels, rb, per_row }
+    }
+    /// Whether output row `px / rb` exists.
+    #[inline(always)]
+    fn room(&self, px: usize) -> bool {
+        match &self.per_row {
+            None => px + self.rb <= self.pixels.len(),
+            Some((_, cap)) => px < cap * self.rb && self.rb <= self.pixels.len()
+        }
+    }
+    /// Write the row at `px` (which `room` accepted) and advance.
+    #[inline(always)]
+    fn write(&mut self, px: &mut usize, w: impl FnOnce(&mut [u8])) {
+        match &mut self.per_row {
+            None => w(&mut self.pixels[*px..*px + self.rb]),
+            Some((f, _)) => {
+                let out = &mut self.pixels[..self.rb];
+                w(out);
+                f(out);
+            }
+        }
+        *px += self.rb;
+    }
 }

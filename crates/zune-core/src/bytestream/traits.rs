@@ -85,6 +85,12 @@ pub trait ZByteReaderTrait {
     /// - `Ok(usize)` The actual number of bytes added to the sink
     /// - `Err()` An error that occurred when reading bytes
     fn read_remaining(&mut self, sink: &mut alloc::vec::Vec<u8>) -> Result<usize, ZByteIoError>;
+    /// The bytes available from the current position without further I/O.
+    /// May be empty; it never advances the position.
+    #[inline(always)]
+    fn peek_window(&mut self) -> &[u8] {
+        &[]
+    }
 }
 
 /// The writer trait implemented for zune-image library of encoders

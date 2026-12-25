@@ -36,6 +36,7 @@ use crate::headers::parse_sos;
 use crate::marker::Marker;
 use crate::mcu::DCT_BLOCK;
 use crate::misc::{calculate_padded_width, setup_component_params};
+use crate::sink::Sink;
 
 impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// Decode a progressive image
@@ -49,11 +50,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     )]
     #[inline(never)]
     pub(crate) fn decode_mcu_ycbcr_progressive(
-        &mut self, pixels: &mut [u8]
+        &mut self, pixels: &mut Sink<'_>
     ) -> Result<(), DecodeErrors> {
         setup_component_params(self)?;
 
-        let mut mcu_height;
+        let mcu_height;
 
         // memory location for decoded pixels for components
         let mut block: [Vec<i16>; MAX_COMPONENTS] = [vec![], vec![], vec![], vec![]];
@@ -78,6 +79,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             mcu_height = (self.info.height as usize + 7) / 8;
         }
         if self.is_interleaved
+            && !self.luma_needs_upsample()
             && self.input_colorspace.num_components() > 1
             && self.options.jpeg_get_out_colorspace().num_components() == 1
             && (self.info.sample_ratio == SampleRatios::V
@@ -90,9 +92,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             // parses two rows per mcu width.
             //
             // set coeff to be 2 to ensure that we increment two rows
-            // for every mcu processed also
-            mcu_height *= self.v_max;
-            mcu_height /= self.h_max;
+            // for every mcu processed also. `block` holds whole planes, so
+            // its row count stays `mcu_y`: `finish_progressive_decoding`
+            // splits it by that count.
             self.coeff = 2;
         }
 
@@ -106,6 +108,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         }
 
         let mut stream = BitStream::new_progressive(self.succ_low, self.spec_start, self.spec_end);
+        stream.set_fast(self.options.use_unsafe());
 
         // there are multiple scans in the stream, this should resolve the first scan
         let result = self.parse_entropy_coded_data(&mut stream, &mut block);
@@ -221,7 +224,16 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     fn parse_entropy_coded_data(
         &mut self, stream: &mut BitStream, buffer: &mut [Vec<i16>; MAX_COMPONENTS]
     ) -> Result<(), DecodeErrors> {
+        let r = self.parse_entropy_coded_data_inner(stream, buffer);
+        stream.fast_end(&mut self.stream);
+        r
+    }
+
+    fn parse_entropy_coded_data_inner(
+        &mut self, stream: &mut BitStream, buffer: &mut [Vec<i16>; MAX_COMPONENTS]
+    ) -> Result<(), DecodeErrors> {
         self.reset_prog_params(stream);
+        let refine = self.spec_start != 0 && self.succ_high != 0;
 
         if usize::from(self.num_scans) > self.input_colorspace.num_components() {
             return Err(DecodeErrors::Format(format!(
@@ -252,19 +264,33 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             let mcu_width = (self.info.width as usize * component.horizontal_sample).div_ceil(self.h_max * 8);
             let mcu_height = (self.info.height as usize * component.vertical_sample).div_ceil(self.v_max * 8);
 
+            // A refine scan derives each block's nonzero map from its
+            // coefficients, one block row ahead of use.
+            let mut rowmap: Vec<u64> = if refine { vec![0; mcu_width] } else { Vec::new() };
             for i in 0..mcu_height {
+                if refine {
+                    let stride = self.components[k].width_stride / 8;
+                    for (j, m) in rowmap.iter_mut().enumerate() {
+                        let start = 64 * (j + i * stride);
+                        *m = match buffer[k].get(start..start + 64) {
+                            Some(b) => crate::bitstream::nz_from_block(b.try_into().unwrap()),
+                            None => 0
+                        };
+                    }
+                }
                 for j in 0..mcu_width {
                     if self.spec_start != 0 && self.succ_high == 0 && stream.eob_run > 0 {
                         // handle EOB runs here.
                         stream.eob_run -= 1;
                     } else {
+                        stream.fast_begin_prog(&mut self.stream, refine);
                         let start = 64 * (j + i * (self.components[k].width_stride / 8));
 
                         let data: &mut [i16; 64] = buffer
                             .get_mut(k)
                             .unwrap()
                             .get_mut(start..start + 64)
-                            .ok_or(DecodeErrors::FormatStatic("Slice to Small"))?
+                            .ok_or_else(|| DecodeErrors::FormatStatic("Slice to Small"))?
                             .try_into()
                             .unwrap();
 
@@ -273,11 +299,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                             let dc_table = self
                                 .dc_huffman_tables
                                 .get(pos)
-                                .ok_or(DecodeErrors::FormatStatic(
+                                .ok_or_else(|| DecodeErrors::FormatStatic(
                                     "No huffman table for DC component"
                                 ))?
                                 .as_ref()
-                                .ok_or(DecodeErrors::FormatStatic(
+                                .ok_or_else(|| DecodeErrors::FormatStatic(
                                     "Huffman table at index  {} not initialized"
                                 ))?;
 
@@ -285,7 +311,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
                             if self.succ_high == 0 {
                                 // first scan for this mcu
-                                stream.decode_prog_dc_first(
+                                stream.decode_prog_dc_first_any(
                                     &mut self.stream,
                                     dc_table,
                                     &mut data[0],
@@ -293,7 +319,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                 )?;
                             } else {
                                 // refining scans for this MCU
-                                stream.decode_prog_dc_refine(&mut self.stream, &mut data[0])?;
+                                stream.decode_prog_dc_refine_any(&mut self.stream, &mut data[0])?;
                             }
                         } else {
                             let pos = self.components[k].ac_huff_table;
@@ -315,10 +341,12 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                             if self.succ_high == 0 {
                                 debug_assert!(stream.eob_run == 0, "EOB run is not zero");
 
-                                stream.decode_mcu_ac_first(&mut self.stream, ac_table, data)?;
+                                stream.decode_mcu_ac_first_any(&mut self.stream, ac_table, data)?;
                             } else {
                                 // refinement scan
-                                stream.decode_mcu_ac_refine(&mut self.stream, ac_table, data)?;
+                                let mut unused = 0_u64;
+                                let nz = rowmap.get_mut(j).unwrap_or(&mut unused);
+                                stream.decode_mcu_ac_refine(&mut self.stream, ac_table, data, nz)?;
                             }
                             // Check for a marker.
                             // It can appear in stream CC https://github.com/etemesi254/zune-image/issues/300
@@ -377,6 +405,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             // the DC coefficients in the first scan for each component of a progressive frame.
             for i in 0..self.mcu_y {
                 for j in 0..self.mcu_x {
+                    stream.fast_begin_prog(&mut self.stream, false);
                     // process scan n elements in order
                     for k in 0..self.num_scans {
                         let n = self.z_order[k as usize];
@@ -384,9 +413,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         let huff_table = self
                             .dc_huffman_tables
                             .get(component.dc_huff_table)
-                            .ok_or(DecodeErrors::FormatStatic("No huffman table for component"))?
+                            .ok_or_else(|| DecodeErrors::FormatStatic("No huffman table for component"))?
                             .as_ref()
-                            .ok_or(DecodeErrors::FormatStatic(
+                            .ok_or_else(|| DecodeErrors::FormatStatic(
                                 "Huffman table at index not initialized"
                             ))?;
 
@@ -404,14 +433,14 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                 };
 
                                 if self.succ_high == 0 {
-                                    stream.decode_prog_dc_first(
+                                    stream.decode_prog_dc_first_any(
                                         &mut self.stream,
                                         huff_table,
                                         data,
                                         &mut component.dc_pred
                                     )?;
                                 } else {
-                                    stream.decode_prog_dc_refine(&mut self.stream, data)?;
+                                    stream.decode_prog_dc_refine_any(&mut self.stream, data)?;
                                 }
                             }
                         }
@@ -429,6 +458,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
     pub(crate) fn handle_rst_main(&mut self, stream: &mut BitStream) -> Result<(), DecodeErrors> {
         if self.todo == 0 {
+            stream.fast_end(&mut self.stream);
             stream.refill(&mut self.stream)?;
         }
 
@@ -471,7 +501,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     #[allow(clippy::too_many_lines)]
     #[allow(clippy::needless_range_loop, clippy::cast_sign_loss)]
     fn finish_progressive_decoding(
-        &mut self, block: &[Vec<i16>; MAX_COMPONENTS], pixels: &mut [u8]
+        &mut self, block: &[Vec<i16>; MAX_COMPONENTS], pixels: &mut Sink<'_>
     ) -> Result<(), DecodeErrors> {
         // This function is complicated because we need to replicate
         // the function in mcu.rs
@@ -502,13 +532,18 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
         // Size of our output image(width*height)
         let is_hv = usize::from(self.is_interleaved);
-        let upsampler_scratch_size = is_hv * self.components[0].width_stride;
+        // The widest component: the first need not be the full-size one
+        // (e.g. 1x1, 2x2, 1x1 sampling).
+        let upsampler_scratch_size = is_hv * self.components.iter().map(|c| c.width_stride).max().unwrap_or(0);
         let width = usize::from(self.info.width);
         let padded_width = calculate_padded_width(width, self.info.sample_ratio);
 
-        let mut upsampler_scratch_space = vec![0; upsampler_scratch_size];
+        let mut upsampler_scratch_space = crate::worker::Scratch::new(upsampler_scratch_size);
         let mut tmp = [0_i32; DCT_BLOCK];
 
+        self.set_fused(width, padded_width, true);
+        let (fused_u8, simd) = (self.fused_u8, self.simd);
+        let luma_up = self.luma_needs_upsample();
         for (pos, comp) in self.components.iter_mut().enumerate() {
             // Allocate only needed components.
             //
@@ -520,6 +555,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             ) == pos
                 || self.input_colorspace == ColorSpace::YCCK
                 || self.input_colorspace == ColorSpace::CMYK
+                || luma_up
             {
                 // allocate enough space to hold a whole MCU width
                 // this means we should take into account sampling ratios
@@ -527,7 +563,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 let len = comp.width_stride * comp.vertical_sample * 8;
 
                 comp.needed = true;
-                comp.raw_coeff = vec![0; len];
+                if fused_u8 {
+                    comp.raw_u8 = vec![0; len];
+                } else {
+                    comp.raw_coeff = vec![0; len];
+                }
             } else {
                 comp.needed = false;
             }
@@ -578,18 +618,48 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                 "Invalid slice , would panic, invalid image"
                             ));
                         };
-                        // dequantize
-                        for ((x, out), qt_val) in
-                            qt_slice.iter().zip(tmp.iter_mut()).zip(qt_table.iter())
-                        {
-                            *out = i32::from(*x) * qt_val;
+                        // The block's coefficients pick the transform: DC only,
+                        // top-left 4x4 (zigzag 0..=9), or full; each reads only
+                        // the coefficients it needs.
+                        let class = class_from_coeffs(qt_slice);
+                        let pos = component.idct_pos;
+                        component.idct_pos += 8;
+                        #[cfg(any(all(feature = "neon", target_arch = "aarch64"), all(feature = "x86", target_arch = "x86_64")))]
+                        if fused_u8 {
+                            let sl = &mut component.raw_u8[pos..];
+                            let stride = component.width_stride;
+                            if class == 0 {
+                                idct_dc_only(i32::from(qt_slice[0]).wrapping_mul(qt_table[0]), sl, stride);
+                            } else {
+                                dequant_class(class, qt_slice, qt_table, &mut tmp);
+                                // SAFETY: `fused_u8` implies a supported `simd` tier.
+                                unsafe { crate::idct::idct_u8(simd, class == 1, &mut tmp, sl, stride) };
+                            }
+                            continue;
                         }
                         // determine where to write.
-                        let sl = &mut temp_channel[component.idct_pos..];
+                        let sl = &mut temp_channel[pos..];
 
-                        component.idct_pos += 8;
-                        // tmp now contains a dequantized block so idct it
-                        (self.idct_func)(&mut tmp, sl, component.width_stride);
+                        if class == 0 {
+                            let dc = i32::from(qt_slice[0]).wrapping_mul(qt_table[0]);
+                            idct_dc_only(dc, sl, component.width_stride);
+                        } else if class == 1 {
+                            for r in 0..4 {
+                                for c in 0..4 {
+                                    tmp[r * 8 + c] = i32::from(qt_slice[r * 8 + c]) * qt_table[r * 8 + c];
+                                }
+                            }
+                            (self.idct_4x4_func)(&mut tmp, sl, component.width_stride);
+                        } else {
+                            // dequantize
+                            for ((x, out), qt_val) in
+                                qt_slice.iter().zip(tmp.iter_mut()).zip(qt_table.iter())
+                            {
+                                *out = i32::from(*x) * qt_val;
+                            }
+                            // tmp now contains a dequantized block so idct it
+                            (self.idct_func)(&mut tmp, sl, component.width_stride);
+                        }
                     }
                     // after every write of 8, skip 7 since idct write stride wise 8 times.
                     //
@@ -603,7 +673,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             }
 
             // process that width up until it's impossible
-            self.post_process(
+            self.post_process_into(
                 pixels,
                 i,
                 mcu_height,
@@ -744,5 +814,68 @@ mod tests{
         let mut decoder = JpegDecoder::new(data);
         decoder.decode().unwrap();
 
+    }
+}
+
+/// The transform of a block whose AC coefficients are all zero, as the full
+/// transforms compute it: `(dc + 4 + 1024) >> 3` clamped, on all 64 pixels.
+#[inline(always)]
+#[allow(clippy::cast_possible_truncation)]
+fn idct_dc_only<T: crate::sample::Sample>(dc: i32, out: &mut [T], stride: usize) {
+    let v = T::from_clamped((dc.wrapping_add(4).wrapping_add(1024) >> 3).clamp(0, 255) as i16);
+    let mut pos = 0;
+    for _ in 0..8 {
+        let mut tmp = [T::default(); 8];
+        out.get_mut(pos..pos + 8).unwrap_or(&mut tmp).fill(v);
+        pos += stride;
+    }
+}
+
+
+/// Transform class of a natural-order block from its coefficients: 0 when
+/// every AC coefficient is zero, 1 when all nonzero ones lie in the top-left
+/// 4x4, else 2.
+#[inline(always)]
+fn class_from_coeffs(q: &[i16]) -> u8 {
+    let q: &[i16; 64] = q.try_into().unwrap();
+    #[cfg(any(feature = "x86", feature = "neon"))]
+    let w = {
+        let p = q.as_ptr().cast::<u64>();
+        // SAFETY: 16 unaligned u64 reads inside the 128-byte block.
+        move |i: usize| unsafe { p.add(i).read_unaligned() }
+    };
+    #[cfg(not(any(feature = "x86", feature = "neon")))]
+    let w = |i: usize| {
+        let c = &q[4 * i..4 * i + 4];
+        u64::from_ne_bytes([
+            c[0].to_ne_bytes()[0], c[0].to_ne_bytes()[1], c[1].to_ne_bytes()[0], c[1].to_ne_bytes()[1],
+            c[2].to_ne_bytes()[0], c[2].to_ne_bytes()[1], c[3].to_ne_bytes()[0], c[3].to_ne_bytes()[1]
+        ])
+    };
+    let outside = w(1) | w(3) | w(5) | w(7) | (w(8) | w(9) | w(10) | w(11)) | (w(12) | w(13) | w(14) | w(15));
+    let inside = (w(0) & !0xFFFF_u64.to_le()) | w(2) | w(4) | w(6);
+    if outside != 0 {
+        2
+    } else if inside != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Dequantize what the transform of `class` reads into `tmp`.
+#[allow(dead_code)]
+#[inline(always)]
+fn dequant_class(class: u8, qt_slice: &[i16], qt_table: &[i32; 64], tmp: &mut [i32; 64]) {
+    if class == 1 {
+        for r in 0..4 {
+            for c in 0..4 {
+                tmp[r * 8 + c] = i32::from(qt_slice[r * 8 + c]) * qt_table[r * 8 + c];
+            }
+        }
+    } else if class == 2 {
+        for ((x, out), qt_val) in qt_slice.iter().zip(tmp.iter_mut()).zip(qt_table.iter()) {
+            *out = i32::from(*x) * qt_val;
+        }
     }
 }

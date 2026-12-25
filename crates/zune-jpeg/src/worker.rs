@@ -17,6 +17,25 @@ use crate::components::{Components, SampleRatios};
 use crate::decoder::{ColorConvert16Ptr, MAX_COMPONENTS};
 use crate::errors::DecodeErrors;
 
+/// Upsampler scratch, allocated at its full size the first time an HV
+/// component is upsampled. Only the HV upsampler reads it.
+pub(crate) struct Scratch {
+    buf: alloc::vec::Vec<i16>,
+    len: usize
+}
+
+impl Scratch {
+    pub(crate) fn new(len: usize) -> Scratch {
+        Scratch { buf: alloc::vec::Vec::new(), len }
+    }
+    pub(crate) fn get(&mut self) -> &mut [i16] {
+        if self.buf.len() != self.len {
+            self.buf = alloc::vec![0; self.len];
+        }
+        &mut self.buf
+    }
+}
+
 /// fast 0..255 * 0..255 => 0..255 rounded multiplication
 ///
 /// Borrowed from stb
@@ -241,8 +260,10 @@ fn color_convert_ycck_to_rgb<const NUM_COMPONENTS: usize>(
         color_convert_16,
         output
     );
+    // Rows are `width * NUM_COMPONENTS` bytes: RGBA keeps the opaque alpha
+    // the YCbCr conversion wrote.
     for (pix_w, m_w) in output
-        .chunks_exact_mut(width * 3)
+        .chunks_exact_mut(width * NUM_COMPONENTS)
         .zip(mcu_block[3].chunks_exact(padded_width))
     {
         for (pix, m) in pix_w.chunks_exact_mut(NUM_COMPONENTS).zip(m_w) {
@@ -266,7 +287,7 @@ fn color_convert_cymk_to_rgb<const NUM_COMPONENTS: usize>(
         .zip(mcu_block[3].chunks_exact(padded_width))
     {
         for ((((pix, c), m), y), k) in pix_w
-            .chunks_exact_mut(3)
+            .chunks_exact_mut(NUM_COMPONENTS)
             .zip(c_w)
             .zip(m_w)
             .zip(y_w)
@@ -280,6 +301,9 @@ fn color_convert_cymk_to_rgb<const NUM_COMPONENTS: usize>(
             pix[0] = blinn_8x8(c, k);
             pix[1] = blinn_8x8(m, k);
             pix[2] = blinn_8x8(y, k);
+            if NUM_COMPONENTS == 4 {
+                pix[3] = 255;
+            }
         }
     }
 }
@@ -378,6 +402,13 @@ pub(crate) fn upsample(
 ) -> Result<(), DecodeErrors> {
     match component.sample_ratio {
         SampleRatios::V | SampleRatios::HV => {
+            // The h+v upsamplers need two rows of scratch.
+            if component.sample_ratio == SampleRatios::HV
+                && upsampler_scratch_space.len() < 2 * component.width_stride
+            {
+                return Err(DecodeErrors::FormatStatic("Upsampler scratch too small for this sampling layout"));
+            }
+            component.upsample_h_dest();
             /*
             When upsampling vertically sampled images, we have a certain problem
             which is that we do not have all MCU's decoded, this usually sucks at boundaries
@@ -503,6 +534,7 @@ pub(crate) fn upsample(
             }
         }
         SampleRatios::H => {
+            component.upsample_h_dest();
             //assert_eq!(component.raw_coeff.len() * 2, component.upsample_dest.len());
             // Before it was an assert, but numerous and numerous and numerous
             // bug fixes and ad hoc solutions later, I have now just decided  to keep it as a resize
@@ -550,6 +582,7 @@ pub(crate) fn upsample(
             }
         }
         SampleRatios::Generic(h, v) => {
+            component.upsample_h_dest();
             let raw_coeff = &component.raw_coeff;
             let dest_coeff = &mut component.upsample_dest;
 

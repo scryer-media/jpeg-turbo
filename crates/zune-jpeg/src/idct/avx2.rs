@@ -68,7 +68,7 @@ macro_rules! permute_store {
         _mm_storeu_si128(
             ($out)
                 .get_mut($index..$index + 8)
-                .unwrap()
+                .unwrap_or(&mut tmp)
                 .as_mut_ptr()
                 .cast(),
             _mm256_extractf128_si256::<1>(c),
@@ -136,11 +136,12 @@ pub unsafe fn idct_avx2(
 
         macro_rules! store {
             ($pos:tt,$value:tt) => {
-                // store
+                // store; rows past the end are dropped, as the other transforms do
+                let mut tmp = [0; 8];
                 _mm_storeu_si128(
                     out_vector
                         .get_mut($pos..$pos + 8)
-                        .unwrap()
+                        .unwrap_or(&mut tmp)
                         .as_mut_ptr()
                         .cast(),
                     $value,

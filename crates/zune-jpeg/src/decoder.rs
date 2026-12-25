@@ -137,6 +137,12 @@ pub struct JpegDecoder<T> {
     /// **The callee must uphold a contract**. See [`choose_idct_4x4_func`].
     pub(crate) idct_4x4_func: IDCTPtr,
     pub(crate) idct_1x1_func: IDCTPtr,
+    /// Fused row path for this decode (see `fused_kind`): 0 none, 1 h2v1,
+    /// 2 h2v2; `fused_u8` when its samples are kept as `u8`.
+    pub(crate) fused: u8,
+    pub(crate) fused_u8: bool,
+    /// Vector tier of the fused paths (`sample::simd`), set with `fused`.
+    pub(crate) simd: u8,
     // Color convert function which acts on 16 YCbCr values
     pub(crate) color_convert_16: ColorConvert16Ptr,
     pub(crate) z_order:          [usize; MAX_COMPONENTS],
@@ -190,6 +196,9 @@ where
             idct_func:         choose_idct_func(&options),
             idct_4x4_func:     choose_idct_4x4_func(&options),
             idct_1x1_func:     choose_idct_1x1_func(&options),
+            fused:             0,
+            fused_u8:          false,
+            simd:              0,
             color_convert_16:  color_convert,
             input_colorspace:  ColorSpace::YCbCr,
             z_order:           [0; MAX_COMPONENTS],
@@ -837,12 +846,50 @@ where
         // ensure we don't touch anyone else's scratch space
         let out_len = core::cmp::min(out.len(), expected_size);
         let out = &mut out[0..out_len];
+        let fill = crate::sink::Fill::new(self.options.jpeg_get_out_colorspace());
+        let mut sink = crate::sink::Sink::Whole(crate::sink::WholeSink { buf: out, done: 0, fill });
 
         if self.is_progressive {
-            self.decode_mcu_ycbcr_progressive(out)
+            self.decode_mcu_ycbcr_progressive(&mut sink)?;
         } else {
-            self.decode_mcu_ycbcr_baseline(out)
+            self.decode_mcu_ycbcr_baseline(&mut sink)?;
         }
+        // Rows the stream did not reach (it ended, or a marker stopped it,
+        // before the last row) get the fill pixel, so `Ok` means every byte
+        // of the image was written.
+        sink.finish();
+        Ok(())
+    }
+
+    /// Decode, handing each output row (`width * components` bytes, top to
+    /// bottom) to `each_row` as soon as it is colour converted, instead of
+    /// writing a whole-image buffer. Baseline rows leave one MCU row after
+    /// it is entropy decoded; progressive rows leave after the last scan.
+    /// On `Ok` exactly `height` rows were delivered, with the same bytes
+    /// `decode_into` writes, including the fill rows (mid grey, opaque
+    /// alpha) of a stream that ends early.
+    pub fn decode_rows(&mut self, each_row: &mut dyn FnMut(&[u8])) -> Result<(), DecodeErrors> {
+        self.decode_headers_internal()?;
+        let (width, height) = self.dimensions().ok_or(DecodeErrors::FormatStatic("no frame"))?;
+        let colorspace = self.options.jpeg_get_out_colorspace();
+        let row_bytes = width * colorspace.num_components();
+        let mut sink = crate::sink::Sink::Rows(crate::sink::RowSink {
+            window: Vec::new(),
+            row_bytes,
+            rows_left: height,
+            fill: crate::sink::Fill::new(colorspace),
+            f: each_row
+        });
+        if self.is_progressive {
+            self.decode_mcu_ycbcr_progressive(&mut sink)?;
+        } else {
+            self.decode_mcu_ycbcr_baseline(&mut sink)?;
+        }
+        // Rows the stream did not reach (it ended, or a marker stopped it,
+        // before the last row) are handed over as fill rows, so `Ok` always
+        // means `height` rows.
+        sink.finish();
+        Ok(())
     }
 
     /// Read only headers from a jpeg image buffer
@@ -879,6 +926,20 @@ where
         JpegDecoder::default(options, buf)
     }
 
+    /// Luma output keeps only the first component, which can be copied out
+    /// as is when it has the frame's largest factors. When it is smaller
+    /// (e.g. 1x1, 2x2, 1x1) it is upsampled like colour output, so every
+    /// component is decoded.
+    pub(crate) fn luma_needs_upsample(&self) -> bool {
+        self.is_interleaved
+            && self.options.jpeg_get_out_colorspace() == ColorSpace::Luma
+            && self.components.len() > 1
+            && self
+                .components
+                .first()
+                .is_some_and(|c| c.horizontal_sample < self.h_max || c.vertical_sample < self.v_max)
+    }
+
     /// Set up-sampling routines in case an image is down sampled
     pub(crate) fn set_upsampling(&mut self) -> Result<(), DecodeErrors> {
         // no sampling, return early
@@ -913,8 +974,30 @@ where
                     generic_sampler()
                 }
             };
-            comp.setup_upsample_scanline();
             comp.up_sampler = samp_factor;
+        }
+        let vertically_sampled = self
+            .components
+            .iter()
+            .any(|c| c.sample_ratio == SampleRatios::HV || c.sample_ratio == SampleRatios::V);
+        // The generic sampler repeats rows, which does not line up with the
+        // row pairs the 2x vertical samplers produce: such a frame would
+        // decode to wrong colours, so it is refused instead. Luma output
+        // that copies the first component out as is upsamples nothing.
+        let upsamples = self.options.jpeg_get_out_colorspace() != ColorSpace::Luma || self.luma_needs_upsample();
+        if vertically_sampled
+            && upsamples
+            && self
+                .components
+                .iter()
+                .any(|c| matches!(c.sample_ratio, SampleRatios::Generic(..)))
+        {
+            return Err(DecodeErrors::FormatStatic(
+                "Unsupported mix of sampling factors"
+            ));
+        }
+        for comp in &mut self.components {
+            comp.setup_upsample_scanline(vertically_sampled);
         }
 
         return Ok(());
