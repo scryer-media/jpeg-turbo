@@ -15,7 +15,7 @@ use core::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
-use crate::unsafe_utils::{at, at_mut, load8, store16};
+use crate::unsafe_utils::{at, at_mut, load8, load8_samples, store16};
 
 /// Sixteen samples in 16-bit lanes.
 type Wide = [__m128i; 2];
@@ -109,12 +109,21 @@ fn load(samples: &[i16], start: usize) -> Wide {
     [load8(at(samples, start)), load8(at(samples, start + 8))]
 }
 
+#[inline]
+#[target_feature(enable = "sse2")]
+fn load_samples(samples: &[u8], start: usize) -> Wide {
+    [
+        load8_samples(at(samples, start)),
+        load8_samples(at(samples, start + 8)),
+    ]
+}
+
 /// `(3 * current + other + bias) >> 2` from sample `start` on.
 #[inline]
 #[target_feature(enable = "sse2")]
-fn blend(current: &[i16], other: &[i16], start: usize, bias: i16) -> Wide {
-    let current = load(current, start);
-    let other = load(other, start);
+fn blend(current: &[u8], other: &[u8], start: usize, bias: i16) -> Wide {
+    let current = load_samples(current, start);
+    let other = load_samples(other, start);
     core::array::from_fn(|half| {
         let three = _mm_add_epi16(current[half], _mm_add_epi16(current[half], current[half]));
         let sum = _mm_add_epi16(_mm_add_epi16(three, other[half]), _mm_set1_epi16(bias));
@@ -223,10 +232,10 @@ macro_rules! kernels {
         /// chroma, which is upsampled on the way.
         #[$feature]
         pub(crate) fn $pair<const CHANNELS: usize, const SWAP: bool>(
-            y_top: &[i16],
-            y_bottom: &[i16],
-            [cb, cb_near, cb_far]: [&[i16]; 3],
-            [cr, cr_near, cr_far]: [&[i16]; 3],
+            y_top: &[u8],
+            y_bottom: &[u8],
+            [cb, cb_near, cb_far]: [&[u8]; 3],
+            [cr, cr_near, cr_far]: [&[u8]; 3],
             top: &mut [u8],
             mut bottom: Option<&mut [u8]>,
             width: usize,
@@ -234,14 +243,14 @@ macro_rules! kernels {
             assert!(width >= 16);
             for start in sixteens(width) {
                 $sixteen::<CHANNELS, SWAP>(
-                    load(y_top, start),
+                    load_samples(y_top, start),
                     blend(cb, cb_near, start, 1),
                     blend(cr, cr_near, start, 1),
                     &mut top[start * CHANNELS..],
                 );
                 if let Some(bottom) = &mut bottom {
                     $sixteen::<CHANNELS, SWAP>(
-                        load(y_bottom, start),
+                        load_samples(y_bottom, start),
                         blend(cb, cb_far, start, 2),
                         blend(cr, cr_far, start, 2),
                         &mut bottom[start * CHANNELS..],
@@ -278,7 +287,7 @@ mod tests {
     use crate::color_convert::scalar::ycbcr_to_rgb_row_scalar;
     use crate::decoder::ColorConvert16Ptr;
 
-    type Pair = fn(&[i16], &[i16], [&[i16]; 3], [&[i16]; 3], &mut [u8], Option<&mut [u8]>, usize);
+    type Pair = crate::color_convert::PairFn;
 
     struct Kernels {
         name: &'static str,
@@ -378,6 +387,10 @@ mod tests {
         for kernels in kernels() {
             for width in 16..=80 {
                 let rows: Vec<_> = (1..=8).map(|seed| samples(seed, width)).collect();
+                let bytes_of: Vec<Vec<u8>> = rows
+                    .iter()
+                    .map(|row| row.iter().map(|&sample| sample as u8).collect())
+                    .collect();
                 let blend = |current: usize, other: usize, bias: i16| -> Vec<i16> {
                     (0..width)
                         .map(|x| (3 * rows[current][x] + rows[other][x] + bias) >> 2)
@@ -403,10 +416,10 @@ mod tests {
                     let mut top = vec![0xA5; bytes + 9];
                     let mut bottom = top.clone();
                     (kernels.pair)(
-                        &rows[0],
-                        &rows[1],
-                        [&rows[2], &rows[3], &rows[4]],
-                        [&rows[5], &rows[6], &rows[7]],
+                        &bytes_of[0],
+                        &bytes_of[1],
+                        [&bytes_of[2], &bytes_of[3], &bytes_of[4]],
+                        [&bytes_of[5], &bytes_of[6], &bytes_of[7]],
                         &mut top[..bytes],
                         both.then_some(&mut bottom[..bytes]),
                         width,

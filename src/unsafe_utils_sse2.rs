@@ -20,11 +20,28 @@ pub(crate) fn load8(from: &[i16; 8]) -> __m128i {
     unsafe { _mm_loadu_si128(from.as_ptr().cast()) }
 }
 
+/// Eight samples, each widened to 16 bits.
+#[inline]
+#[target_feature(enable = "sse2")]
+pub(crate) fn load8_samples(from: &[u8; 8]) -> __m128i {
+    // SAFETY: the array is the eight bytes read; the load needs no alignment.
+    let samples = unsafe { _mm_loadl_epi64(from.as_ptr().cast()) };
+    _mm_unpacklo_epi8(samples, _mm_setzero_si128())
+}
+
 #[inline]
 #[target_feature(enable = "sse2")]
 pub(crate) fn store8(to: &mut [i16; 8], value: __m128i) {
     // SAFETY: the array is the 16 bytes written; the store needs no alignment.
     unsafe { _mm_storeu_si128(to.as_mut_ptr().cast(), value) }
+}
+
+/// The low eight bytes of `value`.
+#[inline]
+#[target_feature(enable = "sse2")]
+pub(crate) fn store8_samples(to: &mut [u8; 8], value: __m128i) {
+    // SAFETY: the array is the eight bytes written; the store needs no alignment.
+    unsafe { _mm_storel_epi64(to.as_mut_ptr().cast(), value) }
 }
 
 #[inline]

@@ -78,7 +78,7 @@ unsafe fn transpose_and_store(
     v5: __m256i,
     v6: __m256i,
     v7: __m256i,
-    out_ptr: *mut i16,
+    out_ptr: *mut u8,
     stride: usize,
 ) {
     unsafe {
@@ -100,44 +100,37 @@ unsafe fn transpose_and_store(
         let x6 = _mm256_unpacklo_epi64(t5, t7);
         let x7 = _mm256_unpackhi_epi64(t5, t7);
 
-        let p04 = clamp_avx(_mm256_packs_epi32(x0, x4));
-        let p15 = clamp_avx(_mm256_packs_epi32(x1, x5));
-        let p26 = clamp_avx(_mm256_packs_epi32(x2, x6));
-        let p37 = clamp_avx(_mm256_packs_epi32(x3, x7));
+        let p04 = _mm256_packs_epi32(x0, x4);
+        let p15 = _mm256_packs_epi32(x1, x5);
+        let p26 = _mm256_packs_epi32(x2, x6);
+        let p37 = _mm256_packs_epi32(x3, x7);
 
-        _mm_storeu_si128(out_ptr.cast(), _mm256_castsi256_si128(p04));
-        _mm_storeu_si128(out_ptr.add(stride).cast(), _mm256_castsi256_si128(p15));
-        _mm_storeu_si128(out_ptr.add(2 * stride).cast(), _mm256_castsi256_si128(p26));
-        _mm_storeu_si128(out_ptr.add(3 * stride).cast(), _mm256_castsi256_si128(p37));
-        _mm_storeu_si128(
-            out_ptr.add(4 * stride).cast(),
-            _mm256_extracti128_si256::<1>(p04),
-        );
-        _mm_storeu_si128(
-            out_ptr.add(5 * stride).cast(),
-            _mm256_extracti128_si256::<1>(p15),
-        );
-        _mm_storeu_si128(
-            out_ptr.add(6 * stride).cast(),
-            _mm256_extracti128_si256::<1>(p26),
-        );
-        _mm_storeu_si128(
-            out_ptr.add(7 * stride).cast(),
-            _mm256_extracti128_si256::<1>(p37),
-        );
+        // Rows 0 and 1 in the low half and 4 and 5 in the high, as samples.
+        let p0145 = _mm256_packus_epi16(p04, p15);
+        let p2367 = _mm256_packus_epi16(p26, p37);
+        let p01 = _mm256_castsi256_si128(p0145);
+        let p23 = _mm256_castsi256_si128(p2367);
+        let p45 = _mm256_extracti128_si256::<1>(p0145);
+        let p67 = _mm256_extracti128_si256::<1>(p2367);
+
+        for (index, pair) in [p01, p23, p45, p67].into_iter().enumerate() {
+            let row = out_ptr.add(2 * index * stride);
+            _mm_storel_epi64(row.cast(), pair);
+            _mm_storeh_pd(row.add(stride).cast(), _mm_castsi128_pd(pair));
+        }
     }
 }
 
 #[target_feature(enable = "avx2")]
-pub unsafe fn idct_avx2_1x1(in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize) {
+pub unsafe fn idct_avx2_1x1(in_vector: &mut [i32; 64], out_vector: &mut [u8], stride: usize) {
     unsafe {
         assert!(stride >= 8 && stride <= out_vector.len().saturating_sub(8) / 7);
-        let coeff = ((in_vector[0].wrapping_add(1028)) >> 3).clamp(0, 255) as i16;
-        let idct_value = _mm_set1_epi16(coeff);
+        let coeff = ((in_vector[0].wrapping_add(1028)) >> 3).clamp(0, 255) as i8;
+        let idct_value = _mm_set1_epi8(coeff);
         let out_ptr = out_vector.as_mut_ptr();
         let mut pos = 0;
         for _ in 0..8 {
-            _mm_storeu_si128(out_ptr.add(pos).cast(), idct_value);
+            _mm_storel_epi64(out_ptr.add(pos).cast(), idct_value);
             pos += stride;
         }
     }
@@ -152,7 +145,7 @@ pub unsafe fn idct_avx2_1x1(in_vector: &mut [i32; 64], out_vector: &mut [i16], s
     unused_assignments,
     clippy::zero_prefixed_literal
 )]
-pub unsafe fn idct_avx2(in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize) {
+pub unsafe fn idct_avx2(in_vector: &mut [i32; 64], out_vector: &mut [u8], stride: usize) {
     unsafe {
         assert!(stride >= 8 && stride <= out_vector.len().saturating_sub(8) / 7);
         let out_ptr = out_vector.as_mut_ptr();
@@ -178,10 +171,10 @@ pub unsafe fn idct_avx2(in_vector: &mut [i32; 64], out_vector: &mut [i16], strid
         bitmap = _mm256_or_si256(bitmap, rw8);
 
         if _mm256_testz_si256(bitmap, bitmap) == 1 {
-            let coeff = ((in_vector[0].wrapping_add(1028)) >> 3).clamp(0, 255) as i16;
-            let idct_value = _mm_set1_epi16(coeff);
+            let coeff = ((in_vector[0].wrapping_add(1028)) >> 3).clamp(0, 255) as i8;
+            let idct_value = _mm_set1_epi8(coeff);
             for _ in 0..8 {
-                _mm_storeu_si128(out_ptr.add(pos).cast(), idct_value);
+                _mm_storel_epi64(out_ptr.add(pos).cast(), idct_value);
                 pos += stride;
             }
             return;
@@ -192,7 +185,7 @@ pub unsafe fn idct_avx2(in_vector: &mut [i32; 64], out_vector: &mut [i16], strid
 }
 
 #[target_feature(enable = "avx2")]
-pub unsafe fn idct_avx2_nonzero(in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize) {
+pub unsafe fn idct_avx2_nonzero(in_vector: &mut [i32; 64], out_vector: &mut [u8], stride: usize) {
     unsafe {
         assert!(stride >= 8 && stride <= out_vector.len().saturating_sub(8) / 7);
         let out_ptr = out_vector.as_mut_ptr();
@@ -220,7 +213,7 @@ unsafe fn idct_avx2_core(
     rw5: __m256i,
     rw6: __m256i,
     rw7: __m256i,
-    out_ptr: *mut i16,
+    out_ptr: *mut u8,
     stride: usize,
 ) {
     unsafe {
@@ -361,7 +354,7 @@ unsafe fn idct_avx2_core(
     unused_assignments,
     clippy::zero_prefixed_literal
 )]
-pub unsafe fn idct_avx2_4x4(in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize) {
+pub unsafe fn idct_avx2_4x4(in_vector: &mut [i32; 64], out_vector: &mut [u8], stride: usize) {
     unsafe {
         assert!(stride >= 8 && stride <= out_vector.len().saturating_sub(8) / 7);
         let out_ptr = out_vector.as_mut_ptr();
@@ -480,15 +473,4 @@ pub unsafe fn idct_avx2_4x4(in_vector: &mut [i32; 64], out_vector: &mut [i16], s
             row7.mm256, out_ptr, stride,
         );
     }
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-unsafe fn clamp_avx(reg: __m256i) -> __m256i {
-    let min_s = _mm256_set1_epi16(0);
-    let max_s = _mm256_set1_epi16(255);
-
-    let max_v = _mm256_max_epi16(reg, min_s); //max(a,0)
-    let min_v = _mm256_min_epi16(max_v, max_s); //min(max(a,0),255)
-    min_v
 }

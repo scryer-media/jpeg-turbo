@@ -192,7 +192,6 @@ mod tests {
 
         use crate::JpegDecoder;
         use crate::components::SampleRatios;
-        use crate::worker::upsample;
 
         for (jpeg, vertical) in [
             (
@@ -227,17 +226,11 @@ mod tests {
                         continue;
                     }
                     assert_eq!(component.sample_ratio, SampleRatios::Generic(2, vertical));
-                    component.width_stride = 8;
-                    component.raw_coeff = (0_i16..64).collect();
-                    component.setup_upsample_scanline().unwrap();
-                    upsample(component, 1, 0, &mut [], false).unwrap();
-                    for y in 0..8 * vertical {
-                        for x in 0..16 {
-                            assert_eq!(
-                                component.upsample_dest[y * 16 + x],
-                                component.raw_coeff[(y / vertical) * 8 + x / 2]
-                            );
-                        }
+                    let row: Vec<i16> = (0..8).collect();
+                    let mut upsampled = [0; 16];
+                    (component.up_sampler)(&row, &[], &[], &mut [], &mut upsampled);
+                    for (x, sample) in upsampled.iter().enumerate() {
+                        assert_eq!(*sample, row[x / 2]);
                     }
                 }
             }

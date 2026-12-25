@@ -15,7 +15,7 @@
 //! path uses for that MCU row.
 //!
 //! The stream is decoded twice; in exchange the coefficient memory is about a
-//! thirteenth of the planes plus one MCU row.
+//! thirteenth of the planes, or one MCU row where that is more.
 
 use core::cmp::min;
 use core::mem::size_of;
@@ -37,6 +37,8 @@ use crate::mcu_prog::progressive_coefficient_count;
 const MAP_BYTES: usize = size_of::<u64>() + size_of::<i16>();
 /// Bytes a block takes with its coefficients.
 const BLOCK_BYTES: usize = DCT_BLOCK * size_of::<i16>() + size_of::<u64>();
+
+const NO_ROOM: &str = "Could not allocate the coefficients of a band";
 
 /// A scan's decoding state: where its next band starts.
 #[derive(Clone)]
@@ -105,7 +107,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         let h_max = self.components.iter().map(|c| sampling(c).0).max()?;
         let v_max = self.components.iter().map(|c| sampling(c).1).max()?;
         let (w, h) = (usize::from(self.info.width), usize::from(self.info.height));
-        let (mut planes, mut bands) = (0_usize, 0_usize);
+        let (mut planes, mut one, mut two) = (0_usize, 0_usize, 0_usize);
         for c in &self.components {
             let (hs, vs) = sampling(c);
             let blocks_wide = mcu_width.checked_mul(hs)?;
@@ -118,17 +120,19 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             let row = blocks_wide.checked_mul(vs)?;
             let all = row.checked_mul(mcu_height)?;
             planes = planes.checked_add(all.checked_mul(BLOCK_BYTES)?)?;
-            bands = bands
-                .checked_add(all.checked_mul(MAP_BYTES)?)?
+            one = one.checked_add(all.checked_mul(MAP_BYTES)?)?;
+            // Smoothing keeps the DC coefficients.
+            two = two
+                .checked_add(all.checked_mul(size_of::<i16>())?)?
                 .checked_add(row.checked_mul(BLOCK_BYTES)?)?;
         }
         // A cursor and at most four tables a scan; at most `max_scans + 1`
         // scans are read.
-        let per_scan = size_of::<ScanCursor>() + 4 * size_of::<HuffmanTable>();
+        let per_scan = size_of::<ScanCursor>() + 4 * HuffmanTable::PROGRESSIVE_BYTES;
         let scans = self.options.jpeg_get_max_scans().saturating_add(1);
         Some(CoefficientMemory {
             planes,
-            bands: bands.saturating_add(scans.saturating_mul(per_scan)),
+            bands: one.max(two).saturating_add(scans.saturating_mul(per_scan)),
         })
     }
 
@@ -187,12 +191,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         mcu_width: usize,
         mcu_height: usize,
     ) -> Result<(), DecodeErrors> {
-        const NO_ROOM: &str = "Could not allocate the coefficient map";
         #[cfg(test)]
         {
             self.band_used = true;
         }
-        let mut bands = Box::<Bands>::default();
         for (index, component) in self.components.iter().enumerate().take(MAX_COMPONENTS) {
             let (hs, vs) = (component.horizontal_sample, component.vertical_sample);
             let blocks = progressive_coefficient_count(mcu_width, mcu_height, hs, vs)? / DCT_BLOCK;
@@ -201,13 +203,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             map.map_only = true;
             try_resize_preserving(&mut map.values, blocks, 0, NO_ROOM)?;
             try_resize_preserving(&mut map.nonzero, blocks, 0, NO_ROOM)?;
-
-            let row = &mut bands.row[index];
-            let blocks = mcu_width * hs * vs;
-            try_resize_preserving(&mut row.values, blocks * DCT_BLOCK, 0, NO_ROOM)?;
-            try_resize_preserving(&mut row.nonzero, blocks, 0, NO_ROOM)?;
         }
-        self.bands = Some(bands);
+        self.bands = Some(Box::default());
         Ok(())
     }
 
@@ -287,7 +284,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         )
     }
 
-    /// Between the passes: free what only pass one needs.
+    /// Between the passes: free what only pass one needs, and make room for
+    /// the coefficients of one MCU row.
     pub(crate) fn begin_band_output(
         &mut self,
         block: &mut [ProgressiveCoefficients; MAX_COMPONENTS],
@@ -306,6 +304,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         end.tables = self.entropy_tables.clone();
         if let Some(bands) = &mut self.bands {
             bands.end = Some(end);
+            for (component, row) in self.components.iter().zip(&mut bands.row) {
+                let blocks = component.width_stride / 8 * component.vertical_sample;
+                try_resize_preserving(&mut row.values, blocks * DCT_BLOCK, 0, NO_ROOM)?;
+                try_resize_preserving(&mut row.nonzero, blocks, 0, NO_ROOM)?;
+            }
         }
         Ok(())
     }

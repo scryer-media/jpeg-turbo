@@ -10,11 +10,11 @@ every architecture included. "Blocks" are `unsafe {` and "functions" are
 
 | Where | Blocks | Functions |
 | --- | --: | --: |
-| AVX2 kernels (`idct/avx2.rs`, `color_convert/avx.rs`, `upsampler/avx2.rs`, `unsafe_utils_avx2.rs`) | 59 | 24 |
-| SSE2 and SSE4.1 kernels (`idct/sse2.rs`, `color_convert/sse.rs`, `upsampler/sse2.rs`, `unsafe_utils_sse2.rs`) | 13 | 0 |
-| AArch64 kernels (`idct/{neon,neon_islow}.rs`, `color_convert/{neon64,neon_ycc}.rs`, `upsampler/neon.rs`, `unsafe_utils_neon.rs`) | 59 | 42 |
+| AVX2 kernels (`idct/avx2.rs`, `color_convert/avx.rs`, `upsampler/avx2.rs`, `unsafe_utils_avx2.rs`) | 60 | 24 |
+| SSE2 and SSE4.1 kernels (`idct/sse2.rs`, `color_convert/sse.rs`, `upsampler/sse2.rs`, `unsafe_utils_sse2.rs`) | 15 | 0 |
+| AArch64 kernels (`idct/{neon,neon_islow}.rs`, `color_convert/{neon64,neon_ycc}.rs`, `upsampler/neon.rs`, `unsafe_utils_neon.rs`) | 58 | 41 |
 | Choice of a kernel (`idct.rs`, `color_convert.rs`, `upsampler.rs`, `mcu.rs`) | 76 | 0 |
-| **All** | **207** | **66** |
+| **All** | **209** | **65** |
 
 ## What kinds, and what checks each
 
@@ -23,7 +23,7 @@ that has its features, and loads and stores through pointers. A kernel is
 reached through `DecoderOptions::use_avx2`, `use_sse41`, `use_sse2` and
 `use_neon`, which ask the CPU, and checks the lengths of its slices before it
 makes a pointer from them. The SSE kernels load and store through arrays of the
-size of a register, so the compiler checks the lengths, and only the four
+size of a register, so the compiler checks the lengths, and only the six
 functions in `unsafe_utils_sse2.rs` make a pointer.
 
 - Tests give the kernels and the portable code the same input and compare.

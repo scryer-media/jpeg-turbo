@@ -277,6 +277,36 @@ pub fn choose_ycbcr_to_rgb_convert_func(
     }
 }
 
+/// Converts two rows of pixels that share a row of chroma, which it upsamples
+/// on the way: takes the two rows of luma, the row of each chroma component
+/// with the rows above and below it, and the rows to write, the second only
+/// if there is room for it, of so many pixels.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64"))]
+pub(crate) type PairFn =
+    fn(&[u8], &[u8], [&[u8]; 3], [&[u8]; 3], &mut [u8], Option<&mut [u8]>, usize);
+
+/// As [`ycbcr_h1v2_pair`] for chroma of half the width too (4:2:0), in rows of
+/// at least 32 pixels and a multiple of 16.
+///
+/// To be called only where `DecoderOptions::use_neon` holds.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn ycbcr_h2v2_pair<const CHANNELS: usize, const SWAP: bool>(
+    y_top: &[u8],
+    y_bottom: &[u8],
+    [cb, cb_near, cb_far]: [&[u8]; 3],
+    [cr, cr_near, cr_far]: [&[u8]; 3],
+    top: &mut [u8],
+    bottom: Option<&mut [u8]>,
+    width: usize,
+) {
+    // SAFETY: the CPU has NEON; the kernel checks the lengths itself.
+    unsafe {
+        neon64::ycbcr_h2v2_pair_neon::<CHANNELS, SWAP>(
+            y_top, y_bottom, cb, cb_near, cb_far, cr, cr_near, cr_far, top, bottom, width,
+        );
+    }
+}
+
 /// Converts two rows of at least sixteen pixels that share a row of chroma
 /// (4:4:0), which is upsampled on the way: `cb_in` and `cr_in` with the row
 /// above them for the first, and with the row below for the second.
@@ -284,10 +314,10 @@ pub fn choose_ycbcr_to_rgb_convert_func(
 /// To be called only where `DecoderOptions::use_neon` or `use_sse2` holds.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64"))]
 pub(crate) fn ycbcr_h1v2_pair<const CHANNELS: usize, const SWAP: bool>(
-    y_top: &[i16],
-    y_bottom: &[i16],
-    [cb, cb_near, cb_far]: [&[i16]; 3],
-    [cr, cr_near, cr_far]: [&[i16]; 3],
+    y_top: &[u8],
+    y_bottom: &[u8],
+    [cb, cb_near, cb_far]: [&[u8]; 3],
+    [cr, cr_near, cr_far]: [&[u8]; 3],
     top: &mut [u8],
     bottom: Option<&mut [u8]>,
     width: usize,
@@ -700,6 +730,7 @@ mod tests {
         }
 
         // Verify fused h1v2 (4:4:0) and h2v2 (4:2:0) kernels against scalar upsample + convert.
+        let bytes = |row: &[i16]| -> Vec<u8> { row.iter().map(|&s| s as u8).collect() };
         for width in [32usize, 48, 64] {
             let yt: Vec<i16> = (0..width).map(|i| ((i * 13 + 3) % 256) as i16).collect();
             let yb: Vec<i16> = (0..width).map(|i| ((i * 19 + 7) % 256) as i16).collect();
@@ -727,14 +758,14 @@ mod tests {
             // lengths itself.
             unsafe {
                 ycbcr_h1v2_pair_neon::<4, true>(
-                    &yt,
-                    &yb,
-                    &cbi,
-                    &cbn,
-                    &cbf,
-                    &cri,
-                    &crn,
-                    &crf,
+                    &bytes(&yt),
+                    &bytes(&yb),
+                    &bytes(&cbi),
+                    &bytes(&cbn),
+                    &bytes(&cbf),
+                    &bytes(&cri),
+                    &bytes(&crn),
+                    &bytes(&crf),
                     &mut got0,
                     Some(&mut got1),
                     width,
@@ -756,14 +787,14 @@ mod tests {
             // lengths itself.
             unsafe {
                 ycbcr_h2v2_pair_neon::<4, true>(
-                    &yt,
-                    &yb,
-                    &cbi[..cw],
-                    &cbn[..cw],
-                    &cbf[..cw],
-                    &cri[..cw],
-                    &crn[..cw],
-                    &crf[..cw],
+                    &bytes(&yt),
+                    &bytes(&yb),
+                    &bytes(&cbi)[..cw],
+                    &bytes(&cbn)[..cw],
+                    &bytes(&cbf)[..cw],
+                    &bytes(&cri)[..cw],
+                    &bytes(&crn)[..cw],
+                    &bytes(&crf)[..cw],
                     &mut got0,
                     Some(&mut got1),
                     width,
@@ -856,6 +887,7 @@ mod tests {
             (state >> 24) as i16
         };
 
+        let bytes = |row: &[i16]| -> Vec<u8> { row.iter().map(|&s| s as u8).collect() };
         for width in [16, 17, 24, 31, 32, 33, 47, 48, 49, 64, 73] {
             let y_top: Vec<i16> = (0..width).map(|_| next_sample()).collect();
             let y_bot: Vec<i16> = (0..width).map(|_| next_sample()).collect();
@@ -916,53 +948,53 @@ mod tests {
                     unsafe {
                         match format {
                             ColorSpace::BGRA => ycbcr_h1v2_pair_avx2::<4, true>(
-                                &y_top,
-                                &y_bot,
-                                &cb_in,
-                                &cb_near,
-                                &cb_far,
-                                &cr_in,
-                                &cr_near,
-                                &cr_far,
+                                &bytes(&y_top),
+                                &bytes(&y_bot),
+                                &bytes(&cb_in),
+                                &bytes(&cb_near),
+                                &bytes(&cb_far),
+                                &bytes(&cr_in),
+                                &bytes(&cr_near),
+                                &bytes(&cr_far),
                                 &mut act_top[..width * channels],
                                 bot_arg,
                                 width,
                             ),
                             ColorSpace::RGBA => ycbcr_h1v2_pair_avx2::<4, false>(
-                                &y_top,
-                                &y_bot,
-                                &cb_in,
-                                &cb_near,
-                                &cb_far,
-                                &cr_in,
-                                &cr_near,
-                                &cr_far,
+                                &bytes(&y_top),
+                                &bytes(&y_bot),
+                                &bytes(&cb_in),
+                                &bytes(&cb_near),
+                                &bytes(&cb_far),
+                                &bytes(&cr_in),
+                                &bytes(&cr_near),
+                                &bytes(&cr_far),
                                 &mut act_top[..width * channels],
                                 bot_arg,
                                 width,
                             ),
                             ColorSpace::BGR => ycbcr_h1v2_pair_avx2::<3, true>(
-                                &y_top,
-                                &y_bot,
-                                &cb_in,
-                                &cb_near,
-                                &cb_far,
-                                &cr_in,
-                                &cr_near,
-                                &cr_far,
+                                &bytes(&y_top),
+                                &bytes(&y_bot),
+                                &bytes(&cb_in),
+                                &bytes(&cb_near),
+                                &bytes(&cb_far),
+                                &bytes(&cr_in),
+                                &bytes(&cr_near),
+                                &bytes(&cr_far),
                                 &mut act_top[..width * channels],
                                 bot_arg,
                                 width,
                             ),
                             ColorSpace::RGB => ycbcr_h1v2_pair_avx2::<3, false>(
-                                &y_top,
-                                &y_bot,
-                                &cb_in,
-                                &cb_near,
-                                &cb_far,
-                                &cr_in,
-                                &cr_near,
-                                &cr_far,
+                                &bytes(&y_top),
+                                &bytes(&y_bot),
+                                &bytes(&cb_in),
+                                &bytes(&cb_near),
+                                &bytes(&cb_far),
+                                &bytes(&cr_in),
+                                &bytes(&cr_near),
+                                &bytes(&cr_far),
                                 &mut act_top[..width * channels],
                                 bot_arg,
                                 width,

@@ -31,16 +31,16 @@ pub struct HuffmanTable {
     /// top  bits above HUFF_LOOKAHEAD contain the code length.
     ///
     /// Lower (8) bits contain the symbol in order of increasing code length.
-    pub(crate) lookup: [i32; 1 << HUFF_LOOKAHEAD],
+    pub(crate) lookup: [u16; 1 << HUFF_LOOKAHEAD],
 
-    /// What the next `STEP_LOOKAHEAD` bits hold. In a table for DC
-    /// coefficients, only the first step. A progressive image does without:
-    /// one table a scan is kept to decode it in bands.
+    /// What the next `STEP_LOOKAHEAD` bits of AC coefficients hold. A
+    /// progressive image does without: one table a scan is kept to decode it
+    /// in bands.
     pub(crate) steps: Option<Box<[Steps; 1 << STEP_LOOKAHEAD]>>,
 
     /// A table which can be used to decode small AC coefficients and
-    /// do an equivalent of receive_extend
-    pub(crate) ac_lookup: Option<[i16; 1 << HUFF_LOOKAHEAD]>,
+    /// do an equivalent of receive_extend. A table for DC coefficients has none.
+    pub(crate) ac_lookup: Option<Box<[i16; 1 << HUFF_LOOKAHEAD]>>,
 
     /// Directly represent contents of a JPEG DHT marker
     ///
@@ -55,7 +55,7 @@ pub const STEP_LOOKAHEAD: u8 = 11;
 
 /// A code and the length of the value after it.
 ///
-/// Bits 0 to 5 hold the length of both, 8 to 11 the number of zeros before the
+/// Bits 0 to 4 hold the length of both, 8 to 11 the number of zeros before the
 /// coefficient, 16 to 19 the length of the value, and 24 to 28 the length of
 /// the code, which is zero if the bits start with no code that is known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,7 +82,7 @@ impl Step {
     /// The bits that the code and the value take.
     #[inline(always)]
     pub(crate) const fn length(self) -> u32 {
-        self.0 & 63
+        self.0 & 31
     }
 
     #[inline(always)]
@@ -112,28 +112,29 @@ impl Step {
 ///
 /// Where not even one symbol with its value fits, or the first has a run and no
 /// value, [`single`](Self::single) gives the step to take alone.
-/// Otherwise the fields are, from the lowest bit up: 6 bits for the length of
-/// all, a flag for the end of the block, a flag that is clear; 8 for the lowest
-/// number of places that must be left in the block; 8 for the number of places
-/// taken; 8 for that of the first coefficient; 8 for that of the second; 8 and
-/// 16 for the values of the second and of the first. With one coefficient both
-/// are that one, and with none both are a zero in the next place.
+/// Otherwise the fields are, from the lowest bit up: 4 bits for the length of
+/// all; a flag for the end of the block; a flag that is clear; 6 bits for the
+/// number of places taken, of which the last is that of the second
+/// coefficient; 4 for the place of the first coefficient; 8 for the value of
+/// the second and 8 for that of the first. With one coefficient both are that
+/// one, and with none both are a zero in the next place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Steps(u64);
+pub(crate) struct Steps(u32);
 
 impl Steps {
-    const END: u64 = 1 << 6;
-    const SINGLE: u64 = 1 << 7;
+    const END: u32 = 1 << 4;
+    /// A bit that no [`Step`] has set.
+    const SINGLE: u32 = 1 << 5;
     const UNKNOWN: Self = Self::alone(Step::UNKNOWN);
 
     const fn alone(step: Step) -> Self {
-        Self((step.0 as u64) << 32 | Self::SINGLE)
+        Self(step.0 | Self::SINGLE)
     }
 
     /// The step to take where the others do not hold.
     #[inline(always)]
     pub(crate) const fn single(self) -> Step {
-        Step((self.0 >> 32) as u32)
+        Step(self.0 & !Self::SINGLE)
     }
 
     #[inline(always)]
@@ -143,7 +144,7 @@ impl Steps {
 
     #[inline(always)]
     pub(crate) const fn length(self) -> u32 {
-        (self.0 & 63) as u32
+        self.0 & 15
     }
 
     #[inline(always)]
@@ -152,65 +153,56 @@ impl Steps {
     }
 
     #[inline(always)]
-    pub(crate) const fn places_needed(self) -> usize {
-        (self.0 >> 8 & 0xFF) as usize
-    }
-
-    #[inline(always)]
     pub(crate) const fn places(self) -> usize {
-        (self.0 >> 16 & 0xFF) as usize
+        (self.0 >> 6 & 63) as usize
     }
 
     #[inline(always)]
     pub(crate) const fn first(self) -> (usize, i32) {
-        (
-            (self.0 >> 24 & 0xFF) as usize,
-            (self.0.cast_signed() >> 48) as i32,
-        )
+        ((self.0 >> 12 & 15) as usize, self.0.cast_signed() >> 24)
     }
 
     #[inline(always)]
     pub(crate) const fn second(self) -> (usize, i32) {
-        ((self.0 >> 32 & 0xFF) as usize, (self.0 >> 40) as i8 as i32)
+        (self.places().saturating_sub(1), (self.0 >> 16) as i8 as i32)
     }
 
-    /// The steps that `index`, the next bits, holds, where `single` gives the
-    /// first step for each index.
-    fn from_bits(index: usize, single: &[Self]) -> Self {
+    /// The steps that `index`, the next bits, holds.
+    fn from_bits(index: usize, table: &HuffmanTable) -> Self {
         let lookahead = u32::from(STEP_LOOKAHEAD);
         let bits = (index as u64) << (64 - lookahead);
-        let alone = single[index];
-        let step = alone.single();
-        if !step.is_known() || step.length() > lookahead {
-            return alone;
-        }
-        if step.size() == 0 && step.run() != 0 {
-            // Sixteen zeros, or a symbol that ends the block without a meaning.
-            return alone;
+        // The step after `length` bits, if its code lies in the index.
+        let step_after = |length: u32| {
+            let step = table.step(bits << length);
+            (step.is_known() && length + step.length() - step.size() <= lookahead).then_some(step)
+        };
+        let Some(step) = step_after(0) else {
+            return Self::UNKNOWN;
+        };
+        if step.length() > lookahead || (step.size() == 0 && step.run() != 0) {
+            // The value reaches past the index; or it is sixteen zeros, or a
+            // symbol that ends the block without a meaning.
+            return Self::alone(step);
         }
         if step.size() == 0 {
-            return Self(u64::from(step.length()) | Self::END | 1 << 8);
+            return Self(step.length() | Self::END);
         }
         let mut length = step.length();
-        let first = (step.run() as u64, step.value(bits));
+        let first = (step.run() as u32, step.value(bits));
         if i8::try_from(first.1).is_err() {
             // It may have to stand in for the second as well.
-            return alone;
+            return Self::alone(step);
         }
-        let mut second = first;
+        let mut second = first.1;
         let mut places = first.0 + 1;
-        // The step after `length` bits, if it lies in the index.
-        let step_after = |length: u32| {
-            let step = single[(index << length) & (single.len() - 1)].single();
-            (step.is_known() && length + step.length() <= lookahead).then_some(step)
-        };
         if let Some(step) = step_after(length)
+            && length + step.length() <= lookahead
             && step.size() != 0
             && let value = step.value(bits << length)
             && i8::try_from(value).is_ok()
         {
-            second = (places + step.run() as u64, value);
-            places = second.0 + 1;
+            second = value;
+            places += step.run() as u32 + 1;
             length += step.length();
         }
         let mut end = 0;
@@ -218,23 +210,25 @@ impl Steps {
             && step.size() == 0
             && step.run() == 0
         {
-            end = 1;
+            end = Self::END;
             length += step.length();
         }
         Self(
-            u64::from(length)
-                | end * Self::END
-                | (places + end) << 8
-                | places << 16
-                | first.0 << 24
-                | second.0 << 32
-                | u64::from(second.1 as u8) << 40
-                | u64::from(first.1 as u16) << 48,
+            length
+                | end
+                | places << 6
+                | first.0 << 12
+                | u32::from(second as u8) << 16
+                | u32::from(first.1 as u8) << 24,
         )
     }
 }
 
 impl HuffmanTable {
+    /// The most a table of a progressive image takes.
+    pub(crate) const PROGRESSIVE_BYTES: usize =
+        size_of::<Self>() + size_of::<[i16; 1 << HUFF_LOOKAHEAD]>();
+
     pub fn new(
         codes: &[u8; 17],
         values: [u8; 256],
@@ -251,7 +245,7 @@ impl HuffmanTable {
         is_progressive: bool,
         dc_symbol_limit: u8,
     ) -> Result<HuffmanTable, DecodeErrors> {
-        let too_long_code = (i32::from(HUFF_LOOKAHEAD) + 1) << HUFF_LOOKAHEAD;
+        let too_long_code = (u16::from(HUFF_LOOKAHEAD) + 1) << HUFF_LOOKAHEAD;
         let mut p = HuffmanTable {
             maxcode: [0; 18],
             offset: [0; 18],
@@ -277,6 +271,17 @@ impl HuffmanTable {
         let mut buf = [0; 256];
         buf[..values.len()].copy_from_slice(values);
         HuffmanTable::new(codes, buf, is_dc, is_progressive)
+    }
+
+    /// The step that `bits` start with.
+    #[inline(always)]
+    pub(crate) fn step(&self, bits: u64) -> Step {
+        let entry = self.lookup[(bits >> (64 - HUFF_LOOKAHEAD)) as usize];
+        let length = (entry >> HUFF_LOOKAHEAD) as u8;
+        if length > HUFF_LOOKAHEAD {
+            return self.first_step(bits);
+        }
+        Step::new(length, entry as u8)
     }
 
     /// The step that `bits` start with, found by its canonical code.
@@ -396,32 +401,19 @@ impl HuffmanTable {
 
                 for _ in 0..1 << (HUFF_LOOKAHEAD - l) {
                     self.lookup[look_bits] =
-                        (i32::from(l) << HUFF_LOOKAHEAD) | i32::from(self.values[p]);
+                        (u16::from(l) << HUFF_LOOKAHEAD) | u16::from(self.values[p]);
                     look_bits += 1;
                 }
 
                 p += 1;
             }
         }
-        if !is_progressive {
-            let mut single = Box::new([Steps::UNKNOWN; 1 << STEP_LOOKAHEAD]);
-            p = 0;
-            for l in 1..=STEP_LOOKAHEAD {
-                for _ in 0..bits[usize::from(l)] {
-                    let first = (huff_code[p] as usize) << (STEP_LOOKAHEAD - l);
-                    let last = first + (1 << (STEP_LOOKAHEAD - l));
-                    single[first..last].fill(Steps::alone(Step::new(l, self.values[p])));
-                    p += 1;
-                }
+        if !is_progressive && !is_dc {
+            let mut steps = Box::new([Steps::UNKNOWN; 1 << STEP_LOOKAHEAD]);
+            for (index, steps) in steps.iter_mut().enumerate() {
+                *steps = Steps::from_bits(index, self);
             }
-            if !is_dc {
-                let mut steps = single.clone();
-                for (index, steps) in steps.iter_mut().enumerate() {
-                    *steps = Steps::from_bits(index, &single[..]);
-                }
-                single = steps;
-            }
-            self.steps = Some(single);
+            self.steps = Some(steps);
         }
         // build an ac table that does an equivalent of decode and receive_extend
         if !is_dc {
@@ -444,7 +436,7 @@ impl HuffmanTable {
 
             // build a table that decodes both magnitude and value of small ACs in
             // one go.
-            let mut fast_ac = [0; 1 << HUFF_LOOKAHEAD];
+            let mut fast_ac = Box::new([0; 1 << HUFF_LOOKAHEAD]);
 
             for i in 0..(1 << HUFF_LOOKAHEAD) {
                 let fast_v = fast[i];
@@ -540,7 +532,6 @@ mod tests {
                 assert_eq!(length, steps.length());
                 assert_eq!(ended, steps.ends_block());
                 assert_eq!(places, steps.places());
-                assert_eq!(places + usize::from(ended), steps.places_needed());
                 if let (Some(first), Some(last)) = (expected.first(), expected.last()) {
                     assert_eq!((steps.first(), steps.second()), (*first, *last));
                 }

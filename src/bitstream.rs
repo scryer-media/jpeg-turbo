@@ -379,7 +379,7 @@ impl BitStream {
                 pos += 1;
                 last_nz = pos;
             } else {
-                symbol = ac_table.lookup[symbol as usize];
+                symbol = i32::from(ac_table.lookup[symbol as usize]);
                 decode_huff!(self, symbol, ac_table);
 
                 r = symbol >> 4;
@@ -449,7 +449,7 @@ impl BitStream {
         }
         // look a head HUFF_LOOKAHEAD bits into the bitstream
         symbol = self.peek_bits::<HUFF_LOOKAHEAD>();
-        symbol = dc_table.lookup[symbol as usize];
+        symbol = i32::from(dc_table.lookup[symbol as usize]);
 
         decode_huff!(self, symbol, dc_table);
 
@@ -480,7 +480,7 @@ impl BitStream {
         }
         // look a head HUFF_LOOKAHEAD bits into the bitstream
         symbol = self.peek_bits::<HUFF_LOOKAHEAD>();
-        symbol = dc_table.lookup[symbol as usize];
+        symbol = i32::from(dc_table.lookup[symbol as usize]);
 
         decode_huff!(self, symbol, dc_table);
 
@@ -628,11 +628,11 @@ impl BitStream {
         if self.bits_left < 8 {
             self.refill_progressive_dc(reader)?;
         }
-        let mut entry = table.lookup[self.peek_bits::<HUFF_LOOKAHEAD>() as usize];
+        let mut entry = i32::from(table.lookup[self.peek_bits::<HUFF_LOOKAHEAD>() as usize]);
         let mut length = entry >> HUFF_LOOKAHEAD;
         if length > 8 && self.bits_left < HUFF_LOOKAHEAD {
             self.refill_progressive_dc(reader)?;
-            entry = table.lookup[self.peek_bits::<HUFF_LOOKAHEAD>() as usize];
+            entry = i32::from(table.lookup[self.peek_bits::<HUFF_LOOKAHEAD>() as usize]);
             length = entry >> HUFF_LOOKAHEAD;
         }
         let mut symbol = entry & ((1 << HUFF_LOOKAHEAD) - 1);
@@ -1052,9 +1052,7 @@ impl BitStream {
             return -1;
         }
         let bytes = reader.window();
-        let (Some(dc_steps), Some(ac_steps), CLEAR_BYTES..) =
-            (&dc_table.steps, &ac_table.steps, bytes.len())
-        else {
+        let (Some(ac_steps), CLEAR_BYTES..) = (&ac_table.steps, bytes.len()) else {
             return self.decode_mcu_block_from_reader(
                 reader,
                 dc_table,
@@ -1095,10 +1093,7 @@ impl BitStream {
         if !window.refill() {
             leave!(-1);
         }
-        let mut step = dc_steps[window.next_index()].single();
-        if !step.is_known() {
-            step = dc_table.first_step(window.bits());
-        }
+        let step = dc_table.step(window.bits());
         // A size over 15 looks like a run.
         if !step.is_known() || step.run() != 0 {
             leave!(-1);
@@ -1114,7 +1109,8 @@ impl BitStream {
                 leave!(-(pos as i32 + 200));
             }
             let steps = ac_steps[window.next_index()];
-            if !steps.is_single() && pos + steps.places_needed() <= 64 {
+            let after = pos + steps.places();
+            if !steps.is_single() && after + usize::from(steps.ends_block()) <= 64 {
                 let (first, first_value) = steps.first();
                 let (second, second_value) = steps.second();
                 let first = UN_ZIGZAG[(pos + first) & 63] & 63;
@@ -1125,7 +1121,7 @@ impl BitStream {
                     block[second] = second_value.wrapping_mul(qt_table[second]);
                 }
                 window.drop_bits(steps.length());
-                pos += steps.places();
+                pos = after;
                 if steps.ends_block() {
                     break pos;
                 }
@@ -1357,7 +1353,7 @@ impl BitStream {
                     window.refill_or_pad();
                 }
                 let mut entry =
-                    table.lookup[(window.bits() >> (64 - HUFF_LOOKAHEAD)) as usize] as u32;
+                    u32::from(table.lookup[(window.bits() >> (64 - HUFF_LOOKAHEAD)) as usize]);
                 if entry >> HUFF_LOOKAHEAD > u32::from(HUFF_LOOKAHEAD) {
                     let step = table.first_step(window.bits());
                     if !step.is_known() {
@@ -1569,7 +1565,7 @@ impl BitStream {
         }
 
         let dc_idx = (aligned_buffer >> (64 - HUFF_LOOKAHEAD)) as usize;
-        let dc_entry = dc_table.lookup[dc_idx];
+        let dc_entry = i32::from(dc_table.lookup[dc_idx]);
         let mut dc_len = dc_entry >> HUFF_LOOKAHEAD;
         let mut dc_sym = dc_entry & ((1 << HUFF_LOOKAHEAD) - 1);
         if dc_len > i32::from(HUFF_LOOKAHEAD) {
@@ -1638,7 +1634,7 @@ impl BitStream {
                     refill_32!(pos);
                 }
                 let idx = (aligned_buffer >> (64 - HUFF_LOOKAHEAD)) as usize;
-                let entry = ac_table.lookup[idx];
+                let entry = i32::from(ac_table.lookup[idx]);
                 let mut code_length = entry >> HUFF_LOOKAHEAD;
                 let mut symbol = entry & ((1 << HUFF_LOOKAHEAD) - 1);
                 if code_length > i32::from(HUFF_LOOKAHEAD) {
@@ -1807,7 +1803,7 @@ impl BitStream {
             self.refill(reader)?;
             symbol = self.peek_bits::<HUFF_LOOKAHEAD>();
             fast_ac = ac_lookup[symbol as usize];
-            symbol = ac_table.lookup[symbol as usize];
+            symbol = i32::from(ac_table.lookup[symbol as usize]);
 
             if fast_ac != 0 {
                 //  FAST AC path
@@ -1932,7 +1928,7 @@ impl BitStream {
 
             symbol = self.peek_bits::<HUFF_LOOKAHEAD>();
             fac = fast_ac[symbol as usize];
-            symbol = ac_table.lookup[symbol as usize];
+            symbol = i32::from(ac_table.lookup[symbol as usize]);
 
             if fac != 0 {
                 // fast ac path
@@ -1994,7 +1990,7 @@ impl BitStream {
                 self.refill(reader)?;
 
                 symbol = self.peek_bits::<HUFF_LOOKAHEAD>();
-                symbol = table.lookup[symbol as usize];
+                symbol = i32::from(table.lookup[symbol as usize]);
 
                 decode_huff!(self, symbol, table, drop_bits_unpadded);
 

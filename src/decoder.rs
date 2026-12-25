@@ -38,7 +38,7 @@ use crate::marker::Marker;
 use crate::mcu::DCT_BLOCK;
 use crate::mcu_prog_band::Bands;
 use crate::misc::SOFMarkers;
-use crate::sink::{Fill, HeldRows, PlaneRows, PlaneSink, RowSink, Sink, WholeSink};
+use crate::sink::{Fill, PlaneRows, PlaneSink, RowSink, Sink, WholeSink};
 use crate::upsampler::{
     choose_horizontal_samp_function, choose_hv_samp_function, choose_v_samp_function,
     generic_sampler, upsample_no_op,
@@ -142,7 +142,7 @@ pub type ColorConvert16Ptr = fn(&[i16; 16], &[i16; 16], &[i16; 16], &mut [u8], &
 ///
 /// Multiply each 64 element block of `&mut [i16]` with `&Aligned32<[i32;64]>`
 /// Carry out IDCT (type 3 dct) on ach block of 64 i16's
-pub type IDCTPtr = fn(&mut [i32; 64], &mut [i16], usize);
+pub type IDCTPtr = fn(&mut [i32; 64], &mut [u8], usize);
 
 /// Scan-phase state kept so `decode_into` can retry or replay after SOS.
 ///
@@ -3826,10 +3826,8 @@ where
                         // The buffer was sized for the tallest image allowed.
                         sink.shrink(self.output_buffer_size().unwrap_or(usize::MAX));
                     }
-                    if let Sink::Rows(rows) = sink {
-                        // Every scan decoded: the last rows are final.
-                        rows.release()?;
-                    }
+                    // Every scan decoded: the last rows are final.
+                    self.release_rows(sink, &mut 0)?;
                     if self.refusing && !sink.complete() {
                         return Err(DecodeErrors::Truncated);
                     }
@@ -3999,8 +3997,7 @@ where
     /// the rows handed over before it were fully decoded. Each MCU row's
     /// rows are then held until the next MCU row decodes without running out
     /// of data, and the last MCU row's until the decode succeeds, so the
-    /// output of one more MCU row (`width * components` bytes per row) is
-    /// held at a time.
+    /// samples of one more MCU row are held at a time, one byte each.
     ///
     /// Two kinds of decode hold the whole output before they hand over its
     /// first row: one at a reduced size
@@ -4065,7 +4062,8 @@ where
             len,
             fill: Fill::new(colorspace),
             f: each_row,
-            held: self.refusing.then(HeldRows::default),
+            hold: self.refusing,
+            waiting: None,
         }));
         self.decode_mcu_output_with_success_cleanup(&mut output)
     }
@@ -4300,9 +4298,6 @@ where
     ///
     /// Called from the baseline / progressive paths in place of
     /// `post_process()` when decoding raw planes.
-    ///
-    /// The IDCT outputs are already clamped to `[0, 255]` so the `i16 -> u8`
-    /// truncation here is exact.
     pub(crate) fn copy_raw_planes_for_mcu_stripe(
         &self,
         mcu_stripe_index: usize,
@@ -4380,12 +4375,7 @@ where
                     return Err(DecodeErrors::TooSmallOutput(dst_end, len));
                 }
                 let dst = &mut sink.planes[idx][dst_offset..dst_end];
-                for (sample, dst) in src.iter().zip(dst.iter_mut()) {
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    {
-                        *dst = *sample as u8;
-                    }
-                }
+                dst.copy_from_slice(src);
             }
         }
         sink.stripe_ready = true;
@@ -4488,7 +4478,6 @@ where
                     generic_sampler()
                 }
             };
-            comp.setup_upsample_scanline()?;
             comp.up_sampler = samp_factor;
         }
         Ok(())

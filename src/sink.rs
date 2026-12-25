@@ -8,9 +8,9 @@ use crate::JpegDecoder;
 use crate::alloc_util::try_resize_preserving;
 use crate::bytestream::ZByteReaderTrait;
 use crate::colorspace::ColorSpace;
-use crate::components::SampleRatios;
 use crate::decoder::{MAX_COMPONENTS, PlaneInfo};
 use crate::errors::DecodeErrors;
+use crate::rows::{McuRow, RowsOut};
 
 pub(crate) enum Sink<'a> {
     Whole(WholeSink<'a>),
@@ -87,8 +87,7 @@ pub(crate) struct WholeSink<'a> {
 }
 
 pub(crate) struct RowSink<'a> {
-    /// One MCU row of output, allocated on first use (row count is only
-    /// known once the component parameters are set up).
+    /// The rows being written, two at the most, allocated on first use.
     pub(crate) window: Vec<u8>,
     pub(crate) row_bytes: usize,
     pub(crate) rows_left: usize,
@@ -96,49 +95,34 @@ pub(crate) struct RowSink<'a> {
     pub(crate) len: usize,
     pub(crate) fill: Fill,
     pub(crate) f: &'a mut RowFn<'a>,
-    /// With truncated images refused: the rows of the last MCU row
-    /// processed, held until the next MCU row decodes without running out
-    /// of data (or the whole decode succeeds), since the upsampling of an
-    /// MCU row's lower rows reads the next MCU row. `None` hands rows over
-    /// as soon as they are written.
-    pub(crate) held: Option<HeldRows>,
+    /// Truncated images are refused: an MCU row waits, as samples, until the
+    /// next one decodes without running out of data (or the whole decode
+    /// succeeds). Otherwise its rows go out as soon as it is decoded.
+    pub(crate) hold: bool,
+    /// The MCU row that waits. Its samples are in `Components::held`, or in
+    /// `Components::raw_coeff` while no later MCU row is decoded.
+    pub(crate) waiting: Option<Waiting>,
 }
 
-/// Rows that wait for the next MCU row.
-#[derive(Default)]
-pub(crate) struct HeldRows {
-    /// Trades places with the window, so that no row is copied.
-    buf: Vec<u8>,
-    /// Bytes of `buf` that are rows.
-    len: usize,
+/// An MCU row that waits for the next one, and the size of its rows.
+#[derive(Clone, Copy)]
+pub(crate) struct Waiting {
+    at: McuRow,
+    width: usize,
+    padded_width: usize,
 }
 
 pub(crate) struct PlaneSink<'a> {
     pub(crate) f: &'a mut PlaneFn<'a>,
     pub(crate) layout: [PlaneInfo; MAX_COMPONENTS],
     pub(crate) components: usize,
-    /// One MCU row of one component.
+    /// Mid grey rows, for those that the data did not reach.
     pub(crate) window: Vec<u8>,
     /// Rows handed over of each component.
     pub(crate) done: [usize; MAX_COMPONENTS],
 }
 
 impl PlaneSink<'_> {
-    /// Hand over `rows` rows of `component` from the start of the window.
-    fn emit(&mut self, component: usize, rows: usize) -> Result<(), DecodeErrors> {
-        let width = self.layout[component].width;
-        let first_row = self.done[component];
-        self.done[component] += rows;
-        flow((self.f)(PlaneRows {
-            component,
-            width,
-            first_row,
-            rows,
-            stride: width,
-            samples: &self.window[..rows * width],
-        }))
-    }
-
     fn rows_left(&self, component: usize) -> usize {
         self.layout[component].height - self.done[component].min(self.layout[component].height)
     }
@@ -157,55 +141,43 @@ impl PlaneSink<'_> {
                     128,
                     "Could not allocate the plane window",
                 )?;
-                self.emit(component, rows)?;
+                let plane = &self.layout[component];
+                flow((self.f)(PlaneRows {
+                    component,
+                    width: plane.width,
+                    first_row: self.done[component],
+                    rows,
+                    stride: plane.width,
+                    samples: &self.window,
+                }))?;
+                self.done[component] += rows;
             }
         }
         Ok(())
     }
 }
 
-const NO_ROOM_FOR_HELD: DecodeErrors =
-    DecodeErrors::FormatStatic("Could not allocate the held rows");
-
 impl RowSink<'_> {
-    /// Hand over the held rows: the data after them decoded.
-    pub(crate) fn release(&mut self) -> Result<(), DecodeErrors> {
-        if let Some(held) = &mut self.held {
-            if self.row_bytes > 0 {
-                for row in held.buf[..held.len].chunks_exact(self.row_bytes) {
-                    flow((self.f)(row))?;
-                }
-            }
-            held.len = 0;
+    /// Room for `rows` rows, to be handed over with [`emit`](Self::emit).
+    pub(crate) fn window(&mut self, rows: usize) -> Result<&mut [u8], DecodeErrors> {
+        let len = rows * self.row_bytes;
+        if self.window.len() < len {
+            try_resize_preserving(
+                &mut self.window,
+                len,
+                0,
+                "Could not allocate the row window",
+            )?;
         }
-        Ok(())
+        Ok(&mut self.window[..len])
     }
 
-    /// Hand over the first `written` bytes of the window, or hold them.
-    fn emit_window(&mut self, written: usize) -> Result<(), DecodeErrors> {
-        if self.row_bytes == 0 {
-            return Ok(());
+    /// Hand over the first `rows` rows of the window.
+    pub(crate) fn emit(&mut self, rows: usize) -> Result<(), DecodeErrors> {
+        for row in self.window.chunks_exact(self.row_bytes).take(rows) {
+            self.rows_left -= 1;
+            flow((self.f)(row))?;
         }
-        match &mut self.held {
-            Some(held) if held.len == 0 => {
-                core::mem::swap(&mut held.buf, &mut self.window);
-                held.len = written;
-            }
-            Some(held) => {
-                held.buf.truncate(held.len);
-                held.buf
-                    .try_reserve_exact(written)
-                    .map_err(|_| NO_ROOM_FOR_HELD)?;
-                held.buf.extend_from_slice(&self.window[..written]);
-                held.len += written;
-            }
-            None => {
-                for row in self.window[..written].chunks_exact(self.row_bytes) {
-                    flow((self.f)(row))?;
-                }
-            }
-        }
-        self.rows_left -= written / self.row_bytes;
         Ok(())
     }
 }
@@ -284,7 +256,7 @@ impl Sink<'_> {
                 }
             }
             Sink::Rows(r) => {
-                r.release()?;
+                debug_assert!(r.waiting.is_none());
                 let mut row = vec![0; r.row_bytes];
                 paint(&mut row);
                 for k in 0..r.rows_left {
@@ -314,7 +286,7 @@ impl Sink<'_> {
                 w.done = w.buf.len();
             }
             Sink::Rows(r) => {
-                r.release()?;
+                debug_assert!(r.waiting.is_none());
                 if r.rows_left == 0 {
                     return Ok(());
                 }
@@ -353,62 +325,97 @@ impl Sink<'_> {
 }
 
 impl<T: ZByteReaderTrait> JpegDecoder<T> {
-    /// `post_process` into the sink: straight into the whole buffer, or into
-    /// the one-MCU-row window, whose rows then go to the callback.
-    #[allow(clippy::too_many_arguments)]
+    /// Hand the MCU row `at`, whose samples are in the components' buffers,
+    /// to the sink. With truncated images refused, a row sink gets the one
+    /// before it instead, whose samples trade places with these.
     pub(crate) fn post_process_into(
         &mut self,
         sink: &mut Sink<'_>,
-        i: usize,
-        mcu_height: usize,
+        at: McuRow,
         width: usize,
         padded_width: usize,
         pixels_written: &mut usize,
-        upsampler_scratch: &mut [i16],
     ) -> Result<(), DecodeErrors> {
-        let row_bytes = width * self.options.jpeg_get_out_colorspace().num_components();
         match sink {
             Sink::Whole(w) => {
-                self.post_process(
-                    w.buf,
-                    row_bytes,
-                    i,
-                    mcu_height,
-                    width,
-                    padded_width,
-                    pixels_written,
-                    upsampler_scratch,
-                )?;
+                let row_bytes = width * self.options.jpeg_get_out_colorspace().num_components();
+                self.post_process(w.buf, row_bytes, at, width, padded_width, pixels_written)?;
                 w.done = w.done.max(*pixels_written).min(w.buf.len());
-                Ok(())
             }
             Sink::Rows(r) => {
-                // This MCU row decoded, so the rows of the one before it are
-                // final.
-                r.release()?;
-                let n = self.window_rows(r)?;
-                let mut written = 0;
-                self.post_process(
-                    &mut r.window[..n * r.row_bytes],
-                    row_bytes,
-                    i,
-                    mcu_height,
+                self.extend_edges(at.index, width)?;
+                let row = Waiting {
+                    at,
                     width,
                     padded_width,
-                    &mut written,
-                    upsampler_scratch,
-                )?;
-                r.emit_window(written)?;
-                *pixels_written += written;
-                Ok(())
+                };
+                let ready = if r.hold {
+                    for component in &mut self.components {
+                        core::mem::swap(&mut component.raw_coeff, &mut component.held);
+                    }
+                    r.waiting.replace(row)
+                } else {
+                    Some(row)
+                };
+                self.output_rows(r, ready, pixels_written)?;
+                for component in self.components.iter_mut().filter(|_| r.hold) {
+                    let len = component.held.len();
+                    if component.raw_coeff.len() != len {
+                        try_resize_preserving(
+                            &mut component.raw_coeff,
+                            len,
+                            0,
+                            "Could not allocate MCU raw coefficient buffer",
+                        )?;
+                    }
+                }
             }
             Sink::Planes(p) => {
                 for component in 0..p.components {
                     self.plane_rows_into(p, component)?;
                 }
-                Ok(())
             }
         }
+        Ok(())
+    }
+
+    /// Convert and hand over the rows of `row`, whose samples are in the
+    /// components' buffers with their edges.
+    fn output_rows(
+        &mut self,
+        sink: &mut RowSink<'_>,
+        row: Option<Waiting>,
+        pixels_written: &mut usize,
+    ) -> Result<(), DecodeErrors> {
+        let Some(row) = row else { return Ok(()) };
+        let rows_left = sink.rows_left;
+        self.finish_rows(
+            &mut RowsOut::Sink(sink),
+            row.at,
+            row.width,
+            row.padded_width,
+        )?;
+        *pixels_written += (rows_left - sink.rows_left) * sink.row_bytes;
+        Ok(())
+    }
+
+    /// Hand over the MCU row that waits, if one does: the data after it
+    /// decoded, or the whole image did. Its samples are then in the
+    /// components' buffers again.
+    pub(crate) fn release_rows(
+        &mut self,
+        sink: &mut Sink<'_>,
+        pixels_written: &mut usize,
+    ) -> Result<(), DecodeErrors> {
+        if let Sink::Rows(r) = sink
+            && let Some(row) = r.waiting.take()
+        {
+            for component in &mut self.components {
+                core::mem::swap(&mut component.raw_coeff, &mut component.held);
+            }
+            self.output_rows(r, Some(row), pixels_written)?;
+        }
+        Ok(())
     }
 
     /// Hand over the MCU row of `component` that is in its sample buffer.
@@ -428,49 +435,21 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         if rows == 0 {
             return Ok(());
         }
-        try_resize_preserving(
-            &mut sink.window,
-            rows * width,
-            0,
-            "Could not allocate the plane window",
-        )?;
-        for (to, from) in sink
-            .window
-            .chunks_exact_mut(width)
-            .zip(source.raw_coeff.chunks_exact(stride))
-        {
-            for (to, from) in to.iter_mut().zip(from) {
-                // The inverse transform clamps its samples to 0..=255.
-                *to = *from as u8;
-            }
-        }
-        sink.emit(component, rows)
+        let first_row = sink.done[component];
+        sink.done[component] += rows;
+        flow((sink.f)(PlaneRows {
+            component,
+            width,
+            first_row,
+            rows,
+            stride,
+            samples: &source.raw_coeff[..rows * stride],
+        }))
     }
 
-    /// Size the window for the most rows one MCU row of input can finish,
-    /// and return how many of them the image still has.
-    fn window_rows(&self, r: &mut RowSink<'_>) -> Result<usize, DecodeErrors> {
-        let v = match self.info.sample_ratio {
-            SampleRatios::Generic(_, v) => v.max(self.v_max),
-            _ => self.v_max,
-        };
-        // One MCU row, plus the row(s) a vertically upsampled image holds
-        // back from the previous MCU row and emits with the last one.
-        let held_back = self
-            .components
-            .iter()
-            .any(|c| matches!(c.sample_ratio, SampleRatios::HV | SampleRatios::V));
-        let rows = (8 + usize::from(held_back)) * self.coeff.max(1) * v.max(1);
-        let n = rows.min(r.rows_left);
-        let len = n * r.row_bytes;
-        if r.window.len() < len {
-            try_resize_preserving(&mut r.window, len, 0, "Could not allocate the row window")?;
-        }
-        Ok(n)
-    }
-
-    /// The scan ended early: output the rows a vertically upsampled image
-    /// holds back from its last whole MCU row (`delayed`).
+    /// The scan ended early: output the MCU row that waits, and the rows a
+    /// vertically upsampled image holds back from its last whole MCU row
+    /// (`delayed`).
     pub(crate) fn flush_into(
         &mut self,
         sink: &mut Sink<'_>,
@@ -478,38 +457,29 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         width: usize,
         padded_width: usize,
         pixels_written: &mut usize,
-        upsampler_scratch: &mut [i16],
     ) -> Result<(), DecodeErrors> {
+        self.release_rows(sink, pixels_written)?;
         if !delayed {
             return Ok(());
         }
-        let row_bytes = width * self.options.jpeg_get_out_colorspace().num_components();
         match sink {
             Sink::Whole(w) => {
-                self.flush_delayed_rows(
-                    w.buf,
-                    row_bytes,
-                    width,
-                    padded_width,
-                    pixels_written,
-                    upsampler_scratch,
-                )?;
+                let stride = width * self.options.jpeg_get_out_colorspace().num_components();
+                let mut out = RowsOut::Buffer {
+                    pixels: w.buf,
+                    stride,
+                    at: *pixels_written,
+                };
+                self.flush_delayed_rows(&mut out, width, padded_width)?;
+                if let RowsOut::Buffer { at, .. } = out {
+                    *pixels_written = at;
+                }
                 w.done = w.done.max(*pixels_written).min(w.buf.len());
             }
             Sink::Rows(r) => {
-                r.release()?;
-                let n = self.window_rows(r)?;
-                let mut written = 0;
-                self.flush_delayed_rows(
-                    &mut r.window[..n * r.row_bytes],
-                    row_bytes,
-                    width,
-                    padded_width,
-                    &mut written,
-                    upsampler_scratch,
-                )?;
-                r.emit_window(written)?;
-                *pixels_written += written;
+                let rows_left = r.rows_left;
+                self.flush_delayed_rows(&mut RowsOut::Sink(r), width, padded_width)?;
+                *pixels_written += (rows_left - r.rows_left) * r.row_bytes;
             }
             // Planes hold no row back.
             Sink::Planes(_) => {}

@@ -26,6 +26,7 @@ use crate::headers::parse_sos;
 use crate::marker::Marker;
 use crate::mcu::DCT_BLOCK;
 use crate::misc::{calculate_padded_width, setup_component_params};
+use crate::rows::McuRow;
 use crate::smoothing::{ProgressiveSmoothing, SMOOTHING_COEFFICIENTS};
 
 const PROGRESSIVE_CHECKPOINT_ROW_INTERVAL: usize = 8;
@@ -189,13 +190,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         // while receiving the buffers separately.
         let mut block = core::mem::take(&mut self.progressive_mcus_buffer);
         let mut scan_block = core::mem::take(&mut self.progressive_scan_buffer);
-        let mut upsampler_scratch = core::mem::take(&mut self.upsampler_scratch);
-        let result = self.decode_mcu_ycbcr_progressive_inner(
-            output,
-            &mut block,
-            &mut scan_block,
-            &mut upsampler_scratch,
-        );
+        let result = self.decode_mcu_ycbcr_progressive_inner(output, &mut block, &mut scan_block);
         if matches!(&result, Err(error) if error.is_recoverable_eof() || matches!(error, DecodeErrors::Cancelled))
         {
             self.progressive_scan_buffer = scan_block;
@@ -205,7 +200,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             block = core::array::from_fn(|_| ProgressiveCoefficients::default());
         }
         self.progressive_mcus_buffer = block;
-        self.upsampler_scratch = upsampler_scratch;
         result
     }
 
@@ -220,7 +214,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         output: &mut McuDecodeOutput<'_, '_>,
         block: &mut [ProgressiveCoefficients; MAX_COMPONENTS],
         scan_block: &mut [ProgressiveCoefficients; MAX_COMPONENTS],
-        upsampler_scratch: &mut Vec<i16>,
     ) -> Result<(), DecodeErrors> {
         setup_component_params(self)?;
         let mcu_height;
@@ -300,9 +293,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             scan_block,
             output,
             preserve_progressive_scans,
-            upsampler_scratch,
         )? {
-            return self.finish_progressive_decoding(block, output, upsampler_scratch);
+            return self.finish_progressive_decoding(block, output);
         }
         if self.progressive_completed_scans > self.options.jpeg_get_max_scans() {
             return Err(DecodeErrors::Format(format!(
@@ -319,7 +311,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     block,
                     output,
                     preserve_progressive_scans,
-                    upsampler_scratch,
                 );
             }
         };
@@ -335,7 +326,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                             block,
                             output,
                             preserve_progressive_scans,
-                            upsampler_scratch,
                         );
                     }
                     self.reassemble_extended_xmp();
@@ -352,7 +342,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         scan_block,
                         output,
                         preserve_progressive_scans,
-                        upsampler_scratch,
                     )? {
                         break 'eoi;
                     }
@@ -376,7 +365,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                 block,
                                 output,
                                 preserve_progressive_scans,
-                                upsampler_scratch,
                             );
                         }
                     }
@@ -391,7 +379,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                             block,
                             output,
                             preserve_progressive_scans,
-                            upsampler_scratch,
                         );
                     }
                 }
@@ -407,7 +394,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         block,
                         output,
                         preserve_progressive_scans,
-                        upsampler_scratch,
                     );
                 }
             }
@@ -419,7 +405,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             return Err(DecodeErrors::Truncated);
         }
         self.begin_band_output(block)?;
-        self.finish_progressive_decoding(block, output, upsampler_scratch)
+        self.finish_progressive_decoding(block, output)
     }
 
     fn decode_progressive_scan(
@@ -429,7 +415,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         scan_block: &mut [ProgressiveCoefficients; MAX_COMPONENTS],
         output: &mut McuDecodeOutput<'_, '_>,
         use_scratch_coefficients: bool,
-        upsampler_scratch: &mut Vec<i16>,
     ) -> Result<bool, DecodeErrors> {
         self.latch_quantization_tables()?;
         self.progressive_scan_last_good_row = 0;
@@ -497,14 +482,14 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 if fine_resume.is_some() {
                     self.invalidate_progressive_fine_checkpoint();
                 }
-                self.finish_progressive_partial(block, output, upsampler_scratch)?;
+                self.finish_progressive_partial(block, output)?;
                 return Err(e);
             }
             if self.stream.eof()? && self.scan_eof_is_error() {
                 if fine_resume.is_some() {
                     self.invalidate_progressive_fine_checkpoint();
                 }
-                self.finish_progressive_partial(block, output, upsampler_scratch)?;
+                self.finish_progressive_partial(block, output)?;
                 return Err(DecodeErrors::ExhaustedData);
             }
             if self.refusing {
@@ -534,7 +519,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 if fine_resume.is_some() {
                     self.invalidate_progressive_fine_checkpoint();
                 }
-                self.finish_progressive_partial(block, output, upsampler_scratch)?;
+                self.finish_progressive_partial(block, output)?;
                 return Err(DecodeErrors::ExhaustedData);
             }
             error!("{}", DecodeErrors::ExhaustedData);
@@ -663,14 +648,13 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         block: &[ProgressiveCoefficients; MAX_COMPONENTS],
         output: &mut McuDecodeOutput<'_, '_>,
         preserve_completed_scans: bool,
-        upsampler_scratch: &mut Vec<i16>,
     ) -> Result<(), DecodeErrors> {
         if matches!(error, DecodeErrors::Cancelled) {
             return Err(error);
         }
         if error.is_recoverable_eof() && self.scan_eof_is_error() {
             if preserve_completed_scans {
-                self.finish_progressive_partial(block, output, upsampler_scratch)?;
+                self.finish_progressive_partial(block, output)?;
             } else {
                 self.discard_progressive_partial();
             }
@@ -681,7 +665,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         }
         error!("{error}");
         self.reassemble_extended_xmp();
-        self.finish_progressive_decoding(block, output, upsampler_scratch)
+        self.finish_progressive_decoding(block, output)
     }
 
     fn discard_progressive_partial(&mut self) {
@@ -696,7 +680,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         &mut self,
         block: &[ProgressiveCoefficients; MAX_COMPONENTS],
         output: &mut McuDecodeOutput<'_, '_>,
-        upsampler_scratch: &mut Vec<i16>,
     ) -> Result<(), DecodeErrors> {
         if self.progressive_completed_scans == 0 {
             self.pixels_decoded = 0;
@@ -705,7 +688,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         }
 
         if self.progressive_displayed_scans != self.progressive_completed_scans {
-            self.finish_progressive_decoding(block, output, upsampler_scratch)?;
+            self.finish_progressive_decoding(block, output)?;
             self.progressive_displayed_scans = self.progressive_completed_scans;
         }
         self.pixels_decoded = 0;
@@ -1361,7 +1344,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         &mut self,
         block: &[ProgressiveCoefficients; MAX_COMPONENTS],
         output: &mut McuDecodeOutput<'_, '_>,
-        upsampler_scratch_space: &mut Vec<i16>,
     ) -> Result<(), DecodeErrors> {
         // Raw output must not publish never-seen channels as neutral ones,
         // even at final EOF. Preserve the packed decoder's legacy best-effort
@@ -1407,28 +1389,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         };
 
         // Size of our output image(width*height)
-        let is_hv = usize::from(self.is_interleaved);
-        let upsampler_scratch_size = is_hv
-            .checked_mul(
-                self.components
-                    .iter()
-                    .map(|x| x.width_stride)
-                    .max()
-                    .unwrap_or(0),
-            )
-            .and_then(|len| len.checked_mul(8))
-            .ok_or(DecodeErrors::FormatStatic(
-                "Upsampler scratch buffer size overflow",
-            ))?;
         let width = usize::from(self.info.width);
         let padded_width = calculate_padded_width(width, self.info.sample_ratio);
 
-        try_resize_preserving(
-            upsampler_scratch_space,
-            upsampler_scratch_size,
-            0,
-            "Could not allocate upsampler scratch buffer",
-        )?;
         let mut tmp = [0_i32; DCT_BLOCK];
 
         let raw_mode = output.wants_planes();
@@ -1633,12 +1596,13 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 McuDecodeOutput::Scaled(_) => {}
                 McuDecodeOutput::Pixels(pixels) => self.post_process_into(
                     pixels,
-                    i,
-                    mcu_height,
+                    McuRow {
+                        index: i,
+                        count: mcu_height,
+                    },
                     width,
                     padded_width,
                     &mut pixels_written,
-                    upsampler_scratch_space,
                 )?,
                 McuDecodeOutput::RawPlanes(raw_planes) => {
                     self.copy_raw_planes_for_mcu_stripe(i, raw_planes)?;
@@ -1648,12 +1612,13 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     self.post_process(
                         scanlines.pixels,
                         scanlines.stride,
-                        i,
-                        mcu_height,
+                        McuRow {
+                            index: i,
+                            count: mcu_height,
+                        },
                         width,
                         padded_width,
                         &mut stripe_written,
-                        upsampler_scratch_space,
                     )?;
                     scanlines.rows_written = stripe_written / scanlines.stride;
                 }
@@ -1677,10 +1642,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         output: &mut McuDecodeOutput<'_, '_>,
     ) -> Result<(), DecodeErrors> {
         let block = core::mem::take(&mut self.progressive_mcus_buffer);
-        let mut upsampler_scratch = core::mem::take(&mut self.upsampler_scratch);
-        let result = self.finish_progressive_decoding(&block, output, &mut upsampler_scratch);
+        let result = self.finish_progressive_decoding(&block, output);
         self.progressive_mcus_buffer = block;
-        self.upsampler_scratch = upsampler_scratch;
         result
     }
 

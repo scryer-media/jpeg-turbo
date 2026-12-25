@@ -18,10 +18,10 @@ pub struct RowsPlan {
     pub bands: bool,
     /// Coefficients kept between scans: 0 for a baseline file with one scan.
     pub coefficients: usize,
-    /// One MCU row of every component the output needs, and what upsampling
-    /// it takes.
+    /// One MCU row of every component the output needs, another one that waits
+    /// if truncated files are refused, and what upsampling takes.
     pub samples: usize,
-    /// Output rows not handed over yet.
+    /// The output rows being made.
     pub output: usize,
 }
 
@@ -71,6 +71,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             && self.options.jpeg_get_out_colorspace() == ColorSpace::Luma
             && (sampling(0) != (h_max, v_max)
                 || !matches!(self.input_colorspace, ColorSpace::YCbCr));
+        // With truncated files refused, an MCU row waits for the next.
+        let held = 1 + usize::from(self.refuse_truncated());
+        // Vertical interpolation, by a factor of two, reads the rows around.
+        let down = (0..count).any(|index| sampling(index).1 * 2 == v_max);
         let (mut blocks, mut samples) = (0_usize, 0_usize);
         for index in 0..count {
             let (h, v) = sampling(index);
@@ -79,18 +83,18 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             if index >= channels && count != 4 && !luma_from_all {
                 continue;
             }
-            let row = row.checked_mul(DCT_BLOCK * size_of::<i16>())?;
-            samples = samples.checked_add(row)?;
+            samples = samples.checked_add(row.checked_mul(DCT_BLOCK)?.checked_mul(held)?)?;
+            let stride = mcu_width.checked_mul(8 * h)?;
+            let mut rows = size_of::<i16>();
             if h_max * v_max > 1 {
-                // The upsampled row, twice that for the sampling factors that
-                // need it, its first line, and two lines of history.
-                let up = h_max.div_ceil(h) * v_max.div_ceil(v);
-                samples = samples.checked_add(row.checked_mul(up)?.checked_mul(2)?)?;
-                samples = samples.checked_add(row.checked_mul(up + 2)? / 8)?;
+                let (across, below) = (h_max.div_ceil(h), v_max.div_ceil(v));
+                // The rows kept for the next MCU row, of a byte a sample.
+                let kept = if down { v + 1 } else { 0 };
+                // Upsampling reads up to three rows and makes the others; both
+                // ways it sums two more between.
+                rows = kept + size_of::<i16>() * (3 + across * below + 2);
             }
-        }
-        if h_max * v_max > 1 {
-            samples = samples.checked_add(mcu_width * h_max * 8 * 8 * size_of::<i16>())?;
+            samples = samples.checked_add(stride.checked_mul(rows)?)?;
         }
 
         let bands = self.is_progressive && self.wants_bands(mcu_width, mcu_height);
@@ -107,21 +111,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             blocks.checked_mul(DCT_BLOCK * size_of::<i32>())?
         };
 
-        // The rows one MCU row finishes, the ones vertical upsampling held
-        // back before them, and with truncated files refused the same again.
-        let mut rows = (8 + usize::from(v_max > 1)) * v_max;
-        if count > 1 && channels == 1 && v_max == 2 && !luma_from_all {
-            rows *= 2;
-        }
-        let rows = rows.min(height);
-        let row_bytes = width.checked_mul(channels)?;
-        let mut output = rows.checked_mul(row_bytes)?;
-        if self.refuse_truncated() {
-            output = output.checked_mul(2)?;
-        }
+        // Two rows being converted, or one of a colour that repeats.
+        let mut output = width.checked_mul(channels)?.checked_mul(3)?;
         if !matches!(self.input_colorspace, ColorSpace::YCbCr) {
             // Some conversions go through RGB.
-            output = output.checked_add(rows.checked_mul(width)?.checked_mul(3)?)?;
+            output = output.checked_add(width.checked_mul(3)?)?;
         }
         Some(RowsPlan {
             bands,

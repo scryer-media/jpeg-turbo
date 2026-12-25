@@ -13,7 +13,7 @@ use core::arch::x86::*;
 use core::arch::x86_64::*;
 
 use super::{CONST_BITS, OUTPUT_SHIFT, PASS1_ROUND, PASS1_SHIFT, SCALE_BITS, scalar};
-use crate::unsafe_utils::{at, at_mut, load4, store8};
+use crate::unsafe_utils::{at, at_mut, load4, store8_samples};
 
 type Rows = [__m128i; 8];
 
@@ -181,33 +181,34 @@ fn saturated(rows: &[__m128i]) -> bool {
     _mm_movemask_epi8(ends) != 0
 }
 
-/// Transposes the last pass's result, clamps it to a sample and stores it.
+/// Transposes the last pass's result, clamps it to samples and stores them.
 #[inline]
 #[target_feature(enable = "sse2")]
-fn finish(columns: Rows, output: &mut [i16], stride: usize) {
+fn finish(columns: Rows, output: &mut [u8], stride: usize) {
     for (row, samples) in transpose(columns).into_iter().enumerate() {
-        let samples = _mm_max_epi16(samples, _mm_setzero_si128());
-        let samples = _mm_min_epi16(samples, _mm_set1_epi16(255));
-        store8(at_mut(output, row * stride), samples);
+        store8_samples(
+            at_mut(output, row * stride),
+            _mm_packus_epi16(samples, samples),
+        );
     }
 }
 
 #[inline(always)]
-fn check(output: &[i16], stride: usize) {
+fn check(output: &[u8], stride: usize) {
     assert!(stride >= 8 && stride <= output.len().saturating_sub(8) / 7);
 }
 
 #[target_feature(enable = "sse2")]
-pub fn idct_1x1(coefficients: &mut [i32; 64], output: &mut [i16], stride: usize) {
+pub fn idct_1x1(coefficients: &mut [i32; 64], output: &mut [u8], stride: usize) {
     check(output, stride);
     let sample = (coefficients[0].wrapping_add(1028) >> 3).clamp(0, 255);
     for row in 0..8 {
-        store8(at_mut(output, row * stride), _mm_set1_epi16(sample as i16));
+        store8_samples(at_mut(output, row * stride), _mm_set1_epi8(sample as i8));
     }
 }
 
 #[target_feature(enable = "sse2")]
-pub fn idct(coefficients: &mut [i32; 64], output: &mut [i16], stride: usize) {
+pub fn idct(coefficients: &mut [i32; 64], output: &mut [u8], stride: usize) {
     check(output, stride);
     // A coefficient that is not zero stays so when it is packed.
     let rows: Rows = core::array::from_fn(|row| {
@@ -240,7 +241,7 @@ pub fn idct(coefficients: &mut [i32; 64], output: &mut [i16], stride: usize) {
 /// Only the first four coefficients of the first four rows may be other than
 /// zero. The coefficients are left as they are, which keeps it so.
 #[target_feature(enable = "sse2")]
-pub fn idct_4x4(coefficients: &mut [i32; 64], output: &mut [i16], stride: usize) {
+pub fn idct_4x4(coefficients: &mut [i32; 64], output: &mut [u8], stride: usize) {
     check(output, stride);
     let zero = _mm_setzero_si128();
     let rows: [__m128i; 4] =
@@ -314,7 +315,7 @@ mod tests {
                         }
                     }
                     let stride = [8, 13][round / 4 % 2];
-                    let mut expected = vec![-7; stride * 7 + 8 + 3];
+                    let mut expected = vec![7; stride * 7 + 8 + 3];
                     let mut actual = expected.clone();
                     portable(&mut block.clone(), &mut expected, stride);
                     kernel(&mut block, &mut actual, stride);

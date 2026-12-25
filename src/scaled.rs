@@ -154,14 +154,14 @@ struct ScaledPlane {
     vertical_expand: usize,
     fancy: bool,
     transform: ScaledTransform,
-    samples: Vec<i16>,
+    samples: Vec<u8>,
 }
 
 fn scaled_plane_sample_count(stride: usize, rows: usize) -> Result<usize, DecodeErrors> {
     let length = stride
         .checked_mul(rows)
         .ok_or(DecodeErrors::FormatStatic("scaled component size overflow"))?;
-    check_array_layout::<i16>(length, "scaled component size overflow")?;
+    check_array_layout::<u8>(length, "scaled component size overflow")?;
     Ok(length)
 }
 
@@ -361,6 +361,7 @@ impl ScaledPlane {
         let dst_width = dst.len();
         let sy = (y / self.vertical_expand).min(self.height - 1);
         let src_row = &self.samples[sy * self.stride..][..self.width];
+        let src = |x: usize| i16::from(src_row[x]);
 
         match (self.horizontal_expand, self.vertical_expand) {
             (1, 2) if self.fancy => {
@@ -372,10 +373,11 @@ impl ScaledPlane {
                 })
                 .min(self.height - 1);
                 let adj_row = &self.samples[ay * self.stride..][..self.width];
+                let adj = |x: usize| i16::from(adj_row[x]);
                 let bias = if y.is_multiple_of(2) { 1 } else { 2 };
                 let width = dst_width.min(self.width);
                 for x in 0..width {
-                    dst[x] = (3 * src_row[x] + adj_row[x] + bias) >> 2;
+                    dst[x] = (3 * src(x) + adj(x) + bias) >> 2;
                 }
                 if width < dst_width {
                     let edge = dst[width - 1];
@@ -384,19 +386,21 @@ impl ScaledPlane {
             }
             (1, 1 | 2) => {
                 let width = dst_width.min(self.width);
-                dst[..width].copy_from_slice(&src_row[..width]);
+                for (to, from) in dst.iter_mut().zip(&src_row[..width]) {
+                    *to = i16::from(*from);
+                }
                 let edge = dst[width - 1];
                 dst[width..].fill(edge);
             }
             (2, 1) if self.fancy && self.width > 2 => {
                 if dst_width >= 2 {
-                    dst[0] = (3 * src_row[0] + src_row[0] + 1) >> 2;
-                    dst[1] = (3 * src_row[0] + src_row[1] + 2) >> 2;
+                    dst[0] = (3 * src(0) + src(0) + 1) >> 2;
+                    dst[1] = (3 * src(0) + src(1) + 2) >> 2;
                     let max_sx = (dst_width / 2).min(self.width - 1);
                     for sx in 1..max_sx {
-                        let curr = 3 * src_row[sx];
-                        dst[sx * 2] = (curr + src_row[sx - 1] + 1) >> 2;
-                        dst[sx * 2 + 1] = (curr + src_row[sx + 1] + 2) >> 2;
+                        let curr = 3 * src(sx);
+                        dst[sx * 2] = (curr + src(sx - 1) + 1) >> 2;
+                        dst[sx * 2 + 1] = (curr + src(sx + 1) + 2) >> 2;
                     }
                     for (x, sample) in dst.iter_mut().enumerate().skip(max_sx * 2) {
                         *sample = self.sample(x, y);
@@ -416,16 +420,17 @@ impl ScaledPlane {
                 })
                 .min(self.height - 1);
                 let adj_row = &self.samples[ay * self.stride..][..self.width];
+                let adj = |x: usize| i16::from(adj_row[x]);
                 if dst_width >= 2 {
-                    let c0 = 3 * src_row[0] + adj_row[0];
-                    let c1 = 3 * src_row[1] + adj_row[1];
+                    let c0 = 3 * src(0) + adj(0);
+                    let c1 = 3 * src(1) + adj(1);
                     dst[0] = (3 * c0 + c0 + 8) >> 4;
                     dst[1] = (3 * c0 + c1 + 7) >> 4;
                     let max_sx = (dst_width / 2).min(self.width - 1);
                     for sx in 1..max_sx {
-                        let near = 3 * src_row[sx] + adj_row[sx];
-                        let prev = 3 * src_row[sx - 1] + adj_row[sx - 1];
-                        let next = 3 * src_row[sx + 1] + adj_row[sx + 1];
+                        let near = 3 * src(sx) + adj(sx);
+                        let prev = 3 * src(sx - 1) + adj(sx - 1);
+                        let next = 3 * src(sx + 1) + adj(sx + 1);
                         dst[sx * 2] = (3 * near + prev + 8) >> 4;
                         dst[sx * 2 + 1] = (3 * near + next + 7) >> 4;
                     }
@@ -441,7 +446,7 @@ impl ScaledPlane {
             (2, 1 | 2) => {
                 let max_sx = (dst_width / 2).min(self.width);
                 for sx in 0..max_sx {
-                    let v = src_row[sx];
+                    let v = src(sx);
                     dst[sx * 2] = v;
                     dst[sx * 2 + 1] = v;
                 }
@@ -458,7 +463,7 @@ impl ScaledPlane {
     }
 
     fn at(&self, x: usize, y: usize) -> i16 {
-        self.samples[y.min(self.height - 1) * self.stride + x.min(self.width - 1)]
+        i16::from(self.samples[y.min(self.height - 1) * self.stride + x.min(self.width - 1)])
     }
 
     fn sample(&self, x: usize, y: usize) -> i16 {
@@ -500,8 +505,6 @@ impl ScaledPlane {
 
 #[cfg(test)]
 mod tests {
-    use core::mem::size_of;
-
     use super::{ScaledPlane, ScaledTransform, scaled_plane_sample_count};
 
     #[test]
@@ -509,7 +512,7 @@ mod tests {
         assert_eq!(scaled_plane_sample_count(16, 8).unwrap(), 128);
         assert!(scaled_plane_sample_count(usize::MAX, 2).is_err());
 
-        let max_samples = (isize::MAX as usize) / size_of::<i16>();
+        let max_samples = isize::MAX as usize;
         assert_eq!(
             scaled_plane_sample_count(max_samples, 1).unwrap(),
             max_samples
@@ -524,10 +527,10 @@ mod tests {
                 for src_w in [1, 2, 3, 4, 7] {
                     for src_h in [1, 2, 3, 5] {
                         let stride = src_w + 2;
-                        let mut samples = vec![0_i16; src_h * stride];
+                        let mut samples = vec![0_u8; src_h * stride];
                         for y in 0..src_h {
                             for x in 0..src_w {
-                                samples[y * stride + x] = ((y * 37 + x * 53 + 11) % 256) as i16;
+                                samples[y * stride + x] = ((y * 37 + x * 53 + 11) % 256) as u8;
                             }
                         }
                         let plane = ScaledPlane {

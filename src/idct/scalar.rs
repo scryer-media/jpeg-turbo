@@ -29,8 +29,8 @@ fn wm(a: i32, b: i32) -> i32 {
 }
 
 #[inline]
-pub fn idct_int_1x1(in_vector: &mut [i32; 64], mut out_vector: &mut [i16], stride: usize) {
-    let coeff = ((wa(wa(in_vector[0], 4), 1024) >> 3).clamp(0, 255)) as i16;
+pub fn idct_int_1x1(in_vector: &mut [i32; 64], mut out_vector: &mut [u8], stride: usize) {
+    let coeff = ((wa(wa(in_vector[0], 4), 1024) >> 3).clamp(0, 255)) as u8;
 
     out_vector[..8].fill(coeff);
     for _ in 0..7 {
@@ -91,7 +91,7 @@ fn quarter_sums<const SPARSE: bool>(v: [i32; 8]) -> [i32; 2] {
 #[inline(never)]
 pub(crate) fn idct_scaled_dc(
     coefficients: &[i32; 64],
-    output: &mut [i16],
+    output: &mut [u8],
     stride: usize,
     side: usize,
     dc_weight: i32,
@@ -110,7 +110,7 @@ pub(crate) fn idct_scaled_dc(
 #[inline(always)]
 fn butterfly_idct<const SIDE: usize, const SPARSE: bool>(
     coefficients: &[i32; 64],
-    output: &mut [i16],
+    output: &mut [u8],
     stride: usize,
     sums: impl Fn([i32; 8]) -> [i32; SIDE],
     dc_weight: i32,
@@ -149,7 +149,7 @@ fn butterfly_idct<const SIDE: usize, const SPARSE: bool>(
 
 fn reduced_idct<const SIDE: usize>(
     coefficients: &[i32; 64],
-    output: &mut [i16],
+    output: &mut [u8],
     stride: usize,
     weights: &[[i32; 8]; SIDE],
     column_shift: u32,
@@ -189,7 +189,7 @@ fn reduced_idct<const SIDE: usize>(
 
 /// Reconstruct a half-scale 4x4 block without modifying coefficients or row padding.
 #[inline(never)]
-pub fn idct_scaled_4x4(coefficients: &mut [i32; 64], output: &mut [i16], stride: usize) {
+pub fn idct_scaled_4x4(coefficients: &mut [i32; 64], output: &mut [u8], stride: usize) {
     butterfly_idct::<4, false>(
         coefficients,
         output,
@@ -203,7 +203,7 @@ pub fn idct_scaled_4x4(coefficients: &mut [i32; 64], output: &mut [i16], stride:
 
 /// Reconstruct a half-scale 4x4 block whose nonzero coefficients are in the top-left 4x4.
 #[inline(never)]
-pub fn idct_scaled_4x4_sparse(coefficients: &mut [i32; 64], output: &mut [i16], stride: usize) {
+pub fn idct_scaled_4x4_sparse(coefficients: &mut [i32; 64], output: &mut [u8], stride: usize) {
     butterfly_idct::<4, true>(
         coefficients,
         output,
@@ -217,7 +217,7 @@ pub fn idct_scaled_4x4_sparse(coefficients: &mut [i32; 64], output: &mut [i16], 
 
 /// Reconstruct a quarter-scale 2x2 block without modifying coefficients or row padding.
 #[inline(never)]
-pub fn idct_scaled_2x2(coefficients: &mut [i32; 64], output: &mut [i16], stride: usize) {
+pub fn idct_scaled_2x2(coefficients: &mut [i32; 64], output: &mut [u8], stride: usize) {
     butterfly_idct::<2, false>(
         coefficients,
         output,
@@ -231,7 +231,7 @@ pub fn idct_scaled_2x2(coefficients: &mut [i32; 64], output: &mut [i16], stride:
 
 /// Reconstruct a quarter-scale 2x2 block whose nonzero coefficients are in the top-left 4x4.
 #[inline(never)]
-pub fn idct_scaled_2x2_sparse(coefficients: &mut [i32; 64], output: &mut [i16], stride: usize) {
+pub fn idct_scaled_2x2_sparse(coefficients: &mut [i32; 64], output: &mut [u8], stride: usize) {
     butterfly_idct::<2, true>(
         coefficients,
         output,
@@ -244,43 +244,43 @@ pub fn idct_scaled_2x2_sparse(coefficients: &mut [i32; 64], output: &mut [i16], 
 }
 
 /// Reconstruct the eighth-scale block average without modifying coefficients.
-pub fn idct_scaled_1x1(coefficients: &mut [i32; 64], output: &mut [i16], stride: usize) {
+pub fn idct_scaled_1x1(coefficients: &mut [i32; 64], output: &mut [u8], stride: usize) {
     assert!(stride > 0 && !output.is_empty());
     output[0] = clamp(wa(wa(coefficients[0], 4) >> 3, 128));
 }
 
 /// Reconstruct a three-eighths-scale block with native integer rounding.
-pub fn idct_scaled_3x3(coefficients: &mut [i32; 64], output: &mut [i16], stride: usize) {
+pub fn idct_scaled_3x3(coefficients: &mut [i32; 64], output: &mut [u8], stride: usize) {
     reduced_idct(coefficients, output, stride, &BASIS_3, 11, 18);
 }
 
 /// Reconstruct a five-eighths-scale block with native integer rounding.
-pub fn idct_scaled_5x5(coefficients: &mut [i32; 64], output: &mut [i16], stride: usize) {
+pub fn idct_scaled_5x5(coefficients: &mut [i32; 64], output: &mut [u8], stride: usize) {
     reduced_idct(coefficients, output, stride, &BASIS_5, 11, 18);
 }
 
 /// Reconstruct a three-quarters-scale block with native integer rounding.
-pub fn idct_scaled_6x6(coefficients: &mut [i32; 64], output: &mut [i16], stride: usize) {
+pub fn idct_scaled_6x6(coefficients: &mut [i32; 64], output: &mut [u8], stride: usize) {
     reduced_idct(coefficients, output, stride, &BASIS_6, 11, 18);
 }
 
 /// Reconstruct a seven-eighths-scale block with native integer rounding.
-pub fn idct_scaled_7x7(coefficients: &mut [i32; 64], output: &mut [i16], stride: usize) {
+pub fn idct_scaled_7x7(coefficients: &mut [i32; 64], output: &mut [u8], stride: usize) {
     reduced_idct(coefficients, output, stride, &BASIS_7, 11, 18);
 }
 
 /// Reconstruct a ten-sample chroma block for native component scaling.
-pub fn idct_scaled_10x10(coefficients: &mut [i32; 64], output: &mut [i16], stride: usize) {
+pub fn idct_scaled_10x10(coefficients: &mut [i32; 64], output: &mut [u8], stride: usize) {
     reduced_idct(coefficients, output, stride, &BASIS_10, 11, 18);
 }
 
 /// Reconstruct a twelve-sample chroma block for native component scaling.
-pub fn idct_scaled_12x12(coefficients: &mut [i32; 64], output: &mut [i16], stride: usize) {
+pub fn idct_scaled_12x12(coefficients: &mut [i32; 64], output: &mut [u8], stride: usize) {
     reduced_idct(coefficients, output, stride, &BASIS_12, 11, 18);
 }
 
 /// Reconstruct a fourteen-sample chroma block for native component scaling.
-pub fn idct_scaled_14x14(coefficients: &mut [i32; 64], output: &mut [i16], stride: usize) {
+pub fn idct_scaled_14x14(coefficients: &mut [i32; 64], output: &mut [u8], stride: usize) {
     reduced_idct(coefficients, output, stride, &BASIS_14, 11, 18);
 }
 
@@ -290,7 +290,7 @@ pub fn idct_scaled_14x14(coefficients: &mut [i32; 64], output: &mut [i16], strid
     clippy::op_ref,
     clippy::cast_possible_truncation
 )]
-pub fn idct_int(in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize) {
+pub fn idct_int(in_vector: &mut [i32; 64], out_vector: &mut [u8], stride: usize) {
     let mut pos = 0;
     let mut i = 0;
 
@@ -404,7 +404,7 @@ pub fn idct_int(in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize
         // to prevent some bad images from crashing
         let mut tmp = [0; 8];
 
-        let out: &mut [i16; 8] = out_vector
+        let out: &mut [u8; 8] = out_vector
             .get_mut(pos..pos + 8)
             .unwrap_or(&mut tmp)
             .try_into()
@@ -433,12 +433,12 @@ fn fsh(x: i32) -> i32 {
 /// Clamp values between 0 and 255
 #[inline]
 #[allow(clippy::cast_possible_truncation)]
-fn clamp(a: i32) -> i16 {
-    a.clamp(0, 255) as i16
+fn clamp(a: i32) -> u8 {
+    a.clamp(0, 255) as u8
 }
 
 /// IDCT assuming only the upper 4x4 is filled.
-pub fn idct4x4(in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize) {
+pub fn idct4x4(in_vector: &mut [i32; 64], out_vector: &mut [u8], stride: usize) {
     let mut pos = 0;
 
     // vertical pass
@@ -511,7 +511,7 @@ pub fn idct4x4(in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize)
         // to prevent some bad images from crashing
         let mut tmp = [0; 8];
 
-        let out: &mut [i16; 8] = out_vector
+        let out: &mut [u8; 8] = out_vector
             .get_mut(pos..pos + 8)
             .unwrap_or(&mut tmp)
             .try_into()
@@ -556,7 +556,7 @@ mod scaled_idct_tests {
 
     fn reference_reduced_idct<const SIDE: usize>(
         coefficients: &[i32; 64],
-        output: &mut [i16],
+        output: &mut [u8],
         stride: usize,
         weights: &[[i32; 8]; SIDE],
         column_shift: u32,
@@ -597,9 +597,9 @@ mod scaled_idct_tests {
         weights: &[[i32; 8]; SIDE],
         col_shift: u32,
         row_shift: u32,
-        full_fn: fn(&mut [i32; 64], &mut [i16], usize),
-        sparse_fn: fn(&mut [i32; 64], &mut [i16], usize),
-        dc_fn: fn(&mut [i32; 64], &mut [i16], usize),
+        full_fn: fn(&mut [i32; 64], &mut [u8], usize),
+        sparse_fn: fn(&mut [i32; 64], &mut [u8], usize),
+        dc_fn: fn(&mut [i32; 64], &mut [u8], usize),
     ) {
         let stride = SIDE + 3;
         let mut state: u32 = 0x1234_5678 ^ (SIDE as u32);
@@ -615,8 +615,8 @@ mod scaled_idct_tests {
                 *c = next() / 8;
             }
             let original = coeffs;
-            let mut expected = vec![-99_i16; SIDE * stride];
-            let mut actual = vec![-99_i16; SIDE * stride];
+            let mut expected = vec![99_u8; SIDE * stride];
+            let mut actual = vec![99_u8; SIDE * stride];
             reference_reduced_idct(
                 &coeffs,
                 &mut expected,
@@ -642,8 +642,8 @@ mod scaled_idct_tests {
                 }
             }
             let original = coeffs;
-            let mut expected = vec![-99_i16; SIDE * stride];
-            let mut actual = vec![-99_i16; SIDE * stride];
+            let mut expected = vec![99_u8; SIDE * stride];
+            let mut actual = vec![99_u8; SIDE * stride];
             reference_reduced_idct(
                 &coeffs,
                 &mut expected,
@@ -664,8 +664,8 @@ mod scaled_idct_tests {
         for dc in [0, 1, -1, 128, -128, 1024, -1024, 4096, -4096] {
             let mut coeffs = [0_i32; 64];
             coeffs[0] = dc;
-            let mut expected = vec![-99_i16; SIDE * stride];
-            let mut actual = vec![-99_i16; SIDE * stride];
+            let mut expected = vec![99_u8; SIDE * stride];
+            let mut actual = vec![99_u8; SIDE * stride];
             reference_reduced_idct(
                 &coeffs,
                 &mut expected,

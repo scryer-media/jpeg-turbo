@@ -132,7 +132,7 @@ unsafe fn descale_transpose_store_4rows(
     t1: int32x4_t,
     t2: int32x4_t,
     t3: int32x4_t,
-    out_ptr: *mut i16,
+    out_ptr: *mut u8,
     stride: usize,
 ) {
     // SAFETY: the caller gives a pointer that four rows of eight samples, `stride` apart,
@@ -164,10 +164,10 @@ unsafe fn descale_transpose_store_4rows(
         let row2 = vreinterpret_u8_u32(vzip1_u32(w1, w3));
         let row3 = vreinterpret_u8_u32(vzip2_u32(w1, w3));
 
-        vst1q_u16(out_ptr.cast(), vmovl_u8(row0));
-        vst1q_u16(out_ptr.add(stride).cast(), vmovl_u8(row1));
-        vst1q_u16(out_ptr.add(2 * stride).cast(), vmovl_u8(row2));
-        vst1q_u16(out_ptr.add(3 * stride).cast(), vmovl_u8(row3));
+        vst1_u8(out_ptr, row0);
+        vst1_u8(out_ptr.add(stride), row1);
+        vst1_u8(out_ptr.add(2 * stride), row2);
+        vst1_u8(out_ptr.add(3 * stride), row3);
     }
 }
 
@@ -185,7 +185,7 @@ pub(super) unsafe fn idct_pass2_4_factored_store(
     r7: int16x4_t,
     c0: int16x8_t,
     c1: int16x8_t,
-    out_ptr: *mut i16,
+    out_ptr: *mut u8,
     stride: usize,
 ) {
     // SAFETY: arithmetic on registers; the pointer is passed on under the terms it came
@@ -266,7 +266,7 @@ pub(super) unsafe fn idct_pass2_4_sparse_store(
     r3: int16x4_t,
     c0: int16x8_t,
     c1: int16x8_t,
-    out_ptr: *mut i16,
+    out_ptr: *mut u8,
     stride: usize,
 ) {
     // SAFETY: arithmetic on registers; the pointer is passed on under the terms it came

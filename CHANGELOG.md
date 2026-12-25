@@ -31,6 +31,10 @@ Decoding:
   refused, without holding all its coefficients.
 - `JpegDecoder::rows_plan` says how much memory `decode_rows` will take, and
   whether it decodes in bands.
+- The samples of an MCU row take a byte each, and are upsampled and converted
+  one or two rows at a time. zune-jpeg holds two bytes for each, and the whole
+  MCU row again after upsampling. With truncated images refused the MCU row
+  that waits for the next one is held as samples too, not as pixels.
 - `JpegDecoder::try_decode_rows` has a row callback that can stop the decode,
   and `JpegDecoder::decode_planes` hands out rows of the components as they are
   stored.

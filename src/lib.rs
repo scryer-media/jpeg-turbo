@@ -117,6 +117,7 @@ mod options;
 mod plan;
 #[cfg(test)]
 mod recovery_tests;
+mod rows;
 #[cfg(test)]
 mod rows_tests;
 mod scaled;

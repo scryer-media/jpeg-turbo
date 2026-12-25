@@ -8,17 +8,17 @@ use crate::JpegDecoder;
 
 static IDCT_CALLS: AtomicUsize = AtomicUsize::new(0);
 
-fn count_full(block: &mut [i32; 64], output: &mut [i16], stride: usize) {
+fn count_full(block: &mut [i32; 64], output: &mut [u8], stride: usize) {
     IDCT_CALLS.fetch_add(1, Ordering::Relaxed);
     crate::idct::scalar::idct_int(block, output, stride);
 }
 
-fn count_sparse(block: &mut [i32; 64], output: &mut [i16], stride: usize) {
+fn count_sparse(block: &mut [i32; 64], output: &mut [u8], stride: usize) {
     IDCT_CALLS.fetch_add(1, Ordering::Relaxed);
     crate::idct::scalar::idct4x4(block, output, stride);
 }
 
-fn count_dc(block: &mut [i32; 64], output: &mut [i16], stride: usize) {
+fn count_dc(block: &mut [i32; 64], output: &mut [u8], stride: usize) {
     IDCT_CALLS.fetch_add(1, Ordering::Relaxed);
     crate::idct::scalar::idct_int_1x1(block, output, stride);
 }

@@ -145,9 +145,9 @@ fn decode_into_returns_error_on_oom() {
     let mut output = vec![0u8; output_size];
 
     let (result, rejected) = {
-        // Smaller than MCU row/upsampling buffers for a 388px-wide image,
-        // larger than small fixed-size decoder structs.
-        let guard = AllocCapGuard::new(8 * 1024);
+        // Smaller than one MCU row of luma (400 * 16 bytes), larger than small
+        // fixed-size decoder structs.
+        let guard = AllocCapGuard::new(6 * 1024);
         let result = decoder.decode_into(&mut output);
         (result, guard.rejected())
     };
@@ -158,7 +158,7 @@ fn decode_into_returns_error_on_oom() {
     );
     assert!(
         rejected > 0,
-        "expected allocator cap to reject MCU/upsampling buffer allocation"
+        "expected allocator cap to reject MCU row allocation"
     );
 }
 
