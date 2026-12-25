@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 jpeg-oracle = { package = "oracle", path = "../oracle" }
+jpeg-turbo = { path = "../.." }
 
 # A workspace of its own, like the other tools.
 [workspace]

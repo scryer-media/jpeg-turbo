@@ -42,6 +42,7 @@ const PROGRESSIVE: c_int = 12;
 
 pub const SUBSAMPLING_444: c_int = 0;
 pub const SUBSAMPLING_420: c_int = 2;
+pub const COLORSPACE_YCBCR: c_int = 1;
 pub const COLORSPACE_CMYK: c_int = 3;
 pub const COLORSPACE_YCCK: c_int = 4;
 

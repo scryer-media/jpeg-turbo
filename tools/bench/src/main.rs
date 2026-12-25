@@ -1,12 +1,13 @@
 //! `bench decode` measures this crate's decoder against libjpeg-turbo's, and
-//! `bench encode` the encoders this crate is held to. The README describes
-//! both.
+//! `bench encode` and `bench time` this crate's encoder and those it is held to.
+//! The README describes them.
 
 mod decode;
 mod encode;
 mod encoders;
 mod memory;
 mod quality;
+mod time;
 
 use std::{
     env, fs,
@@ -19,11 +20,16 @@ static ALLOCATOR: memory::Counting = memory::Counting;
 
 const USAGE: &str = "\
 bench decode [--rounds N] [--tsv FILE] <JPEG file or folder>...
-bench encode [--ssimulacra2 PROGRAM] [--tsv FILE] <PPM file>...";
+bench encode [--ssimulacra2 PROGRAM] [--tsv FILE] <PPM file>...
+bench time [--rounds N] [--threads N] [--quality N] [--only TEXT] [--tsv FILE] <PPM file>...";
 
 #[derive(Default)]
 pub struct Arguments {
     pub rounds: Option<usize>,
+    pub threads: Option<u16>,
+    pub quality: Option<u32>,
+    /// Encoders whose name has none of these are left out.
+    pub only: Vec<String>,
     pub ssimulacra2: Option<PathBuf>,
     pub tsv: Option<PathBuf>,
     pub paths: Vec<PathBuf>,
@@ -39,6 +45,15 @@ impl Arguments {
                     Ok(rounds @ 1..) => arguments.rounds = Some(rounds),
                     _ => return Err("--rounds takes a number from 1".into()),
                 },
+                "--threads" => match value()?.parse() {
+                    Ok(threads @ 1..) => arguments.threads = Some(threads),
+                    _ => return Err("--threads takes a number from 1".into()),
+                },
+                "--quality" => match value()?.parse() {
+                    Ok(quality @ 1..=100) => arguments.quality = Some(quality),
+                    _ => return Err("--quality takes a number from 1 to 100".into()),
+                },
+                "--only" => arguments.only.push(value()?),
                 "--ssimulacra2" => arguments.ssimulacra2 = Some(value()?.into()),
                 "--tsv" => arguments.tsv = Some(value()?.into()),
                 _ if arg.starts_with("--") => return Err(format!("no option '{arg}'")),
@@ -64,6 +79,7 @@ fn main() -> ExitCode {
     let result = match args.next().as_deref() {
         Some("decode") => Arguments::read(args).and_then(|arguments| decode::run(&arguments)),
         Some("encode") => Arguments::read(args).and_then(|arguments| encode::run(&arguments)),
+        Some("time") => Arguments::read(args).and_then(|arguments| time::run(&arguments)),
         // Started by `decode`, to measure the memory of a process.
         Some("decode-once") => match (args.next(), args.next()) {
             (Some(mode), Some(path)) => decode::once(&mode, Path::new(&path)),

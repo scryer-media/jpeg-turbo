@@ -286,7 +286,7 @@ fn at_equal_quality(
 }
 
 /// Reads a binary PPM file with 8 bits per sample.
-fn ppm(file: &[u8]) -> Option<Picture> {
+pub fn ppm(file: &[u8]) -> Option<Picture> {
     let mut at = 0;
     let mut word = || {
         loop {
