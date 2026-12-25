@@ -7,7 +7,6 @@
  */
 
 //!Miscellaneous stuff
-#![allow(dead_code)]
 
 use core::cmp::max;
 use core::fmt;
@@ -60,35 +59,6 @@ pub const UN_ZIGZAG: [usize; 64 + 16] = [
     63, 63, 63, 63, 63, 63, 63, 63,
     63, 63, 63, 63, 63, 63, 63, 63
 ];
-
-/// Align data to a 16 byte boundary
-#[repr(align(16))]
-#[derive(Clone)]
-
-pub struct Aligned16<T: ?Sized>(pub T);
-
-impl<T> Default for Aligned16<T>
-where
-    T: Default,
-{
-    fn default() -> Self {
-        Aligned16(T::default())
-    }
-}
-
-/// Align data to a 32 byte boundary
-#[repr(align(32))]
-#[derive(Clone)]
-pub struct Aligned32<T: ?Sized>(pub T);
-
-impl<T> Default for Aligned32<T>
-where
-    T: Default,
-{
-    fn default() -> Self {
-        Aligned32(T::default())
-    }
-}
 
 /// Markers that identify different Start of Image markers
 /// They identify the type of encoding and whether the file use lossy(DCT) or

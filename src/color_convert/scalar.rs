@@ -23,7 +23,7 @@ pub(crate) const YUV_RND: i16 = (1 << (YUV_PREC - 1)) - 1;
 
 /// Limit values to 0 and 255
 #[inline]
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, dead_code)]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn clamp(a: i32) -> u8 {
     a.clamp(0, 255) as u8
 }

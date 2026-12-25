@@ -61,7 +61,7 @@ pub type ColorConvert16Ptr = fn(&[i16; 16], &[i16; 16], &[i16; 16], &mut [u8], &
 /// This encapsulates a dequantize and IDCT function which will carry out the
 /// following functions
 ///
-/// Multiply each 64 element block of `&mut [i16]` with `&Aligned32<[i32;64]>`
+/// Multiply each 64 element block of `&mut [i16]` with `&[i32; 64]`
 /// Carry out IDCT (type 3 dct) on ach block of 64 i16's
 pub type IDCTPtr = fn(&mut [i32; 64], &mut [i16], usize);
 
@@ -1217,21 +1217,5 @@ impl ImageInfo {
     /// found in the Start of frame header
     pub(crate) fn set_sof_marker(&mut self, marker: SOFMarkers) {
         self.sof = marker;
-    }
-
-    /// Set image x-density(dots per pixel)
-    ///
-    /// Found in the APP(0) marker
-    #[allow(dead_code)]
-    pub(crate) fn set_x(&mut self, sample: u16) {
-        self.x_density = sample;
-    }
-
-    /// Set image y-density
-    ///
-    /// Found in the APP(0) marker
-    #[allow(dead_code)]
-    pub(crate) fn set_y(&mut self, sample: u16) {
-        self.y_density = sample;
     }
 }

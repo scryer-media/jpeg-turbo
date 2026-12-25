@@ -38,8 +38,7 @@
     clippy::cast_possible_truncation,
     clippy::too_many_arguments,
     clippy::inline_always,
-    clippy::doc_markdown,
-    dead_code
+    clippy::doc_markdown
 )]
 
 #[cfg(target_arch = "x86")]
@@ -48,13 +47,6 @@ use core::arch::x86::*;
 use core::arch::x86_64::*;
 
 use crate::color_convert::scalar::{C_G_CB_COEF_2, C_G_CR_COEF_1, CB_CF, CR_CF, Y_CF, YUV_RND};
-
-pub union YmmRegister {
-    // both are 32 when using std::mem::size_of
-    mm256: __m256i,
-    // for avx color conversion
-    array: [i16; 16],
-}
 
 const R_AVX_COEF: i32 = i32::from_ne_bytes([CR_CF.to_ne_bytes()[0], CR_CF.to_ne_bytes()[1], 0, 0]);
 const B_AVX_COEF: i32 = i32::from_ne_bytes([0, 0, CB_CF.to_ne_bytes()[0], CB_CF.to_ne_bytes()[1]]);

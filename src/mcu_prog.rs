@@ -859,7 +859,6 @@ pub(crate) struct FinishState {
     scratch: crate::worker::Scratch,
     tmp: [i32; DCT_BLOCK],
     fused_u8: bool,
-    #[allow(dead_code)]
     simd: u8,
     pixels_written: usize,
 }
@@ -997,7 +996,6 @@ fn class_from_coeffs(q: &[i16]) -> u8 {
 }
 
 /// Dequantize what the transform of `class` reads into `tmp`.
-#[allow(dead_code)]
 #[inline(always)]
 fn dequant_class(class: u8, qt_slice: &[i16], qt_table: &[i32; 64], tmp: &mut [i32; 64]) {
     if class == 1 {
