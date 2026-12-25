@@ -22,11 +22,11 @@ include = [
     "/COPYRIGHT.md",
 ]
 
-# `fuzz` is a cargo-fuzz crate with a nightly compiler of its own, and
-# `same-pixels` needs a second decoder that is not in the repository.
+# `fuzz` is a cargo-fuzz crate with a nightly compiler of its own, and each tool
+# compares with something that is not in the repository.
 [workspace]
 members = ["xtask"]
-exclude = ["fuzz", "tools/same-pixels"]
+exclude = ["fuzz", "tools/bench", "tools/oracle", "tools/same-pixels"]
 resolver = "3"
 
 [dependencies]

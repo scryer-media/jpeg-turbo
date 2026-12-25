@@ -30,8 +30,9 @@ code from it.
   the rows.
 - `src/idct/`, `src/color_convert/` and `src/upsampler/` hold the portable code
   and the vector kernels.
-- `fuzz/` is the fuzz target, and `tools/same-pixels/` compares two versions of
-  the decoder. Each is a workspace of its own.
+- `fuzz/` holds the fuzz targets, `tools/same-pixels/` compares two versions of
+  the decoder, `tools/oracle/` compares it with libjpeg-turbo, and
+  `tools/bench/` measures both. Each is a workspace of its own.
 - `xtask/` holds the repository tasks. `docs/` holds written summaries.
 
 ## Divergence rules
