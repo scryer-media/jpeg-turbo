@@ -150,10 +150,10 @@ impl<'a> EncodeOptions<'a> {
 
     /// How many chroma samples to keep.
     ///
-    /// By default the quality decides, as in mozjpeg's `cjpeg`: 4:2:0 below
-    /// 80, 4:2:2 from 80 and 4:4:4 from 90. At a low quality the bits that
-    /// more chroma takes are better spent on luma; at a high one the loss of
-    /// chroma would be the largest error left.
+    /// By default the quality decides: 4:2:0 below 80 and 4:4:4 from 80. At a
+    /// low quality the bits that more chroma takes are better spent on luma; at
+    /// a high one the loss of chroma would be the largest error left. 4:2:2 is
+    /// only written when it is asked for.
     pub const fn with_subsampling(mut self, subsampling: Subsampling) -> Self {
         self.subsampling = Some(subsampling);
         self
@@ -286,8 +286,7 @@ impl<'a> EncodeOptions<'a> {
 
     fn chosen_subsampling(&self) -> Subsampling {
         self.subsampling.unwrap_or(match self.quality {
-            90.. => Subsampling::S444,
-            80.. => Subsampling::S422,
+            80.. => Subsampling::S444,
             _ => Subsampling::S420,
         })
     }

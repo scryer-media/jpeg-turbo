@@ -430,12 +430,7 @@ fn scans_do_not_change_the_picture() {
 #[test]
 fn quality_decides_the_subsampling() {
     let image = smooth(32, 32);
-    for (quality, subsampling) in [
-        (79, Subsampling::S420),
-        (80, Subsampling::S422),
-        (89, Subsampling::S422),
-        (90, Subsampling::S444),
-    ] {
+    for (quality, subsampling) in [(79, Subsampling::S420), (80, Subsampling::S444)] {
         let options = EncodeOptions::new(quality);
         assert!(encode(&image, &options) == encode(&image, &options.with_subsampling(subsampling)));
     }

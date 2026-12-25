@@ -82,8 +82,8 @@ tables are the default; `with_quant_tables` chooses those of mozjpeg or of the
 standard, on the scale of libjpeg. The defaults make the smallest file:
 progressive, with the scans, the Huffman tables and the levels of each block
 chosen for the picture. `EncodeOptions` turns each of them off, for speed or for
-a baseline file. Chroma is 4:2:0 below quality 80, 4:2:2 from 80 and 4:4:4 from
-90, unless `with_subsampling` says otherwise.
+a baseline file. Chroma is 4:2:0 below quality 80 and 4:4:4 from 80, unless
+`with_subsampling` says otherwise.
 
 `with_trellis(false)` is faster, and makes larger files.
 `with_adaptive_quantization(true)` then drops fine detail where the picture is
