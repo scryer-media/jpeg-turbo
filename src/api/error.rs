@@ -79,7 +79,8 @@ pub enum Unsupported {
     Precision(u8),
     /// This many components; 1, 3 and 4 are read.
     Components(u8),
-    /// Sampling factors that cannot be brought to one size.
+    /// A sampling factor that does not divide the largest one, as 2 does not
+    /// divide 3.
     Sampling,
     /// Components that are in no known colour space.
     Color,

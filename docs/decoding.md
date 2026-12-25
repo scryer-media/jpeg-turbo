@@ -23,10 +23,8 @@ The sampling factors give the size of each component beside the others:
   grey alone.
 - `Other` is any other whose factors all divide the largest one, such as two
   chroma components of different sizes, or chroma of a third of the width.
-- A frame with a factor that does not divide the largest one, such as 2 beside 3,
-  is refused. So are two rare kinds: one with vertical factors of both 4 and 2,
-  and one where a component has every row but a third or a quarter of the width,
-  beside others with fewer rows.
+- A frame with a factor that does not divide the largest one in its direction,
+  such as 2 beside 3, is refused. All others are read.
 
 ## Files that are refused
 
@@ -39,7 +37,7 @@ The sampling factors give the size of each component beside the others:
 | `Unsupported(Lossless)`, `Unsupported(Arithmetic)`, `Unsupported(Hierarchical)` | with these kinds of coding |
 | `Unsupported(Precision(bits))` | with samples that do not have 8 bits |
 | `Unsupported(Components(count))` | that do not have 1, 3 or 4 components |
-| `Unsupported(Sampling)` | with the sampling factors named above |
+| `Unsupported(Sampling)` | with a sampling factor that does not divide the largest one |
 | `Unsupported(Color)` | whose components are in no known colour space |
 | `Unsupported(LateHeight)` | that give their height after the picture data |
 | `Malformed(part)` | that break the format |

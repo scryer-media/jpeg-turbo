@@ -236,31 +236,16 @@ fn options(frame: &Frame, colorspace: ColorSpace) -> DecoderOptions {
 
 /// Refuses sampling factors that do not divide the largest ones, which the
 /// decoder refuses too, but only once it gets to the data.
-///
-/// The other factors refused here are ones for which the decoder does not
-/// bring all components to the same number of rows, and gives an error as if
-/// the data were damaged. They have two rows of blocks beside four, or a
-/// component of all rows that is repeated across, except where every one has
-/// two rows of blocks and the first is not among the repeated ones.
 fn check_sampling(frame: &Frame) -> Result<(), DecodeError> {
     let factors = frame.factors();
     let across = factors.iter().map(|factor| factor.0).max().unwrap_or(1);
     let down = factors.iter().map(|factor| factor.1).max().unwrap_or(1);
-    let all_rows = factors.iter().all(|factor| factor.1 == down);
-    for (i, &(h, v)) in factors.iter().enumerate() {
-        if !across.is_multiple_of(h) || !down.is_multiple_of(v) {
-            return Err(Unsupported::Sampling.into());
-        }
-        // Two samples for each one are interpolated, where there are more
-        // than two in a row, and all else is repeated.
-        let samples = (frame.width * u32::from(h)).div_ceil(u32::from(across));
-        let repeated = across / h > 2 || (across / h == 2 && samples <= 2);
-        let uneven = down > 1 && v == down && (down > 2 || !all_rows || i == 0);
-        if (down == 4 && v == 2) || (repeated && uneven) {
-            return Err(Unsupported::Sampling.into());
-        }
+    let divide = |&(h, v): &(u8, u8)| across.is_multiple_of(h) && down.is_multiple_of(v);
+    if factors.iter().all(divide) {
+        Ok(())
+    } else {
+        Err(Unsupported::Sampling.into())
     }
-    Ok(())
 }
 
 fn error(error: DecodeErrors) -> DecodeError {

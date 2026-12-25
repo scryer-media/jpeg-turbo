@@ -610,15 +610,8 @@ fn what_cannot_be_read_is_named() {
             "case {i}"
         );
     }
-    // Sampling factors that do not divide the largest one, and a component
-    // with half of four rows.
-    for factors in [
-        [0x13, 0x12, 0x12],
-        [0x31, 0x21, 0x21],
-        [0x22, 0x13, 0x11],
-        [0x14, 0x12, 0x11],
-        [0x11, 0x14, 0x22],
-    ] {
+    // Sampling factors that do not divide the largest one.
+    for factors in [[0x13, 0x12, 0x12], [0x31, 0x21, 0x21], [0x22, 0x13, 0x11]] {
         let file = flat(&factors.map(|factor| (factor, 200)));
         assert_eq!(
             read(&file, DecodeLimits::default()).unwrap_err(),
@@ -627,18 +620,28 @@ fn what_cannot_be_read_is_named() {
     }
 }
 
-/// Every file that `read` accepts decodes, whatever its sampling factors.
+/// A file is read when its sampling factors divide the largest ones, and then
+/// it decodes.
 #[test]
-fn every_sampling_that_is_accepted_decodes() {
-    const FACTORS: [u8; 10] = [0x11, 0x12, 0x13, 0x14, 0x21, 0x22, 0x24, 0x31, 0x41, 0x42];
+fn every_sampling_whose_factors_divide_the_largest_decodes() {
     let mut accepted = 0;
-    for i in 0..1000 {
-        let factors = [i / 100, i / 10 % 10, i % 10].map(|i| FACTORS[i]);
+    for i in 0..1 << 12 {
+        // Each factor from 1 to 4.
+        let factors = [i >> 8, i >> 4 & 15, i & 15].map(|i| ((i & 12) << 2 | (i & 3)) as u8 + 0x11);
+        let divide = [4, 0].into_iter().all(|shift| {
+            let sides = factors.map(|factor| factor >> shift & 15);
+            let largest = sides.into_iter().max().unwrap();
+            sides.into_iter().all(|side| largest % side == 0)
+        });
         let file = flat(&factors.map(|factor| (factor, 200)));
         let still = match read(&file, DecodeLimits::default()) {
-            Ok(still) => still,
+            Ok(still) => {
+                assert!(divide, "{factors:x?}");
+                still
+            }
             Err(error) => {
                 assert_eq!(error, Unsupported::Sampling.into(), "{factors:x?}");
+                assert!(!divide, "{factors:x?}");
                 continue;
             }
         };
@@ -647,7 +650,8 @@ fn every_sampling_that_is_accepted_decodes() {
         assert_eq!(still.to_rgb8(), Ok(pixels), "{factors:x?}");
         assert_eq!(still.to_gray8(), Ok(vec![200; 64]), "{factors:x?}");
     }
-    assert!(accepted > 200, "{accepted}");
+    // 34 of the 64 in each direction.
+    assert_eq!(accepted, 34 * 34);
 }
 
 #[test]
