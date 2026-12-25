@@ -468,13 +468,13 @@ fn energy(block: &Block) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        super::{QuantTables, huffman::Table, tables::STANDARD_HUFFMAN},
+        super::{huffman::Table, quant::IMAGE_MAGICK, tables::STANDARD_HUFFMAN},
         *,
     };
 
     #[test]
     fn levels_are_near_the_plain_ones_and_cost_no_more_bits() {
-        let quantizer = Quantizer::new(QuantTables::ImageMagick, false, 75);
+        let quantizer = Quantizer::scaled(&IMAGE_MAGICK, 75);
         let [dc, ac] = STANDARD_HUFFMAN[0]
             .each_ref()
             .map(|t| Table::from(t).codes());

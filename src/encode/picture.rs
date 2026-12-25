@@ -5,21 +5,23 @@
 //! the units are written at once. In any other the coefficients of the whole
 //! picture are kept, in 16 bits each.
 
-use std::ops::Range;
+use std::{iter::repeat, ops::Range};
 
 use super::{
-    Block, EncodeError, EncodeOptions, Subsampling,
+    Block, EncodeError, EncodeOptions, QuantTables, Subsampling,
+    adaptive::Field,
     bits::{AC, Counter, DC, Sink, TABLES, Writer},
     deringing,
     entropy::{Coder, Scan},
     fdct,
     huffman::{Codes, Counts, Table},
+    jpegli::{self, DeadZone},
     markers::{self, Sampling},
     parallel,
-    quant::Quantizer,
+    quant::{IMAGE_MAGICK, Quantizer},
     samples,
     scans::{self, Candidate, Found, Make},
-    tables::{STANDARD_HUFFMAN, Standard},
+    tables::{ANNEX_K_CHROMA, ANNEX_K_LUMA, STANDARD_HUFFMAN, Standard},
     tally::Tally,
     trellis::{self, Trellis},
 };
@@ -39,6 +41,47 @@ impl Pixels {
             Self::Rgba => 4,
             Self::Gray => 1,
         }
+    }
+}
+
+/// What turns the coefficients of a component into levels.
+struct Levels {
+    quantizer: Quantizer,
+    /// For adaptive quantization.
+    zone: Option<DeadZone>,
+    /// Blocks of luma to a block of this component, across and down.
+    across: usize,
+    down: usize,
+}
+
+impl Levels {
+    /// The nearest levels, without those in the dead zone.
+    fn plain(&self, coefficients: &Block, strength: f32) -> Block {
+        let mut levels = self.quantizer.quantize(coefficients);
+        if let Some(zone) = &self.zone {
+            zone.clear(coefficients, strength, &mut levels);
+        }
+        levels
+    }
+}
+
+/// The strengths of the luma blocks for adaptive quantization, from the first
+/// row of blocks that a component holds, or none.
+#[derive(Clone, Copy)]
+struct Strengths<'a> {
+    values: &'a [f32],
+    /// Blocks in a row.
+    stride: usize,
+}
+
+impl Strengths<'_> {
+    /// Those for a row of a component's blocks. A block of chroma gets that of
+    /// the first block of luma in its place.
+    fn row(&self, levels: &Levels, row: usize) -> impl Iterator<Item = f32> {
+        let start = row * levels.down * self.stride;
+        let row = self.values.get(start..start + self.stride);
+        let row = row.unwrap_or_default().iter().step_by(levels.across);
+        row.copied().chain(repeat(0.0))
     }
 }
 
@@ -80,8 +123,9 @@ impl Component {
         self.filled == self.vertical * 8 || self.before + self.filled == self.height
     }
 
-    /// Transforms the samples of a row of units and appends the blocks. Those
-    /// without samples of the picture stay empty.
+    /// Transforms the samples of a row of units and appends the blocks, which
+    /// hold levels when `plain`, and coefficients otherwise. Those without
+    /// samples of the picture stay empty.
     fn transform(&mut self, quantizer: &Quantizer, plain: bool, deringing: bool) {
         #[cfg(target_arch = "x86_64")]
         if super::kernels::has_avx2() {
@@ -139,11 +183,12 @@ impl Component {
         }
     }
 
-    /// Chooses levels with the code lengths given, a row of units at a time.
-    fn quantize(&mut self, quantizer: &Quantizer, dc: &Codes, ac: &Codes) {
-        let mut trellis = Trellis::new(quantizer, dc, ac);
+    /// Turns coefficients into levels: with the trellis when it is given the DC
+    /// and AC codes, and otherwise with the strengths.
+    fn quantize(&mut self, levels: &Levels, strengths: Strengths, codes: Option<[&Codes; 2]>) {
+        let mut trellis = codes.map(|[dc, ac]| Trellis::new(&levels.quantizer, dc, ac));
         for band in self.bands(1) {
-            band.quantize(&mut trellis);
+            band.quantize(levels, strengths, trellis.as_mut());
         }
     }
 
@@ -151,9 +196,10 @@ impl Component {
     fn bands(&mut self, units: usize) -> impl Iterator<Item = Band<'_>> {
         let (stride, wide, vertical) = (self.stride, self.blocks_wide, self.vertical);
         let blocks = &mut self.blocks[..self.blocks_high * stride];
-        let bands = blocks.chunks_mut(stride * vertical * units);
-        bands.map(move |blocks| Band {
+        let bands = blocks.chunks_mut(stride * vertical * units).enumerate();
+        bands.map(move |(number, blocks)| Band {
             blocks,
+            first: number * vertical * units,
             stride,
             wide,
             vertical,
@@ -185,6 +231,8 @@ impl Component {
 /// picture are left out.
 struct Band<'a> {
     blocks: &'a mut [Block],
+    /// The number of its first row of blocks.
+    first: usize,
     stride: usize,
     /// Blocks in a row that hold samples of the picture.
     wide: usize,
@@ -193,13 +241,24 @@ struct Band<'a> {
 }
 
 impl Band<'_> {
-    fn quantize(self, trellis: &mut Trellis<'_>) {
+    fn quantize(self, levels: &Levels, strengths: Strengths, trellis: Option<&mut Trellis<'_>>) {
+        let rows = self.blocks.chunks_exact_mut(self.stride);
+        let rows = rows.map(|row| &mut row[..self.wide]).enumerate();
+        let Some(trellis) = trellis else {
+            for (at, row) in rows {
+                let strengths = strengths.row(levels, self.first + at);
+                for (block, strength) in row.iter_mut().zip(strengths) {
+                    *block = levels.plain(block, strength);
+                }
+            }
+            return;
+        };
         let mut before = 0;
-        for (at, row) in self.blocks.chunks_exact_mut(self.stride).enumerate() {
+        for (at, row) in rows {
             if at % self.vertical == 0 {
                 before = 0;
             }
-            trellis.row(&mut row[..self.wide], &mut before);
+            trellis.row(row, &mut before);
         }
     }
 }
@@ -470,8 +529,10 @@ pub(super) struct Picture<'a> {
     rows: usize,
     subsampling: Subsampling,
     components: Vec<Component>,
-    /// For luma and for chroma.
-    quantizers: [Quantizer; 2],
+    /// For each component.
+    levels: Vec<Levels>,
+    /// For adaptive quantization.
+    field: Option<Field>,
     /// Chroma of one row, or of two, before it is halved.
     wide: [Vec<u8>; 4],
     header: Vec<u8>,
@@ -493,11 +554,27 @@ fn fill_right(row: &mut [u8], width: usize) {
     row[width..].fill(last);
 }
 
-/// The quantizers for luma and for chroma.
-pub(super) fn quantizers(options: &EncodeOptions<'_>) -> [Quantizer; 2] {
+/// The quantizer of each component. Without `subsampling` the picture is grey.
+pub(super) fn quantizers(
+    options: &EncodeOptions<'_>,
+    subsampling: Option<Subsampling>,
+) -> Vec<Quantizer> {
     // The estimate of the memory is asked for before the quality is checked.
     let quality = options.quality.clamp(1, 100);
-    [false, true].map(|chroma| Quantizer::new(options.quant_tables, chroma, quality))
+    let count = if subsampling.is_some() { 3 } else { 1 };
+    let quantizer = |number| {
+        let basic = match (options.quant_tables, number) {
+            (QuantTables::AnnexK, 0) => &ANNEX_K_LUMA,
+            (QuantTables::AnnexK, _) => &ANNEX_K_CHROMA,
+            (QuantTables::ImageMagick, _) => &IMAGE_MAGICK,
+            (QuantTables::Jpegli, _) => {
+                let halved = subsampling == Some(Subsampling::S420);
+                return Quantizer::of(jpegli::table(number, quality, halved));
+            }
+        };
+        Quantizer::scaled(basic, quality)
+    };
+    (0..count).map(quantizer).collect()
 }
 
 /// Bytes of the samples and the coefficients that are kept while a picture is
@@ -515,9 +592,20 @@ pub(super) fn memory(
     let row = units_wide * (h * v + chroma) * 64;
     let kept = if options.is_direct() { 1 } else { units_high };
     let halved = if h > 1 { units_wide * h * 8 * 4 } else { 0 };
+    let field = if options.is_adaptive() {
+        let wide = width.div_ceil(8);
+        let kept = if options.is_direct() {
+            2 * v
+        } else {
+            height.div_ceil(8)
+        };
+        Field::memory(wide, kept)
+    } else {
+        0
+    };
     row.checked_mul(2)?
         .checked_mul(kept)?
-        .checked_add(row + halved)
+        .checked_add(row + halved + field)
 }
 
 impl<'a> Picture<'a> {
@@ -529,27 +617,32 @@ impl<'a> Picture<'a> {
         height: u16,
         subsampling: Option<Subsampling>,
     ) -> Result<Self, EncodeError> {
-        let quantizers = quantizers(options);
-        // One table is enough when both are the same.
-        let same = quantizers[0].table == quantizers[1].table;
-        let tables = quantizers.each_ref().map(|quantizer| quantizer.table);
-        let used = if same || subsampling.is_none() { 1 } else { 2 };
-
         let (h, v) = subsampling.map_or((1, 1), Subsampling::factors);
         let factors: &[(usize, usize)] = match subsampling {
             None => &[(1, 1)],
             Some(_) => &[(h, v), (1, 1), (1, 1)],
         };
+        let quantizers = quantizers(options, subsampling);
+
+        // Each table is written once.
+        let mut tables: Vec<[u8; 64]> = Vec::with_capacity(factors.len());
         let sampling: Vec<Sampling> = factors
             .iter()
-            .enumerate()
-            .map(|(number, &(horizontal, vertical))| Sampling {
-                horizontal: horizontal as u8,
-                vertical: vertical as u8,
-                table: u8::from(number > 0 && !same),
+            .zip(&quantizers)
+            .map(|(&(horizontal, vertical), quantizer)| {
+                let known = tables.iter().position(|table| *table == quantizer.table);
+                let table = known.unwrap_or(tables.len());
+                if known.is_none() {
+                    tables.push(quantizer.table);
+                }
+                Sampling {
+                    horizontal: horizontal as u8,
+                    vertical: vertical as u8,
+                    table: table as u8,
+                }
             })
             .collect();
-        let mut header = markers::header(options, width, height, &sampling, &tables[..used]);
+        let mut header = markers::header(options, width, height, &sampling, &tables);
 
         let direct = options.is_direct().then(|| {
             let scan = Scan::sequential(factors.len());
@@ -568,6 +661,25 @@ impl<'a> Picture<'a> {
         if memory(options, width, height, subsampling).is_none() {
             return Err(EncodeError::TooLarge);
         }
+        let zones = options.is_adaptive().then(|| {
+            let tables: Vec<_> = quantizers.iter().map(|quantizer| quantizer.table).collect();
+            DeadZone::of(&tables)
+        });
+        let field = options
+            .is_adaptive()
+            .then(|| Field::new(width.div_ceil(8), quantizers[0].table[1]));
+        let levels = quantizers
+            .into_iter()
+            .zip(factors)
+            .enumerate()
+            .map(|(number, (quantizer, &(horizontal, vertical)))| Levels {
+                quantizer,
+                zone: zones.as_ref().map(|zones| zones[number].clone()),
+                across: h / horizontal,
+                down: v / vertical,
+            })
+            .collect();
+
         let units_wide = width.div_ceil(8 * h);
         let units_high = height.div_ceil(8 * v);
         let kept = if direct.is_some() { 1 } else { units_high };
@@ -602,7 +714,8 @@ impl<'a> Picture<'a> {
             rows: 0,
             subsampling: subsampling.unwrap_or(Subsampling::S444),
             components,
-            quantizers,
+            levels,
+            field,
             wide: [
                 zeroed(halved)?,
                 zeroed(halved)?,
@@ -671,6 +784,9 @@ impl<'a> Picture<'a> {
             }
         }
         fill_right(luma, width);
+        if let Some(field) = &mut self.field {
+            field.push(luma);
+        }
         self.rows += 1;
         self.advance();
     }
@@ -683,6 +799,9 @@ impl<'a> Picture<'a> {
         let out = component.next_row();
         out[..width].copy_from_slice(&row[..width]);
         fill_right(out, width);
+        if let (0, Some(field)) = (plane, &mut self.field) {
+            field.push(out);
+        }
     }
 
     /// Takes all planes at once: `row` gives the row of a plane.
@@ -706,19 +825,45 @@ impl<'a> Picture<'a> {
         if !self.components.iter().all(Component::is_ready) {
             return;
         }
-        let trellis = self.options.trellis;
-        for (number, component) in self.components.iter_mut().enumerate() {
-            let quantizer = &self.quantizers[usize::from(number > 0)];
-            component.transform(quantizer, !trellis, self.options.deringing);
+        let options = self.options;
+        if let Some(field) = &mut self.field {
+            if self.rows == self.height {
+                let unit = 8 * self.components[0].vertical;
+                field.finish(self.height.next_multiple_of(unit));
+            }
+            // The strengths of the units before these are there now.
+            if self.direct.is_some() {
+                self.write_units();
+            }
         }
+        // What is not quantized yet waits for the strengths, or for the codes.
+        let plain = !options.trellis && !options.is_adaptive();
+        for (component, levels) in self.components.iter_mut().zip(&self.levels) {
+            component.transform(&levels.quantizer, plain, options.deringing);
+        }
+        if self.direct.is_some() && self.field.is_none() {
+            self.write_units();
+        }
+    }
+
+    /// Writes the row of units that is held, if there is one, to a file with
+    /// one scan.
+    fn write_units(&mut self) {
         let Some(direct) = &mut self.direct else {
             return;
         };
-        for (number, component) in self.components.iter_mut().enumerate() {
-            if trellis {
-                let chroma = usize::from(number > 0);
-                let [dc, ac] = [DC, AC].map(|table| &direct.codes[table + chroma]);
-                component.quantize(&self.quantizers[chroma], dc, ac);
+        if self.components[0].blocks.is_empty() {
+            return;
+        }
+        let options = &self.options;
+        let strengths = strengths(self.field.as_ref(), &self.components);
+        let levels = self.components.iter_mut().zip(&self.levels);
+        for (number, (component, levels)) in levels.enumerate() {
+            let chroma = usize::from(number > 0);
+            let codes = [DC, AC].map(|table| &direct.codes[table + chroma]);
+            let codes = options.trellis.then_some(codes);
+            if options.trellis || options.is_adaptive() {
+                component.quantize(levels, strengths, codes);
             }
             component.fill_units();
         }
@@ -728,6 +873,9 @@ impl<'a> Picture<'a> {
             &mut direct.coder,
             &mut direct.writer,
         );
+        if let Some(field) = &mut self.field {
+            field.forget(self.components[0].vertical);
+        }
         for component in &mut self.components {
             component.blocks.clear();
             component.blocks_high = 0;
@@ -736,6 +884,8 @@ impl<'a> Picture<'a> {
 
     /// Ends the file. All rows have been taken.
     pub(super) fn finish(mut self) -> Vec<u8> {
+        // With adaptive quantization the last units are still there.
+        self.write_units();
         if let Some(mut direct) = self.direct {
             direct.coder.end(&mut direct.writer);
             let mut out = direct.writer.finish();
@@ -746,8 +896,15 @@ impl<'a> Picture<'a> {
         let options = &self.options;
         let interval = options.restart_interval;
         let threads = usize::from(options.threads);
-        if options.trellis {
-            choose_levels(options, &mut self.components, &self.quantizers, threads);
+        if options.trellis || options.is_adaptive() {
+            let strengths = strengths(self.field.as_ref(), &self.components);
+            choose_levels(
+                options,
+                &mut self.components,
+                &self.levels,
+                strengths,
+                threads,
+            );
         }
         self.components.iter_mut().for_each(Component::fill_units);
 
@@ -822,33 +979,45 @@ pub(super) const BAND_BLOCKS: usize = 2048;
 fn choose_levels(
     options: &EncodeOptions<'_>,
     components: &mut [Component],
-    quantizers: &[Quantizer; 2],
+    levels: &[Levels],
+    strengths: Strengths<'_>,
     threads: usize,
 ) {
-    let quantizer = |number: usize| &quantizers[usize::from(number > 0)];
     let mut codes: Vec<Option<[Codes; 2]>> = components.iter().map(|_| None).collect();
-    let work = components.iter().zip(&mut codes).enumerate().collect();
-    parallel::each(threads, work, |(number, (component, codes))| {
-        *codes = Some(lengths(options, component, number, quantizer(number)));
-    });
+    if options.trellis {
+        let work = components.iter().zip(&mut codes).enumerate().collect();
+        parallel::each(threads, work, |(number, (component, codes))| {
+            let quantizer = &levels[number].quantizer;
+            *codes = Some(lengths(options, component, number, quantizer));
+        });
+    }
+    let codes = codes
+        .iter()
+        .map(|codes| codes.as_ref().map(<[Codes; 2]>::each_ref));
+    let work = components.iter_mut().zip(levels).zip(codes);
 
     if threads < 2 {
-        for (number, (component, codes)) in components.iter_mut().zip(&codes).enumerate() {
-            if let Some([dc, ac]) = codes {
-                component.quantize(quantizer(number), dc, ac);
-            }
+        for ((component, levels), codes) in work {
+            component.quantize(levels, strengths, codes);
         }
         return;
     }
     let mut bands = Vec::new();
-    for (number, (component, codes)) in components.iter_mut().zip(&codes).enumerate() {
+    for ((component, levels), codes) in work {
         let units = BAND_BLOCKS.div_ceil(component.stride * component.vertical);
-        let Some(codes) = codes else { continue };
-        bands.extend(component.bands(units).map(|band| (number, codes, band)));
+        bands.extend(component.bands(units).map(|band| (levels, codes, band)));
     }
-    parallel::each(threads, bands, |(number, [dc, ac], band)| {
-        band.quantize(&mut Trellis::new(quantizer(number), dc, ac));
+    parallel::each(threads, bands, |(levels, codes, band)| {
+        let mut trellis = codes.map(|[dc, ac]| Trellis::new(&levels.quantizer, dc, ac));
+        band.quantize(levels, strengths, trellis.as_mut());
     });
+}
+
+fn strengths<'a>(field: Option<&'a Field>, components: &[Component]) -> Strengths<'a> {
+    Strengths {
+        values: field.map_or(&[], Field::strengths),
+        stride: components[0].blocks_wide,
+    }
 }
 
 /// The codes whose lengths the trellis weighs: those that would suit the levels

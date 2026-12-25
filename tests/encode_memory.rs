@@ -88,20 +88,25 @@ fn pictures(w: u32, h: u32) -> [Vec<u8>; 3] {
 
 /// Calls `check` with options, and whether they keep the whole picture.
 fn each_mode(mut check: impl FnMut(&EncodeOptions<'_>, bool)) {
+    // Each is with trellis, adaptive or neither.
+    let quantizers = [(true, false), (false, true), (false, false)];
     for quality in [1, 80, 100] {
         for subsampling in [Subsampling::S420, Subsampling::S444] {
-            for mode in 0..5 {
-                for threads in [1, 8] {
-                    check(
-                        &EncodeOptions::new(quality)
-                            .with_subsampling(subsampling)
-                            .with_threads(threads)
-                            .with_scan_search(mode == 0)
-                            .with_progressive(mode < 2)
-                            .with_optimized_huffman(mode < 3)
-                            .with_trellis(mode != 4),
-                        mode < 3,
-                    );
+            for mode in 0..4 {
+                for (trellis, adaptive) in quantizers {
+                    for threads in [1, 8] {
+                        check(
+                            &EncodeOptions::new(quality)
+                                .with_subsampling(subsampling)
+                                .with_threads(threads)
+                                .with_scan_search(mode == 0)
+                                .with_progressive(mode < 2)
+                                .with_optimized_huffman(mode < 3)
+                                .with_trellis(trellis)
+                                .with_adaptive_quantization(adaptive),
+                            mode < 3,
+                        );
+                    }
                 }
             }
         }
@@ -158,7 +163,11 @@ fn rows_are_not_kept_for_a_file_that_is_written_at_once() {
         .with_progressive(false)
         .with_optimized_huffman(false);
     let (w, h) = (640, 3000);
-    let (file, taken) = measure(&pictures(w, h)[1], w, h, &options);
-    // The file may be there twice while it grows, and half as much again.
-    assert!(taken <= 3 * file + 200_000, "took {taken} for {file}");
+    let pixels = &pictures(w, h)[1];
+    let adaptive = options.with_trellis(false).with_adaptive_quantization(true);
+    for options in [options, adaptive] {
+        let (file, taken) = measure(pixels, w, h, &options);
+        // The file may be there twice while it grows, and half as much again.
+        assert!(taken <= 3 * file + 200_000, "took {taken} for {file}");
+    }
 }

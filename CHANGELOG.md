@@ -60,6 +60,10 @@ The first version of the fork. An image decodes to the pixels `zune-jpeg`
 - Writes progressive and baseline files in 4:4:4, 4:2:2 and 4:2:0 and in grey,
   with trellis quantization, a search for the best scans and Huffman tables made
   for the picture. The defaults are those of mozjpeg.
+- The quantization tables are those of jpegli by default; those of mozjpeg and
+  of annex K can be chosen.
+- Quantizes adaptively, as jpegli does, when the trellis is off and
+  `with_adaptive_quantization` is set.
 - Writes ICC profiles, Exif, XMP and restart markers.
 - `EncodeOptions::with_threads` divides the choice of the levels and the coding
   of the scans among as many threads as it is given. The file is the same for

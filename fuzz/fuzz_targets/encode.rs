@@ -32,7 +32,8 @@ struct Input<'a> {
     trellis: bool,
     scan_search: bool,
     deringing: bool,
-    annex_k: bool,
+    adaptive: bool,
+    tables: QuantTables,
     restart_interval: u16,
     icc_profile: &'a [u8],
     exif: &'a [u8],
@@ -58,7 +59,12 @@ impl<'a> Arbitrary<'a> for Input<'a> {
             trellis: input.arbitrary()?,
             scan_search: input.arbitrary()?,
             deringing: input.arbitrary()?,
-            annex_k: input.arbitrary()?,
+            adaptive: input.arbitrary()?,
+            tables: *input.choose(&[
+                QuantTables::Jpegli,
+                QuantTables::ImageMagick,
+                QuantTables::AnnexK,
+            ])?,
             restart_interval: input.arbitrary()?,
             icc_profile: input.arbitrary()?,
             exif: input.arbitrary()?,
@@ -102,11 +108,8 @@ fn options<'a>(input: &Input<'a>) -> EncodeOptions<'a> {
         .with_icc_profile(input.icc_profile)
         .with_exif(input.exif)
         .with_xmp(input.xmp)
-        .with_quant_tables(if input.annex_k {
-            QuantTables::AnnexK
-        } else {
-            QuantTables::ImageMagick
-        });
+        .with_adaptive_quantization(input.adaptive)
+        .with_quant_tables(input.tables);
     match input.subsampling.map(|number| number % 3) {
         None => options,
         Some(0) => options.with_subsampling(Subsampling::S420),

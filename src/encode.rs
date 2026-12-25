@@ -11,15 +11,21 @@
 //! - The Huffman tables are made for the picture
 //!   ([`EncodeOptions::with_optimized_huffman`]).
 //!
-//! The parameters are those of mozjpeg, from which much of this is ported. The
-//! files that hold ported code say what it is and where it comes from.
+//! Without the first, the levels are rounded, or rounded and cleared where the
+//! picture hides it ([`EncodeOptions::with_adaptive_quantization`]).
+//!
+//! Much of this is ported from mozjpeg, whose parameters it has, and the
+//! quantization tables are those of jpegli. The files that hold ported code say
+//! what it is and where it comes from.
 
+mod adaptive;
 mod bits;
 mod deringing;
 mod entropy;
 mod error;
 mod fdct;
 mod huffman;
+mod jpegli;
 mod kernels;
 mod markers;
 mod masks;
@@ -75,6 +81,13 @@ pub enum QuantTables {
     /// The table mozjpeg uses by default, for luma and chroma alike. It keeps
     /// more of the chroma than [`QuantTables::AnnexK`].
     ImageMagick,
+    /// jpegli's tables, one for each component, which differ between 4:2:0 and
+    /// the other subsamplings. The quality is on the scale of `cjpegli`, where
+    /// the coarse entries grow more slowly than the fine ones as it falls.
+    ///
+    /// Of the three these make the smallest file for the same likeness as
+    /// SSIMULACRA 2 measures it.
+    Jpegli,
 }
 
 /// How to encode a picture.
@@ -94,6 +107,7 @@ pub struct EncodeOptions<'a> {
     subsampling: Option<Subsampling>,
     optimized_huffman: bool,
     trellis: bool,
+    adaptive: bool,
     scan_search: bool,
     deringing: bool,
     quant_tables: QuantTables,
@@ -106,7 +120,7 @@ pub struct EncodeOptions<'a> {
 
 impl<'a> EncodeOptions<'a> {
     /// The smallest file at a quality from 1, the worst, to 100, on the scale
-    /// of libjpeg and mozjpeg. Any other quality is an error when a picture is
+    /// of the [`QuantTables`]. Any other quality is an error when a picture is
     /// encoded.
     pub const fn new(quality: u8) -> Self {
         Self {
@@ -115,9 +129,10 @@ impl<'a> EncodeOptions<'a> {
             subsampling: None,
             optimized_huffman: true,
             trellis: true,
+            adaptive: false,
             scan_search: true,
             deringing: true,
-            quant_tables: QuantTables::ImageMagick,
+            quant_tables: QuantTables::Jpegli,
             restart_interval: 0,
             icc_profile: None,
             exif: None,
@@ -163,6 +178,23 @@ impl<'a> EncodeOptions<'a> {
         self
     }
 
+    /// Clears the small coefficients of a block, the more of them the busier
+    /// that part of the picture is, as jpegli does; or rounds alone, which is
+    /// the default. It only counts together with `with_trellis(false)`: the
+    /// trellis weighs what each block hides itself, and makes smaller files.
+    ///
+    /// The file becomes smaller and less like the picture. At low qualities that
+    /// is a gain over plain rounding at a lower quality still; at high ones, and
+    /// in small pictures in 4:2:0, it is a loss.
+    ///
+    /// It takes about 33 bytes per pixel of the width, and 4 for each block of 8
+    /// by 8 pixels of a file that is not written as the rows come. One that is
+    /// still holds one row of units, which is written when the next is there.
+    pub const fn with_adaptive_quantization(mut self, adaptive: bool) -> Self {
+        self.adaptive = adaptive;
+        self
+    }
+
     /// Tries several ways to split a progressive file into scans and keeps the
     /// smallest, which is the default, or uses one that suits most pictures.
     /// Both give the same pixels.
@@ -179,7 +211,7 @@ impl<'a> EncodeOptions<'a> {
         self
     }
 
-    /// The quantization tables, [`QuantTables::ImageMagick`] by default.
+    /// The quantization tables, [`QuantTables::Jpegli`] by default.
     pub const fn with_quant_tables(mut self, tables: QuantTables) -> Self {
         self.quant_tables = tables;
         self
@@ -235,10 +267,12 @@ impl<'a> EncodeOptions<'a> {
     /// The coefficients of the picture take two bytes for each sample: per
     /// pixel 6 bytes in 4:4:4, 4 in 4:2:2 and 3 in 4:2:0. A baseline file with
     /// the standard Huffman tables needs only those of one row of minimum coded
-    /// units. To this comes what is coded: the file, and up to one and a half
-    /// times as much again for the scans that are tried. How large that is
-    /// depends on the picture, and is counted here for one of noise, which
-    /// takes the most.
+    /// units. [`EncodeOptions::with_adaptive_quantization`] adds about 33 bytes
+    /// per pixel of the width and, unless the file is written as the rows come,
+    /// a sixteenth of a byte per pixel. To this comes what is coded: the file,
+    /// and up to one and a half times as much again for the scans that are
+    /// tried. How large that is depends on the picture, and is counted here for
+    /// one of noise, which takes the most.
     ///
     /// So a picture takes at most this, and a smooth one takes less: at quality
     /// 100 little more than a third of it. With a baseline file of the standard
@@ -256,6 +290,11 @@ impl<'a> EncodeOptions<'a> {
             80.. => Subsampling::S422,
             _ => Subsampling::S420,
         })
+    }
+
+    /// Whether the strengths for adaptive quantization are needed.
+    const fn is_adaptive(&self) -> bool {
+        self.adaptive && !self.trellis
     }
 
     /// Whether the file is written as the rows come.

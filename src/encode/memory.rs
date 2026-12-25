@@ -3,6 +3,7 @@
 use super::{
     Block, EncodeOptions, Subsampling,
     picture::{self, quantizers},
+    quant::Quantizer,
     trellis,
 };
 
@@ -24,7 +25,7 @@ pub(super) fn estimate(
     let luma = (h * v) as u64;
 
     // The bits of a block of noise.
-    let [luma_bits, chroma_bits] = quantizers(options).map(|quantizer| {
+    let of_table = |quantizer: &Quantizer| {
         let bits = |&entry: &u8| {
             // The spread of noise in steps of the table, and what the code of
             // its category takes. The standard codes suit it badly.
@@ -32,8 +33,15 @@ pub(super) fn estimate(
             u64::from(8 - entry.ilog2()) + code
         };
         quantizer.table.iter().map(bits).sum::<u64>()
-    });
-    let coded = units * (luma * luma_bits + 2 * chroma_bits) / 8;
+    };
+    let quantizers = quantizers(options, Some(subsampling));
+    let bits = quantizers.iter().map(of_table);
+    // Of each component there is a block in a unit, but of luma there are more.
+    let bits: u64 = bits
+        .zip([luma, 1, 1])
+        .map(|(bits, blocks)| bits * blocks)
+        .sum();
+    let coded = units * bits / 8;
     let metadata = [options.icc_profile, options.exif, options.xmp];
     let metadata: usize = metadata.iter().flatten().map(|data| data.len()).sum();
     let metadata = metadata as u64;
