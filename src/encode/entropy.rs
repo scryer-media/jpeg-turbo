@@ -205,14 +205,8 @@ impl Coder {
         while present != 0 {
             let at = present.trailing_zeros() & 63;
             present &= present - 1;
-            coefficient(
-                self.ac_table,
-                at - next,
-                i32::from(block[at as usize]),
-                low,
-                sink,
-                state,
-            );
+            let value = i32::from(block[at as usize]);
+            sink.coefficient(state, self.ac_table, at - next, value, low);
             next = at + 1;
         }
         if next as usize <= to {
@@ -286,41 +280,12 @@ fn sequential_ac<S: Sink>(table: usize, block: &Block, sink: &mut S, state: &mut
     while present != 0 {
         let at = present.trailing_zeros() & 63;
         present &= present - 1;
-        coefficient(
-            table,
-            at - next,
-            i32::from(block[at as usize]),
-            0,
-            sink,
-            state,
-        );
+        sink.coefficient(state, table, at - next, i32::from(block[at as usize]), 0);
         next = at + 1;
     }
     if next < 64 {
         sink.symbol(state, table, 0, 0, 0);
     }
-}
-
-/// A coefficient after `zeros` others, without its `low` lowest bits.
-#[inline(always)]
-fn coefficient<S: Sink>(
-    table: usize,
-    mut zeros: u32,
-    value: i32,
-    low: u32,
-    sink: &mut S,
-    state: &mut S::State,
-) {
-    while zeros > 15 {
-        sink.symbol(state, table, 0xF0, 0, 0);
-        zeros -= 16;
-    }
-    let sign = value >> 31;
-    let magnitude = ((value ^ sign) - sign) >> low;
-    let bits = category(magnitude);
-    // For a negative value the complement of its magnitude.
-    let suffix = (magnitude ^ sign) as u32;
-    sink.symbol(state, table, (zeros << 4 | bits) as u8, suffix, bits);
 }
 
 /// How many bits the magnitude of a value has.

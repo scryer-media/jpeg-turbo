@@ -24,11 +24,40 @@ pub(super) trait Sink {
     /// `value`, of which there are at most 16.
     fn symbol(&mut self, state: &mut Self::State, table: usize, symbol: u8, value: u32, count: u32);
 
+    /// The symbols of an AC coefficient after `zeros` others, of the table
+    /// `table`. The `low` lowest bits of its magnitude are left out, and what is
+    /// left is not zero. A sink is always given the same `low`.
+    #[inline(always)]
+    fn coefficient(
+        &mut self,
+        state: &mut Self::State,
+        table: usize,
+        mut zeros: u32,
+        value: i32,
+        low: u32,
+    ) {
+        while zeros > 15 {
+            self.symbol(state, table, 0xF0, 0, 0);
+            zeros -= 16;
+        }
+        let (bits, suffix) = split(value, low);
+        self.symbol(state, table, (zeros << 4 | bits) as u8, suffix, bits);
+    }
+
     /// The lowest `count` bits of `value`, as they are; at most 64.
     fn bits(&mut self, state: &mut Self::State, value: u64, count: u32);
 
     /// The end of a restart interval.
     fn restart(&mut self, state: &mut Self::State);
+}
+
+/// How many bits the magnitude of an AC coefficient has without its `low` lowest,
+/// and what is written of them: for a negative value the complement.
+#[inline(always)]
+fn split(value: i32, low: u32) -> (u32, u32) {
+    let sign = value >> 31;
+    let magnitude = ((value ^ sign) - sign) >> low;
+    (32 - magnitude.leading_zeros(), (magnitude ^ sign) as u32)
 }
 
 pub(super) struct Counter {
@@ -75,6 +104,28 @@ impl Sink for Counter {
     fn restart(&mut self, _plain: &mut u64) {}
 }
 
+/// Coefficients from `-SMALL` to `SMALL - 1` are written with one table.
+const SMALL: i32 = 16;
+
+/// For each number of zeros up to 15, and each of the coefficients that are
+/// small: all the bits, and in the lowest eight bits how many they are.
+type Small = [[u32; 2 * SMALL as usize]; 16];
+
+fn small(codes: &Codes, low: u32) -> Small {
+    let mut small = [[0; 2 * SMALL as usize]; 16];
+    for (value, at) in (-SMALL..SMALL).zip(0..) {
+        let (bits, suffix) = split(value, low);
+        let suffix = suffix & ((1 << bits) - 1);
+        for (zeros, entries) in small.iter_mut().enumerate() {
+            let symbol = zeros << 4 | bits as usize;
+            let (code, length) = (codes.code[symbol], codes.length[symbol]);
+            let all = u32::from(code) << bits | suffix;
+            entries[at] = all << 8 | (u32::from(length) + bits);
+        }
+    }
+    small
+}
+
 /// Bytes held before they go to the file.
 const HELD: usize = 1024;
 
@@ -86,6 +137,8 @@ const HELD: usize = 1024;
 pub(super) struct Writer {
     /// For each symbol its code, and in the lowest eight bits its length.
     codes: Box<[[u32; 256]; TABLES]>,
+    /// The same for whole coefficients, of the AC tables.
+    small: Box<[Small; TABLES - AC]>,
     out: Vec<u8>,
     held: Box<[u8; HELD]>,
     place: Place,
@@ -105,8 +158,9 @@ pub(super) struct Place {
 }
 
 impl Writer {
-    /// Writes after what `out` holds.
-    pub(super) fn new(codes: &[Codes; TABLES], out: Vec<u8>) -> Self {
+    /// Writes after what `out` holds. `low` is what
+    /// [`coefficient`](Sink::coefficient) will be given.
+    pub(super) fn new(codes: &[Codes; TABLES], low: u32, out: Vec<u8>) -> Self {
         let mut packed = Box::new([[0; 256]; TABLES]);
         for (packed, codes) in packed.iter_mut().zip(codes) {
             for ((packed, &code), &length) in packed.iter_mut().zip(&codes.code).zip(&codes.length)
@@ -116,6 +170,7 @@ impl Writer {
         }
         Self {
             codes: packed,
+            small: Box::new([&codes[AC], &codes[AC + 1]].map(|codes| small(codes, low))),
             out,
             held: Box::new([0; HELD]),
             place: Place::default(),
@@ -209,6 +264,29 @@ impl Sink for Writer {
     }
 
     #[inline(always)]
+    fn coefficient(
+        &mut self,
+        place: &mut Place,
+        table: usize,
+        mut zeros: u32,
+        value: i32,
+        low: u32,
+    ) {
+        while zeros > 15 {
+            self.symbol(place, table, 0xF0, 0, 0);
+            zeros -= 16;
+        }
+        let at = (value + SMALL) as usize;
+        if at < 2 * SMALL as usize {
+            let packed = self.small[table - AC][zeros as usize & 15][at];
+            self.push(place, u64::from(packed >> 8), packed & 0xFF);
+        } else {
+            let (bits, suffix) = split(value, low);
+            self.symbol(place, table, (zeros << 4 | bits) as u8, suffix, bits);
+        }
+    }
+
+    #[inline(always)]
     fn bits(&mut self, place: &mut Place, value: u64, count: u32) {
         if count > 32 {
             let rest = count - 32;
@@ -238,7 +316,7 @@ mod tests {
             code: [0; 256],
             length: [0; 256],
         };
-        let mut writer = Writer::new(&[codes; TABLES], vec![7]);
+        let mut writer = Writer::new(&[codes; TABLES], 0, vec![7]);
         let mut place = writer.take();
         writer.bits(&mut place, 0xFFFF_FFFF, 16);
         writer.bits(&mut place, 0x1234, 16);

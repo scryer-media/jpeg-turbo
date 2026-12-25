@@ -396,7 +396,7 @@ fn write_with(
     codes: &[Codes; TABLES],
     out: &mut Vec<u8>,
 ) {
-    let writer = Writer::new(codes, std::mem::take(out));
+    let writer = Writer::new(codes, scan.low, std::mem::take(out));
     *out = code_all(scan, components, interval, writer).finish();
 }
 
@@ -652,7 +652,7 @@ impl<'a> Picture<'a> {
             Direct {
                 scan,
                 coder: Coder::new(scan, options.restart_interval),
-                writer: Writer::new(&codes, std::mem::take(&mut header)),
+                writer: Writer::new(&codes, scan.low, std::mem::take(&mut header)),
                 codes,
             }
         });
