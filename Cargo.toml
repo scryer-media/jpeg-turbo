@@ -33,6 +33,11 @@ resolver = "3"
 
 [dependencies]
 
+# With this cfg the variable JPEG_TURBO_CPU_LEVEL lowers the vector instructions
+# the encoder uses, for `cargo xtask ci test-levels`.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(jpeg_turbo_cpu_level)"] }
+
 # The kernels index several arrays by one counter and take a plane or a row per
 # argument.
 [lints.clippy]

@@ -18,6 +18,9 @@ cargo xtask ci <check>...
   msrv    everything compiles with the oldest Rust the crate names, which has
           to be installed
   test    tests of the crate
+  test-levels
+          the encoder's tests once for each level of x86-64 vector instructions
+          the CPU has
   fuzz    builds the fuzz target, for which cargo-fuzz has to be installed
   miri    runs tests of the portable code in Miri, which has to be installed
           for the compiler of the fuzz target
@@ -96,6 +99,21 @@ const TEST: &[Step] = &[
     ]),
 ];
 
+/// The variable that lowers the level the encoder uses, and what compiles it in.
+const LEVEL_VARIABLE: &str = "JPEG_TURBO_CPU_LEVEL";
+const LEVEL_CFG: (&str, &str) = ("RUSTFLAGS", "--cfg jpeg_turbo_cpu_level");
+
+const TEST_AT_LEVEL: &[&str] = &[
+    "nextest",
+    "run",
+    "--locked",
+    "-p",
+    "jpeg-turbo",
+    "--no-fail-fast",
+    "-E",
+    "binary(~encode) or test(encode::)",
+];
+
 /// What Miri runs: the reader, the options, the headers, and small pictures
 /// all the way through without vector code. The rest is left to
 /// AddressSanitizer.
@@ -156,6 +174,7 @@ pub fn ci(args: impl Iterator<Item = String>) -> ExitCode {
             "docs" => all(DOCS),
             "msrv" => msrv(),
             "test" => all(TEST),
+            "test-levels" => test_levels(),
             "fuzz" => fuzz(),
             "miri" => miri(),
             "asan" => asan(),
@@ -192,6 +211,47 @@ fn all(steps: &[Step]) -> bool {
         passed &= run(&mut command, step.args);
     }
     passed
+}
+
+/// The levels of the encoder, and whether this CPU has them.
+fn cpu_levels() -> Vec<(&'static str, bool)> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::is_x86_feature_detected as has;
+        let avx2 = has!("avx2") && has!("bmi1") && has!("bmi2") && has!("lzcnt");
+        vec![("sse2", true), ("avx2", avx2)]
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Runs the encoder's tests once for each level, and says at the end which ones
+/// ran.
+fn test_levels() -> bool {
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let mut results = Vec::new();
+    for (level, present) in cpu_levels() {
+        if !present {
+            results.push(format!("{level}: not run, this CPU has none"));
+            continue;
+        }
+        println!("ci: {LEVEL_VARIABLE}='{level}'");
+        let mut command = Command::new(&cargo);
+        command
+            .args(TEST_AT_LEVEL)
+            .env(LEVEL_CFG.0, LEVEL_CFG.1)
+            .env(LEVEL_VARIABLE, level);
+        let passed = run(&mut command, TEST_AT_LEVEL);
+        let result = if passed { "passed" } else { "failed" };
+        results.push(format!("{level}: {result}"));
+    }
+    if results.is_empty() {
+        results.push("this architecture has one level".into());
+    }
+    println!("ci: test-levels: {}", results.join("; "));
+    !results.iter().any(|result| result.ends_with("failed"))
 }
 
 /// Builds the fuzz target with the compiler `fuzz/rust-toolchain.toml` pins.

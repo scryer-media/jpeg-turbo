@@ -330,7 +330,7 @@ impl Kernels {
 
     fn best() -> Self {
         #[cfg(target_arch = "x86_64")]
-        if is_x86_feature_detected!("avx2") {
+        if super::kernels::has_avx2() {
             return avx2::KERNELS;
         }
         Self::PORTABLE
