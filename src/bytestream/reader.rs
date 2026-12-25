@@ -122,6 +122,11 @@ impl<T: ZByteReaderTrait> ZReader<T> {
             temp_buffer: vec![],
         }
     }
+    /// Destroy this reader returning the underlying source of the bytes
+    #[inline(always)]
+    pub fn consume(self) -> T {
+        self.inner
+    }
     /// The bytes available from the current position without further I/O
     /// (possibly empty). The position does not move.
     #[inline(always)]
@@ -222,7 +227,9 @@ impl<T: ZByteReaderTrait> ZReader<T> {
             self.skip(position)?;
         }
         if num_bytes > 20 * 1024 * 1024 {
-            self.rewind(num_bytes)?;
+            if position != 0 {
+                self.rewind(position)?;
+            }
             // resize of 20 MBs, skipping too much, so panic
             return Err(ZByteIoError::Generic("Too many bytes skipped"));
         }
@@ -238,7 +245,9 @@ impl<T: ZByteReaderTrait> ZReader<T> {
                 Ok(&self.temp_buffer)
             }
             Err(e) => {
-                self.rewind(position)?;
+                if position != 0 {
+                    self.rewind(position)?;
+                }
                 Err(e)
             }
         }
@@ -323,7 +332,15 @@ impl<T: ZByteReaderTrait> ZReader<T> {
     #[inline(always)]
     pub fn get_u16_be(&mut self) -> u16 {
         let mut space = [0; 2];
-        let _ = self.inner.read_bytes(&mut space);
+        let mut filled = 0;
+        // one read may return less than asked for before the end of the input, as
+        // a `BufReader` does with what is left in its buffer
+        while filled < space.len() {
+            match self.inner.read_bytes(&mut space[filled..]) {
+                Ok(0) | Err(_) => break,
+                Ok(bytes) => filled += bytes,
+            }
+        }
         u16::from_be_bytes(space)
     }
 }

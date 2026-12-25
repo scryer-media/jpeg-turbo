@@ -8,7 +8,9 @@ use std::{
     },
 };
 
-use jpeg_turbo::{Color, DecodeError, DecodeLimits, DecodeOutput, Still, Truncated, read};
+use jpeg_turbo::{
+    Color, DecodeError, DecodeLimits, DecodeOutput, Still, Truncated, Unsupported, read,
+};
 
 /// The system's allocator, and how much of it is in use.
 struct Counted;
@@ -95,11 +97,7 @@ fn measure(still: &Still<'_>, output: DecodeOutput) -> (Result<(), DecodeError>,
 
 /// Holds the estimate for every form of output to what it takes.
 fn check(name: &str, still: &Still<'_>) {
-    check_these(name, still, &OUTPUTS);
-}
-
-fn check_these(name: &str, still: &Still<'_>, outputs: &[DecodeOutput]) {
-    for &output in outputs {
+    for output in OUTPUTS {
         let estimate = still.memory_estimate(output).unwrap();
         let (result, taken) = measure(still, output);
         assert_eq!(result, Ok(()), "{name}, {output:?}");
@@ -246,27 +244,44 @@ fn baseline_pictures_take_no_more_than_estimated() {
             // Two that are wide and low, for which the rows on their way are
             // much of the memory, and one that is narrower than the kernels.
             for (width, height) in [(1999, 1333), (16_001, 65), (8000, 9), (9, 3000)] {
-                // `JpegDecoder` takes a scan for cut short when its last rows
-                // are a few bits together.
-                if width == 9 && scans == Scans::Each && factors != GRAY {
-                    continue;
-                }
                 let file = picture(width, height, factors, scans);
                 let still = read(&file, u64::MAX).unwrap();
                 let name = format!("{width}x{height}, {factors:x?}, {scans:?}");
-                if factors == I440 {
-                    // `JpegDecoder` takes these for cut short in grey.
-                    let colors = OUTPUTS.into_iter().filter(|output| {
-                        !matches!(output, DecodeOutput::WriteGray8 | DecodeOutput::ToGray8)
-                    });
-                    check_these(&name, &still, &colors.collect::<Vec<_>>());
-                } else {
-                    check(&name, &still);
-                }
+                check(&name, &still);
                 check(&name, &still.with_truncated(Truncated::Fill));
             }
         }
     }
+}
+
+/// Every sampling that `read` accepts decodes, and takes what is estimated.
+#[test]
+fn every_sampling_takes_no_more_than_estimated() {
+    let _alone = alone();
+    let mut accepted = 0;
+    for i in 0..1 << 12 {
+        // Each factor from 1 to 4.
+        let factors = [i >> 8, i >> 4 & 15, i & 15].map(|i| ((i & 12) << 2 | (i & 3)) as u8 + 0x11);
+        for (width, height, scans) in [
+            (333, 70, Scans::One),
+            (2, 40, Scans::One),
+            (5, 17, Scans::Each),
+            (50, 33, Scans::Progressive(1)),
+        ] {
+            let file = picture(width, height, &factors, scans);
+            match read(&file, u64::MAX) {
+                Ok(still) => {
+                    accepted += 1;
+                    check(
+                        &format!("{width}x{height}, {factors:x?}, {scans:?}"),
+                        &still,
+                    );
+                }
+                Err(error) => assert_eq!(error, Unsupported::Sampling.into(), "{factors:x?}"),
+            }
+        }
+    }
+    assert!(accepted > 1000, "{accepted}");
 }
 
 #[test]

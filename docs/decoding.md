@@ -17,15 +17,16 @@ what bounds the memory. `JpegDecoder`, the interface that comes from
 
 Every file that is read decodes to RGBA8, RGB8 and grey. The alpha is always 255.
 
-The size of each component is that of the frame, divided by whole numbers:
+The sampling factors give the size of each component beside the others:
 
 - `I444`, `I422`, `I440`, `I420` and `I411` are the usual layouts, and `I400` is
   grey alone.
-- `Other` is anything else that can be brought to one size, such as two chroma
-  components of different sizes.
-- A sampling factor of 3 across is refused, and so is one down that does not
-  divide the largest one. A frame is refused too when some components have half
-  the rows and others are repeated by another ratio.
+- `Other` is any other whose factors all divide the largest one, such as two
+  chroma components of different sizes, or chroma of a third of the width.
+- A frame with a factor that does not divide the largest one, such as 2 beside 3,
+  is refused. So are two rare kinds: one with vertical factors of both 4 and 2,
+  and one where a component has every row but a third or a quarter of the width,
+  beside others with fewer rows.
 
 ## Files that are refused
 
@@ -69,10 +70,6 @@ over the whole picture again, however few bytes it has. The time of a decode is
 bounded by the pixels times the scans, so set both for files that are not
 trusted.
 
-At most 256 segments of extended XMP are read, whatever the limits, and fewer
-when a great many other segments follow them. `TooMany(ExtendedXmp)` is the error
-for more.
-
 ## Memory
 
 `Still::memory_estimate` gives the most bytes a `DecodeOutput` may have
@@ -87,17 +84,20 @@ stack. It has these parts:
 | Part | When |
 | --- | --- |
 | the pixels: 4, 3 or 1 bytes each | `to_rgba8`, `to_rgb8`, `to_gray8` |
-| a few rows of pixels | `decode_pixel_rows`, `decode_rgb_rows`, and other outputs whose colours are converted a second time |
-| the samples of a row of blocks, and of the row beside it | always |
-| the coefficients of the whole picture, 2 bytes for each stored sample | a progressive file, or a baseline file whose first scan does not have every component |
-| the metadata, about twice | always |
+| a few rows of pixels, twice under `Truncated::Refuse` | `decode_pixel_rows`, `decode_rgb_rows` |
+| a few rows of RGB | a file whose colours are not grey or YCbCr |
+| the samples of a row of blocks, and what brings them to one size | always |
+| the coefficients of the whole picture, 2 bytes for each stored sample and 8 for each block of 64 | a progressive file |
+| the same at 4 bytes for each stored sample | a baseline file whose first scan does not have every component |
+| the metadata, about twice, and 128 KiB for tables | always |
 
 `write_rgba8`, `write_rgb8` and `write_gray8` put the pixels in the caller's
 buffer.
 
 A large progressive file that is taken in rows is decoded in bands when that
 takes less than its coefficients would. The scans are then gone over twice, for
-a map of 10 bytes for each block of 64 samples and for a row of blocks at a time.
+a map of 10 bytes for each block of 64 samples and then for a row of blocks at a
+time.
 This needs `Truncated::Refuse`, and `with_progressive_bands(false)` turns it off.
 The estimate is for the way that is taken.
 
@@ -110,8 +110,7 @@ The estimate is for the way that is taken.
 - `Truncated::Fill` decodes what is there. What is missing of a file with one
   scan is mid grey, and of one with several the detail that was still to come.
 
-The headers have to be there in full either way, and of a progressive file the
-first scan.
+The headers have to be there in full either way.
 
 ## Metadata
 

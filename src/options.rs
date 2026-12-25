@@ -10,6 +10,48 @@
 
 use crate::colorspace::ColorSpace;
 
+/// Native JPEG reduced-IDCT output ratios. Dimensions are rounded up.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JpegScale {
+    /// Decode at one half of the coded width and height.
+    Half,
+    /// Decode at one quarter of the coded width and height.
+    Quarter,
+    /// Decode at one eighth of the coded width and height.
+    Eighth,
+    /// Decode at three eighths of the coded width and height.
+    ThreeEighths,
+    /// Decode at five eighths of the coded width and height.
+    FiveEighths,
+    /// Decode at three quarters of the coded width and height.
+    ThreeQuarters,
+    /// Decode at seven eighths of the coded width and height.
+    SevenEighths,
+}
+
+impl JpegScale {
+    /// The numerator of the reduced output ratio.
+    #[must_use]
+    pub const fn numerator(self) -> usize {
+        match self {
+            Self::Half | Self::Quarter | Self::Eighth => 1,
+            Self::ThreeEighths | Self::ThreeQuarters => 3,
+            Self::FiveEighths => 5,
+            Self::SevenEighths => 7,
+        }
+    }
+
+    /// The denominator of the reduced output ratio (2, 4, or 8).
+    #[must_use]
+    pub const fn denominator(self) -> usize {
+        match self {
+            Self::Half => 2,
+            Self::Quarter | Self::ThreeQuarters => 4,
+            Self::Eighth | Self::ThreeEighths | Self::FiveEighths | Self::SevenEighths => 8,
+        }
+    }
+}
+
 /// Decoder options
 #[derive(Debug, Copy, Clone)]
 pub struct DecoderOptions {
@@ -21,10 +63,14 @@ pub struct DecoderOptions {
     out_colorspace: ColorSpace,
     /// Maximum number of scans allowed for progressive images. Default: 100
     max_scans: usize,
+    /// Reduced output size, or `None` for full size. Default: `None`
+    scale: Option<JpegScale>,
+    /// Maximum number of bytes kept of ICC profile chunks, and separately of
+    /// Extended XMP segments. Default: 16 MiB
+    max_metadata_size: usize,
     /// Whether to error out on image non-conformance. Default: false
     strict_mode: bool,
-    /// Whether the decoder may use the vector code paths and direct-window
-    /// entropy decoding. Default: true
+    /// Whether the decoder may use the vector code paths. Default: true
     use_unsafe: bool,
 }
 
@@ -100,15 +146,9 @@ impl DecoderOptions {
         self
     }
 
-    /// Whether the routines can use unsafe platform specific
-    /// intrinsics when necessary
+    /// Whether the decoder may use its vector code. On by default.
     ///
-    /// Platform intrinsics are implemented for operations which
-    /// the compiler can't auto-vectorize, or we can do a marginably
-    /// better job at it
-    ///
-    /// Treat this with caution, disabling it will cause slowdowns but
-    /// it's provided for mainly for debugging use.
+    /// Without it the same pixels are decoded more slowly.
     pub fn set_use_unsafe(mut self, yes: bool) -> Self {
         self.use_unsafe = yes;
         self
@@ -146,6 +186,40 @@ impl DecoderOptions {
         self.max_scans = max_scans;
         self
     }
+
+    /// Get the maximum number of bytes the decoder keeps of ICC profile
+    /// chunks, and separately of Extended XMP segments
+    pub const fn jpeg_get_max_metadata_size(&self) -> usize {
+        self.max_metadata_size
+    }
+
+    /// Set the maximum number of bytes the decoder keeps of ICC profile
+    /// chunks, and separately of Extended XMP segments.
+    ///
+    /// An Extended XMP segment also counts the memory of its record and GUID.
+    /// A chunk or segment past the limit is dropped. The image still decodes,
+    /// without that ICC profile or Extended XMP.
+    pub fn jpeg_set_max_metadata_size(mut self, max_size: usize) -> Self {
+        self.max_metadata_size = max_size;
+        self
+    }
+
+    /// Get the scale for packed output, or `None` for full size.
+    #[must_use]
+    pub const fn jpeg_get_scale(&self) -> Option<JpegScale> {
+        self.scale
+    }
+
+    /// Select native reduced-IDCT output for packed decoding.
+    ///
+    /// Pass `None` to restore full-size output. This does not change coded
+    /// dimensions, raw component output, or scanline sessions.
+    #[must_use]
+    pub fn jpeg_set_scale(mut self, scale: impl Into<Option<JpegScale>>) -> Self {
+        self.scale = scale.into();
+        self
+    }
+
     /// Get expected output colorspace set by the user for which the image
     /// is expected to be reconstructed into.
     ///
@@ -166,32 +240,6 @@ impl DecoderOptions {
 
 /// Which vector code paths this decode uses
 impl DecoderOptions {
-    /// Whether the SSE2 code paths are used: allowed by
-    /// [`set_use_unsafe`](Self::set_use_unsafe) and present on this CPU.
-    pub fn use_sse2(&self) -> bool {
-        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-        {
-            self.use_unsafe && is_x86_feature_detected!("sse2")
-        }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
-        {
-            false
-        }
-    }
-
-    /// Whether the SSE4.1 code paths are used: allowed by
-    /// [`set_use_unsafe`](Self::set_use_unsafe) and present on this CPU.
-    pub fn use_sse41(&self) -> bool {
-        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-        {
-            self.use_unsafe && is_x86_feature_detected!("sse4.1")
-        }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
-        {
-            false
-        }
-    }
-
     /// Whether the AVX2 code paths are used: allowed by
     /// [`set_use_unsafe`](Self::set_use_unsafe) and present on this CPU.
     pub fn use_avx2(&self) -> bool {
@@ -220,6 +268,8 @@ impl Default for DecoderOptions {
     /// - max_height: 16384
     /// - use_unsafe: true, vector code paths are used where the CPU has them
     /// - max_scans: 100 (progressive images only, a cap that prevents a specific DOS)
+    /// - scale: `None`, full size
+    /// - max_metadata_size: 16 MiB
     /// - strict_mode: false (slightly corrupt images are allowed)
     /// - out_colorspace: RGB
     fn default() -> Self {
@@ -228,6 +278,9 @@ impl Default for DecoderOptions {
             max_width: 1 << 14,
             max_height: 1 << 14,
             max_scans: 100,
+            scale: None,
+            // room for an ICC profile of 255 chunks
+            max_metadata_size: 1 << 24,
             strict_mode: false,
             use_unsafe: true,
         }
@@ -241,8 +294,6 @@ mod tests {
     #[test]
     fn set_use_unsafe_false_disables_intrinsics() {
         let options = DecoderOptions::default().set_use_unsafe(false);
-        assert!(!options.use_sse2());
-        assert!(!options.use_sse41());
         assert!(!options.use_avx2());
         assert!(!options.use_neon());
     }

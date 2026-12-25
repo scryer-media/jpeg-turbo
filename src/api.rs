@@ -3,7 +3,6 @@
 #![deny(missing_docs)]
 
 mod adapter;
-mod convert;
 mod error;
 mod layout;
 mod limits;
@@ -25,8 +24,8 @@ pub const MAX_PIXELS: u64 = 100_000_000;
 
 /// Whether decoding uses vector kernels on this processor.
 ///
-/// They are for SSE2, SSE4.1 and AVX2 on x86 and for NEON on AArch64. The
-/// pixels are the same with and without them; only the time differs.
+/// They are for AVX2 on x86 and for NEON on AArch64. The pixels are the same
+/// with and without them; only the time differs.
 #[must_use]
 pub fn uses_assembly() -> bool {
     adapter::uses_kernels()
@@ -43,11 +42,10 @@ const _: () = {
     shared::<DecodeError>();
 };
 
-/// Every x86-64 and AArch64 processor has at least SSE2 or NEON.
+/// Every AArch64 processor has NEON.
 #[test]
 fn kernels_are_used_where_there_are_some() {
-    let expected = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
-    if expected && !cfg!(miri) {
+    if cfg!(target_arch = "aarch64") && !cfg!(miri) {
         assert!(uses_assembly());
     }
 }

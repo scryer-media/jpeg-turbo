@@ -10,17 +10,7 @@ use super::{DecodeError, DecodeLimits, Limit, Malformed, Unsupported, adapter::h
 
 const EXIF: &[u8] = b"Exif\0\0";
 const XMP: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
-const EXTENDED_XMP: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
 const ICC: &[u8] = b"ICC_PROFILE\0";
-
-/// The most segments of extended XMP. The decoder goes over all it has after
-/// every marker until they are complete.
-const MAX_EXTENDED_XMP: u32 = 256;
-
-/// The most segments of extended XMP it goes over that way ahead of the first
-/// scan, each counted once for every marker. Without it, many markers that are
-/// all but empty would take the time of a far larger file.
-const MAX_EXTENDED_XMP_VISITS: u64 = 1 << 20;
 
 /// The frame and what comes with it.
 #[derive(Clone, Copy, Debug)]
@@ -86,8 +76,7 @@ pub(super) fn walk<'a>(
         icc: Vec::new(),
         bytes: 0,
         segments: 0,
-        extended_xmp: 0,
-        extended_xmp_visits: 0,
+        restart_interval: 0,
     };
     let first_scan = walk.headers()?;
     let mut frame = walk.frame.ok_or(Malformed::Frame)?;
@@ -124,8 +113,8 @@ struct Walk<'a, 'l> {
     icc: Vec<Chunk<'a>>,
     bytes: u64,
     segments: u64,
-    extended_xmp: u32,
-    extended_xmp_visits: u64,
+    /// The MCUs between two restart markers, or 0 without any.
+    restart_interval: u16,
 }
 
 impl<'a> Walk<'a, '_> {
@@ -173,14 +162,11 @@ impl<'a> Walk<'a, '_> {
                     0xDA => return self.scan_header(),
                     0xDC => return Err(Unsupported::LateHeight.into()),
                     0xE0..=0xEF | 0xFE => {
-                        let contents = self.metadata_segment(byte)?;
+                        let contents = self.metadata_segment()?;
                         self.keep(byte, contents);
                     }
+                    0xDD => self.restart_segment()?,
                     _ => _ = self.segment()?,
-                }
-                self.extended_xmp_visits += u64::from(self.extended_xmp);
-                if self.extended_xmp_visits > MAX_EXTENDED_XMP_VISITS {
-                    return Err(Limit::ExtendedXmp.into());
                 }
             }
             last = byte;
@@ -251,25 +237,21 @@ impl<'a> Walk<'a, '_> {
         Ok(count)
     }
 
-    /// Goes past an application or comment segment and counts it.
-    ///
-    /// An APP0 segment of four bytes is refused: the decoder reads five from
-    /// one, and would go on a byte later than the walk does.
-    fn metadata_segment(&mut self, marker: u8) -> Result<&'a [u8], DecodeError> {
-        let contents = self.segment()?;
-        if marker == 0xE0 && contents.len() == 4 {
-            return Err(Malformed::Segment.into());
+    /// Goes past the segment that sets the restart interval.
+    fn restart_segment(&mut self) -> Result<(), DecodeError> {
+        if let &[high, low] = self.segment()? {
+            self.restart_interval = u16::from_be_bytes([high, low]);
         }
+        Ok(())
+    }
+
+    /// Goes past an application or comment segment and counts it.
+    fn metadata_segment(&mut self) -> Result<&'a [u8], DecodeError> {
+        let contents = self.segment()?;
         self.segments += 1;
         self.bytes += contents.len() as u64;
         if self.bytes > self.limits.max_metadata_bytes() {
             return Err(Limit::MetadataBytes.into());
-        }
-        if marker == 0xE1 && contents.starts_with(EXTENDED_XMP) {
-            self.extended_xmp += 1;
-            if self.extended_xmp > MAX_EXTENDED_XMP {
-                return Err(Limit::ExtendedXmp.into());
-            }
         }
         Ok(contents)
     }
@@ -312,6 +294,9 @@ impl<'a> Walk<'a, '_> {
     fn scans(&mut self, frame: &mut Frame) -> Result<(), DecodeError> {
         frame.scans = 1;
         frame.scan_components = frame.first_scan as u64;
+        // The decoder looks for more scans only when the first one does not
+        // have every component. A progressive file it reads to the end.
+        let in_parts = !frame.progressive && frame.first_scan < frame.components;
         // Whether a segment came after the data of the last scan.
         let mut between = false;
         loop {
@@ -334,14 +319,23 @@ impl<'a> Walk<'a, '_> {
                     frame.scans += 1;
                     frame.scan_components += count as u64;
                 }),
-                0xC4 | 0xDB | 0xDD | 0xE0..=0xE2 | 0xED | 0xEE | 0xFE => {
+                // One in the data has no length. The decoder reads one after
+                // all others: where the file has no restart interval, and
+                // behind another segment.
+                0xD0..=0xD7 if !in_parts || (!between && self.restart_interval != 0) => continue,
+                0xC4 | 0xCC | 0xDB | 0xDC | 0xDD | 0xE0..=0xEF | 0xFE => {
                     between = true;
-                    self.late_segment(marker)
+                    match marker {
+                        0xDD => self.restart_segment(),
+                        0xE0.. => self.metadata_segment().map(drop),
+                        _ => self.segment().map(drop),
+                    }
                 }
-                _ if between && !frame.progressive => self.skipped_segment(marker),
-                0xD0..=0xD7 => continue,
-                0xE3..=0xEF => self.metadata_segment(marker).map(drop),
-                _ => self.segment().map(drop),
+                _ if between && in_parts => self.skipped_segment(),
+                _ => {
+                    between = true;
+                    self.segment().map(drop)
+                }
             };
             match passed {
                 Ok(()) => {}
@@ -362,31 +356,15 @@ impl<'a> Walk<'a, '_> {
         }
     }
 
-    /// Goes past a segment after the first scan. An Adobe segment is refused
-    /// there: the decoder would take the colours for others halfway through.
-    fn late_segment(&mut self, marker: u8) -> Result<(), DecodeError> {
-        if !matches!(marker, 0xE0..=0xEF | 0xFE) {
-            return self.segment().map(drop);
-        }
-        let contents = self.metadata_segment(marker)?;
-        if marker == 0xEE && contents.starts_with(b"Adobe") {
-            return Err(Malformed::Segment.into());
-        }
-        Ok(())
-    }
-
     /// Goes past what the decoder skips between the scans of a baseline file,
-    /// as it does: every marker it does not expect there has a length, a
-    /// restart marker too, and one below 2 is passed over.
-    fn skipped_segment(&mut self, marker: u8) -> Result<(), DecodeError> {
+    /// as it does: a marker it does not expect there has a length, a restart
+    /// marker too, and one below 2 is passed over.
+    fn skipped_segment(&mut self) -> Result<(), DecodeError> {
         if let Some(&[0, 0 | 1]) = self.file[self.at..].first_chunk::<2>() {
             self.at += 2;
             return Ok(());
         }
-        match marker {
-            0xE3..=0xEF => self.metadata_segment(marker).map(drop),
-            _ => self.segment().map(drop),
-        }
+        self.segment().map(drop)
     }
 
     /// Moves past the next marker in or after coded data.

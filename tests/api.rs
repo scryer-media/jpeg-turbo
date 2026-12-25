@@ -2,9 +2,8 @@
 //! form of output, and the limits and errors on the way there.
 
 use jpeg_turbo::{
-    Color, ColorSpace, DecodeError, DecodeErrors, DecodeLimits, DecoderOptions, JpegDecoder,
-    Layout, Limit, MAX_DIMENSION, MAX_PIXELS, Malformed, Still, Truncated, Unsupported, ZCursor,
-    decode, read,
+    Color, ColorSpace, DecodeError, DecodeLimits, DecoderOptions, JpegDecoder, Layout, Limit,
+    MAX_DIMENSION, MAX_PIXELS, Malformed, Still, Truncated, Unsupported, ZCursor, decode, read,
 };
 
 macro_rules! images {
@@ -51,14 +50,10 @@ fn open(file: &[u8]) -> Still<'_> {
 /// What `JpegDecoder` makes of `file`.
 #[track_caller]
 fn expected(file: &[u8], color: ColorSpace, refuse: bool) -> Vec<u8> {
-    try_expected(file, color, refuse).unwrap()
-}
-
-fn try_expected(file: &[u8], color: ColorSpace, refuse: bool) -> Result<Vec<u8>, DecodeErrors> {
     let options = DecoderOptions::default().jpeg_set_out_colorspace(color);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(file), options);
     decoder.set_refuse_truncated(refuse);
-    decoder.decode()
+    decoder.decode().unwrap()
 }
 
 fn rgba_rows(still: &Still<'_>) -> Vec<u8> {
@@ -183,13 +178,14 @@ fn flat(components: &[(u8, i16)]) -> Vec<u8> {
         frame.extend([i as u8 + 1, *factors, 0]);
     }
     add(0xC0, &frame);
-    // One code, 0, for a DC difference of 7 bits, and one for no AC.
+    // 0 is for a DC difference of 7 bits and 10 for none. 0 is for no AC.
+    let mut two_codes = [0; 19];
+    two_codes[1..3].fill(1);
+    two_codes[17] = 7;
+    add(0xC4, &two_codes);
     let mut one_code = [0; 18];
-    one_code[1] = 1;
-    one_code[17] = 7;
-    add(0xC4, &one_code);
     one_code[0] = 0x10;
-    one_code[17] = 0;
+    one_code[1] = 1;
     add(0xC4, &one_code);
     let mut scan = vec![count];
     for i in 0..count {
@@ -198,7 +194,7 @@ fn flat(components: &[(u8, i16)]) -> Vec<u8> {
     scan.extend([0, 63, 0]);
     add(0xDA, &scan);
     let mut bits = String::new();
-    for (_, value) in components {
+    for (factors, value) in components {
         let difference = value - 128;
         assert!((64..128).contains(&difference.abs()));
         let coded = if difference < 0 {
@@ -207,6 +203,9 @@ fn flat(components: &[(u8, i16)]) -> Vec<u8> {
             difference
         };
         bits += &format!("0{coded:07b}0");
+        if count > 1 {
+            bits += &"100".repeat(usize::from((factors >> 4) * (factors & 15)) - 1);
+        }
     }
     while bits.len() % 8 != 0 {
         bits.push('1');
@@ -222,46 +221,12 @@ fn flat(components: &[(u8, i16)]) -> Vec<u8> {
     file
 }
 
-/// Whether `JpegDecoder` takes the whole `file` for cut short in some colours,
-/// and `still` gives the same as it in all of them. It does so for scans whose
-/// last rows are a few bits together, and for grey of baseline files with
-/// chroma of half the height.
-fn check_refused(name: &str, still: &Still<'_>, file: &[u8]) -> bool {
-    let results = [
-        (ColorSpace::RGBA, still.to_rgba8()),
-        (ColorSpace::RGB, still.to_rgb8()),
-        (ColorSpace::Luma, still.to_gray8()),
-    ];
-    let mut refused = Vec::new();
-    for (color, result) in results {
-        let expected = try_expected(file, color, true);
-        if matches!(expected, Err(DecodeErrors::Truncated)) {
-            assert_eq!(result, Err(DecodeError::Truncated), "{name}, {color:?}");
-            refused.push(color);
-        } else {
-            assert!(result.unwrap() == expected.unwrap(), "{name}, {color:?}");
-        }
-    }
-    if refused.is_empty() {
-        return false;
-    }
-    match name {
-        "images/tiny_non_interleaved_444.jpg" => {}
-        "images/non_interleaved_440_64x64.jpg" => assert_eq!(refused, [ColorSpace::Luma]),
-        _ => panic!("{name} is refused in {refused:?}"),
-    }
-    true
-}
-
 #[test]
 fn every_output_has_the_pixels_of_the_decoder() {
     for (name, file) in IMAGES {
         for truncated in [Truncated::Refuse, Truncated::Fill] {
             let still = open(file).with_truncated(truncated);
             let refuse = truncated == Truncated::Refuse;
-            if refuse && check_refused(name, &still, file) {
-                continue;
-            }
             let rgba = expected(file, ColorSpace::RGBA, refuse);
             let rgb = expected(file, ColorSpace::RGB, refuse);
             let gray = expected(file, ColorSpace::Luma, refuse);
@@ -332,7 +297,14 @@ fn check_near(name: &str, found: &[u8], expected: &[u8]) {
 fn rgb_files_come_in_every_form() {
     for name in ["c444.jpg", "c420.jpg", "c444_prog.jpg", "c420_prog.jpg"] {
         let file = image(name);
-        let coded = with_segments(file, &[adobe(0)]);
+        // A JFIF segment would name the colours YCbCr.
+        let jfif = segment(file, 0xE0);
+        let plain = [&file[..jfif.start], &file[jfif.end..]].concat();
+        let coded = with_segments(&plain, &[adobe(0)]);
+        assert_eq!(
+            open(&with_segments(file, &[adobe(0)])).color(),
+            Color::YCbCr
+        );
         let still = open(&coded);
         assert_eq!(still.color(), Color::Rgb);
         let rgb = expected(&coded, ColorSpace::RGB, true);
@@ -340,6 +312,25 @@ fn rgb_files_come_in_every_form() {
         let gray = still.to_gray8().unwrap();
         check_near(name, &gray, &luma(&rgb));
         check_outputs(name, &still, &opaque(&rgb), &rgb, &gray);
+    }
+}
+
+/// An Adobe segment names the colours, but not once a scan was read.
+#[test]
+fn the_colors_do_not_change_after_the_first_scan() {
+    for name in ["c420_multiscan.jpg", "c420_prog.jpg"] {
+        let file = image(name);
+        let jfif = segment(file, 0xE0);
+        let plain = [&file[..jfif.start], &file[jfif.end..]].concat();
+        let first = segment(&plain, 0xDA);
+        let second = first.end + segment(&plain[first.end..], 0xDA).start;
+        let late = with_segments(&[0xFF, 0xD8], &[adobe(0)]);
+        let coded = [&plain[..second], &late[2..], &plain[second..]].concat();
+        for truncated in [Truncated::Refuse, Truncated::Fill] {
+            let still = open(&coded).with_truncated(truncated);
+            assert_eq!(still.color(), Color::YCbCr);
+            assert!(still.to_rgb8().unwrap() == open(file).to_rgb8().unwrap());
+        }
     }
 }
 
@@ -489,16 +480,9 @@ fn metadata_over_the_limit_is_refused() {
         DecodeError::TooMany(Limit::MetadataBytes)
     );
     let limits = DecodeLimits::default().with_max_metadata_bytes(u64::MAX);
-    assert_eq!(read(&file, limits).unwrap().icc_profile(), None);
-
-    let mut part = b"http://ns.adobe.com/xmp/extension/\0".to_vec();
-    part.extend([b'0'; 32]);
-    part.extend([0, 0, 1, 0, 0, 0, 0, 0]);
-    let file = with_segments(image("c444.jpg"), &vec![(0xE1, part); 257]);
-    assert_eq!(
-        read(&file, DecodeLimits::default()).unwrap_err(),
-        DecodeError::TooMany(Limit::ExtendedXmp)
-    );
+    let still = read(&file, limits).unwrap();
+    assert_eq!(still.icc_profile(), None);
+    assert!(still.to_rgb8().unwrap() == open(image("c444.jpg")).to_rgb8().unwrap());
 }
 
 #[test]
@@ -526,10 +510,6 @@ fn a_cut_file_is_refused_or_filled() {
             assert!(whole.starts_with(&rows), "{name}: a row that is not final");
 
             let still = still.with_truncated(Truncated::Fill);
-            if still.is_progressive() && cut.len() == data + 1 {
-                assert_eq!(still.to_rgba8(), Err(DecodeError::Truncated), "{name}");
-                continue;
-            }
             let rgba = expected(cut, ColorSpace::RGBA, false);
             let rgb = expected(cut, ColorSpace::RGB, false);
             let gray = expected(cut, ColorSpace::Luma, false);
@@ -606,7 +586,7 @@ fn what_cannot_be_read_is_named() {
         file[at] = value;
         file
     };
-    let cases: [(Vec<u8>, DecodeError); 13] = [
+    let cases: [(Vec<u8>, DecodeError); 12] = [
         (b"GIF89a".to_vec(), DecodeError::NotJpeg),
         (vec![0xFF], DecodeError::Truncated),
         (vec![0xFF, 0xD8, 0xFF, 0xD9], Malformed::Segment.into()),
@@ -617,7 +597,6 @@ fn what_cannot_be_read_is_named() {
         (set(frame + 4, 12), Unsupported::Precision(12).into()),
         (with_size(base, 48, 0), Unsupported::LateHeight.into()),
         (with_size(base, 0, 40), Malformed::Frame.into()),
-        (set(frame + 11, 0x31), Unsupported::Sampling.into()),
         (set(frame + 11, 0x01), Malformed::Frame.into()),
         (
             flat(&[(0x11, 200), (0x11, 200)]),
@@ -631,15 +610,44 @@ fn what_cannot_be_read_is_named() {
             "case {i}"
         );
     }
-    // Rows that are repeated beside rows that are interpolated, and heights
-    // that do not divide.
-    for factors in [[0x14, 0x12, 0x11], [0x13, 0x12, 0x12], [0x11, 0x31, 0x11]] {
+    // Sampling factors that do not divide the largest one, and a component
+    // with half of four rows.
+    for factors in [
+        [0x13, 0x12, 0x12],
+        [0x31, 0x21, 0x21],
+        [0x22, 0x13, 0x11],
+        [0x14, 0x12, 0x11],
+        [0x11, 0x14, 0x22],
+    ] {
         let file = flat(&factors.map(|factor| (factor, 200)));
         assert_eq!(
             read(&file, DecodeLimits::default()).unwrap_err(),
             Unsupported::Sampling.into()
         );
     }
+}
+
+/// Every file that `read` accepts decodes, whatever its sampling factors.
+#[test]
+fn every_sampling_that_is_accepted_decodes() {
+    const FACTORS: [u8; 10] = [0x11, 0x12, 0x13, 0x14, 0x21, 0x22, 0x24, 0x31, 0x41, 0x42];
+    let mut accepted = 0;
+    for i in 0..1000 {
+        let factors = [i / 100, i / 10 % 10, i % 10].map(|i| FACTORS[i]);
+        let file = flat(&factors.map(|factor| (factor, 200)));
+        let still = match read(&file, DecodeLimits::default()) {
+            Ok(still) => still,
+            Err(error) => {
+                assert_eq!(error, Unsupported::Sampling.into(), "{factors:x?}");
+                continue;
+            }
+        };
+        accepted += 1;
+        let pixels = [255, 124, 255].repeat(64);
+        assert_eq!(still.to_rgb8(), Ok(pixels), "{factors:x?}");
+        assert_eq!(still.to_gray8(), Ok(vec![200; 64]), "{factors:x?}");
+    }
+    assert!(accepted > 200, "{accepted}");
 }
 
 #[test]

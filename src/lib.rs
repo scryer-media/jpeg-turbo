@@ -50,9 +50,9 @@
 //!
 //! # Vector code
 //!
-//! It is picked when the program runs, for the CPU it runs on: AVX2, SSE4.1
-//! and SSE2 on x86, NEON on AArch64. [`uses_assembly`] tells whether there is
-//! any.
+//! It is picked when the program runs, for the CPU it runs on: AVX2 on x86,
+//! NEON on AArch64. [`uses_assembly`] tells whether there is any, and
+//! [`DecoderOptions::set_use_unsafe`] turns it off for a [`JpegDecoder`].
 //!
 //! # The types of zune-jpeg
 //!
@@ -80,16 +80,24 @@ pub use api::{
     MAX_PIXELS, Malformed, PixelRows, Still, Truncated, Unsupported, decode, read, uses_assembly,
 };
 pub use bytestream::{ZByteIoError, ZByteReaderTrait, ZCursor, ZSeekFrom};
+pub use cancel::{CancelCheck, NeverCancel};
 pub use colorspace::ColorSpace;
-pub use components::SampleRatios;
-pub use decoder::{GainMapInfo, ImageInfo, JpegDecoder};
+pub use components::{ComponentID, SampleRatios};
+pub use decoder::{
+    GainMapInfo, ImageInfo, JpegDecoder, PlaneInfo, QuantizationTable, RawDecodeSession,
+    RawImcuRowStatus, ScanlineDecodeSession, ScanlineReadStatus, ScanlineStatus,
+};
 pub use errors::{DecodeErrors, UnsupportedSchemes};
 pub use marker::Marker;
-pub use options::DecoderOptions;
+pub use options::{DecoderOptions, JpegScale};
+pub use plan::RowsPlan;
+pub use sink::PlaneRows as ComponentRows;
 
+mod alloc_util;
 mod api;
 mod bitstream;
 mod bytestream;
+mod cancel;
 mod color_convert;
 mod colorspace;
 mod components;
@@ -97,6 +105,8 @@ mod decoder;
 pub mod errors;
 mod headers;
 mod huffman;
+#[cfg(test)]
+mod huffman_recovery_tests;
 mod idct;
 mod log;
 mod marker;
@@ -105,10 +115,14 @@ mod mcu_prog;
 mod mcu_prog_band;
 mod misc;
 mod options;
+mod plan;
+#[cfg(test)]
+mod recovery_tests;
 #[cfg(test)]
 mod rows_tests;
-mod sample;
+mod scaled;
 mod sink;
+mod smoothing;
 #[cfg(test)]
 mod truncation_tests;
 mod unsafe_utils;

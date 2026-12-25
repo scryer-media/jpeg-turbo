@@ -38,7 +38,7 @@
 //! 3. Accelerated AC table decoding borrowed from stb_image.h written by Fabian Gissen (@ rygorous),
 //!    improved by me to handle more cases.
 //! 4. Safe and extensible routines(e.g. cool ways to eliminate bounds check)
-//! 5. No unsafe here, apart from the direct-window slice in `win_of`
+//! 5. No unsafe here
 //!
 //! Readability comes as a second priority(I tried with variable names this time, and we are wayy better than libjpeg).
 //!
@@ -46,11 +46,13 @@
 //! (or learn something cool)
 //!
 //! Knock yourself out.
+
+use std::sync::Arc;
+
+use crate::bytestream::{ZByteIoError, ZByteReaderTrait, ZReader};
 use crate::log::warn;
-use core::cmp::min;
 
-use crate::bytestream::{ZByteReaderTrait, ZReader};
-
+use crate::decoder::EntropyTables;
 use crate::errors::DecodeErrors;
 use crate::huffman::{HUFF_LOOKAHEAD, HuffmanTable};
 use crate::marker::Marker;
@@ -59,6 +61,9 @@ use crate::misc::UN_ZIGZAG;
 
 macro_rules! decode_huff {
     ($stream:tt,$symbol:tt,$table:tt) => {
+        decode_huff!($stream, $symbol, $table, drop_bits);
+    };
+    ($stream:tt,$symbol:tt,$table:tt,$drop:ident) => {
         let mut code_length = $symbol >> HUFF_LOOKAHEAD;
 
         ($symbol) &= (1 << HUFF_LOOKAHEAD) - 1;
@@ -81,27 +86,58 @@ macro_rules! decode_huff {
             }
 
             if code_length == 17{
-                // symbol could not be decoded.
-                //
-                // We may think, lets fake zeroes, noo
-                // panic, because Huffman codes are sensitive, probably everything
-                // after this will be corrupt, so no need to continue.
-                // panic!("Bad Huffman code length");
-                return Err(DecodeErrors::Format(format!("Bad Huffman Code 0x{:X}, corrupt JPEG",$symbol)))
+                if $stream.strict || !$stream.baseline {
+                    return Err(DecodeErrors::FormatStatic("Bad Huffman Code Corrupt JPEG"));
+                }
+                // A failed canonical search consumes 17 bits and substitutes
+                // zero: a DC difference of zero, or an AC end-of-block.
+                if $stream.bits_left < 17 && ($stream.marker.is_some() || $stream.seen_eoi) {
+                    $stream.fill_marker_zeros();
+                }
+                if !$stream.warned_bad_code {
+                    warn!("Invalid Huffman code recovered as a zero symbol");
+                    $stream.warned_bad_code = true;
+                }
+                $symbol = 0;
+            } else {
+                $symbol >>= (16-code_length);
+                ($symbol) = i32::from(
+                    ($table).values
+                        [(($symbol + ($table).offset[code_length as usize]) & 0xFF) as usize],
+                );
             }
-
-            $symbol >>= (16-code_length);
-            ($symbol) = i32::from(
-                ($table).values
-                    [(($symbol + ($table).offset[code_length as usize]) & 0xFF) as usize],
-            );
         }
         if code_length> i32::from(($stream).bits_left){
             return Err(DecodeErrors::Format(format!("Code length {code_length}  more than bits left {}",($stream).bits_left)))
         }
         // drop bits read
-        ($stream).drop_bits(code_length as u8);
+        ($stream).$drop(code_length as u8);
     };
+}
+
+/// Opaque snapshot of Huffman bitstream state at an MCU boundary.
+///
+/// Mirrors libjpeg-turbo's `bitread_perm_state` — the minimum state needed to
+/// resume decoding from a previously-completed MCU without re-reading earlier
+/// entropy data.
+#[derive(Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct BitStreamState {
+    pub(crate) buffer: u64,
+    pub(crate) aligned_buffer: u64,
+    pub(crate) bits_left: u8,
+    pub(crate) marker: Option<Marker>,
+    pub(crate) marker_bits: Option<u8>,
+    pub(crate) marker_padding_consumed: bool,
+    pub(crate) overread_by: usize,
+    pub(crate) zeros_past_end: usize,
+    pub(crate) exhausted: bool,
+    pub(crate) stuffed_past_end: bool,
+    pub(crate) seen_eoi: bool,
+    pub(crate) eob_run: i32,
+    pub(crate) insufficient_data: bool,
+    pub(crate) cut: bool,
+    pub(crate) skip_mcu: bool,
 }
 
 /// A `BitStream` struct, a bit by bit reader with super powers
@@ -110,228 +146,794 @@ macro_rules! decode_huff {
 #[derive(Clone)]
 pub(crate) struct BitStream {
     /// A MSB type buffer that is used for some certain operations
-    pub buffer:              u64,
+    buffer:              u64,
     /// A TOP  aligned MSB type buffer that is used to accelerate some operations like
     /// peek_bits and get_bits.
     ///
     /// By top aligned, I mean the top bit (63) represents the top bit in the buffer.
-    aligned_buffer:          u64,
+    aligned_buffer:      u64,
     /// Tell us the bits left the two buffer
-    pub(crate) bits_left:    u8,
+    bits_left:           u8,
     /// Did we find a marker(RST/EOF) during decoding?
-    pub marker:              Option<Marker>,
+    marker:              Option<Marker>,
+    marker_bits:         Option<u8>,
+    marker_padding_consumed: bool,
     /// An i16 with the bit corresponding to successive_low set to 1, others 0.
-    pub successive_low_mask: i16,
-    spec_start:              u8,
-    spec_end:                u8,
-    pub eob_run:             i32,
-    pub overread_by:         usize,
+    successive_low_mask: i16,
+    spec_start:          u8,
+    spec_end:            u8,
+    eob_run:             i32,/// Did we find a marker(RST/EOF) during decoding?
+    overread_by:         usize,
+    /// Zero bits appended to the buffer after the data ended, which a scan read past its data
+    /// would consume, and which a scan whose data held all of its MCUs never consumes.
+    zeros_past_end:      usize,
+    /// Set once the decoder takes more bits than the buffer holds, which only a scan read past
+    /// its data does.
+    exhausted:           bool,
+    /// Set once a stuffing resolution — the byte read after an entropy `0xFF` — consumed a
+    /// byte past the end of the data. The resolution byte is not appended to the buffer, so
+    /// it reaches no counter of appended zeros, but it was still consumed: whether that
+    /// `0xFF` was data or the first half of a marker is exactly what the missing byte would
+    /// have said, so a row that reached it is not publishable.
+    stuffed_past_end:    bool,
     /// True if we have seen end of image marker.
     /// Don't read anything after that.
-    pub seen_eoi:            bool,
-    /// Direct-window decoding state (see `Fast`); `fwin` is null when off.
-    pub(crate) f:            Fast,
-    fwin:                    *const u8,
-    fwin_len:                usize,
-    /// Window bytes before the first marker, for AC refinement blocks.
-    fsafe:                   usize,
-    /// Input offsets: the first marker at or after `fmark_from` is at
-    /// `fmark` (empty range when `fmark_from > fmark`).
-    fmark_from:              usize,
-    fmark:                   usize,
-    /// Direct-window decoding is allowed: the decoder's `use_unsafe`
-    /// option (see `set_fast`).
-    fast_on:                 bool,
-    /// Zero bits put into the buffer in place of data (past a marker, past
-    /// EOI, or past the end of the input) since the last `reset`. They are
-    /// the newest bits, so more of them than `bits_left` means some were
-    /// decoded.
-    pad:                     u32,
-    /// Sticky: decoding read synthesized bits, or a scan stopped before its
-    /// last data unit.
-    pub(crate) cut:          bool,
-}
-
-/// The input window `fast_begin_if` recorded. Only called while `fwin` is
-/// non-null.
-#[inline(always)]
-fn win_of<'a>(p: *const u8, len: usize) -> &'a [u8] {
-    // SAFETY: `p`/`len` are the reader's window taken in `fast_begin_if`; the
-    // reader is not read, skipped or dropped until `fast_end` clears `fwin`,
-    // so the bytes stay valid and unchanged while it is set.
-    unsafe { core::slice::from_raw_parts(p, len) }
-}
-
-/// Bit reader state while entropy data is read straight from the input
-/// window. Bits are top-aligned in `acc`; the `nb` top bits are valid and
-/// the bits below them are either zero or the true upcoming input bits.
-/// `p` counts window bytes taken. `d` is how many of the `nb` bits the
-/// byte-at-a-time reader would not have read yet: it reads 32 bits at a
-/// refill point that finds fewer than its threshold (32 at symbol starts,
-/// 1 before single correction bits), so its state is `nb - d` buffered bits
-/// and `d / 8` data bytes further back in the input (`fast_end`).
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Fast {
-    acc: u64,
-    nb: u32,
-    p: usize,
-    d: u32,
-    e_buf: u64,
-    e_al: u64,
-    e_bl: u8,
-}
-
-#[inline(always)]
-fn has_ff64(w: u64) -> bool {
-    let v = !w;
-    (v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080) != 0
-}
-
-impl Fast {
-    /// Load the window until at least 56 bits are buffered. False when the
-    /// window is too short or a marker is in reach.
-    #[inline(always)]
-    fn load(&mut self, win: &[u8]) -> bool {
-        let Some(b8) = win.get(self.p..self.p + 8) else {
-            return false;
-        };
-        let w = u64::from_be_bytes(b8.try_into().unwrap());
-        if has_ff64(w) {
-            while self.nb < 56 {
-                let b = win[self.p];
-                if b == 0xFF {
-                    if win.get(self.p + 1) != Some(&0) {
-                        return false;
-                    }
-                    self.p += 2;
-                } else {
-                    self.p += 1;
-                }
-                self.acc |= u64::from(b) << (56 - self.nb);
-                self.nb += 8;
-                // `d` may sit below zero (wrapped) until the load lifts it
-                self.d = self.d.wrapping_add(8);
-                if self.p + 2 > win.len() {
-                    return false;
-                }
-            }
-        } else {
-            self.acc |= w >> self.nb;
-            let k = (63 - self.nb) >> 3;
-            self.p += k as usize;
-            self.d = self.d.wrapping_add(k * 8);
-            self.nb |= 56;
-        }
-        true
-    }
-    /// A refill point of the byte-at-a-time reader with threshold `t`.
-    #[inline(always)]
-    fn refill_at(&mut self, win: &[u8], t: u32) -> bool {
-        if self.nb.wrapping_sub(self.d) < t {
-            self.d = self.d.wrapping_sub(32);
-        }
-        if self.d > 63 || self.nb < 32 {
-            // d wrapped (the old reader holds more than us), or fewer bits
-            // are left than one symbol and its extra bits can take
-            return self.load(win) && self.d <= 63;
-        }
-        true
-    }
-    #[inline(always)]
-    fn refill(&mut self, win: &[u8]) -> bool {
-        self.refill_at(win, 32)
-    }
-    #[inline(always)]
-    fn drop(&mut self, n: u32) {
-        self.acc <<= n;
-        self.nb -= n;
-    }
-    /// `n` in 1..=16
-    #[inline(always)]
-    fn get(&mut self, n: u32) -> i32 {
-        let v = (self.acc >> (64 - n)) as i32;
-        self.drop(n);
-        v
-    }
-}
-
-macro_rules! fhuff {
-    ($f:ident, $symbol:ident, $table:expr) => {
-        let mut code_length = $symbol >> HUFF_LOOKAHEAD;
-        ($symbol) &= (1 << HUFF_LOOKAHEAD) - 1;
-        if code_length > i32::from(HUFF_LOOKAHEAD) {
-            $symbol = ($f.acc >> 48) as i32;
-            while code_length < 17 {
-                if $symbol < $table.maxcode[code_length as usize] {
-                    break;
-                }
-                code_length += 1;
-            }
-            if code_length == 17 {
-                return None;
-            }
-            $symbol >>= 16 - code_length;
-            ($symbol) = i32::from(
-                ($table).values
-                    [(($symbol + ($table).offset[code_length as usize]) & 0xFF) as usize],
-            );
-        }
-        $f.drop(code_length as u32);
-    };
+    seen_eoi:            bool,
+    /// Strict mode, see `set_strict`.
+    strict:              bool,
+    baseline:            bool,
+    insufficient_data:   bool,
+    /// Bits the data did not hold were used before the last `reset`.
+    cut:                 bool,
+    // Keep decoding the partial MCU; only the next MCU becomes neutral.
+    skip_mcu:            bool,
+    warned_bad_code:     bool
 }
 
 impl BitStream {
+    /// The zig-zag position of an AC coefficient whose run ended at `pos`. A run past the
+    /// last coefficient of the block (63) is malformed: strict mode rejects it, lenient mode
+    /// puts the coefficient on that last position, as libjpeg-turbo does, instead of
+    /// wrapping it onto the DC or a low-frequency coefficient. A run past the end of a
+    /// progressive scan's band but within the block is left alone, as in libjpeg-turbo.
+    #[inline(always)]
+    fn ac_position(&self, pos: usize) -> Result<usize, DecodeErrors> {
+        if pos <= 63 {
+            return Ok(pos);
+        }
+        if self.strict {
+            return Err(DecodeErrors::FormatStatic(
+                "AC coefficient run past the end of the block",
+            ));
+        }
+        Ok(63)
+    }
+
+    /// Get a single bit from the bitstream
+    fn get_bit(&mut self) -> u8 {
+        let k = (self.aligned_buffer >> 63) as u8;
+        // discard a bit
+        self.drop_bits_unpadded(1);
+        k
+    }
+
+    /// Peek `look_ahead` bits ahead without discarding them from the buffer
+    #[inline(always)]
+    #[allow(clippy::cast_possible_truncation)]
+    const fn peek_bits<const LOOKAHEAD: u8>(&self) -> i32 {
+        (self.aligned_buffer >> (64 - LOOKAHEAD)) as i32
+    }
+
+    /// Discard the next `N` bits without checking
+    #[inline]
+    fn drop_bits(&mut self, n: u8) {
+        if self.baseline && self.bits_left < n && (self.marker.is_some() || self.seen_eoi) {
+            self.fill_marker_zeros();
+        }
+        self.drop_bits_unpadded(n);
+    }
+
+    /// Discard `n` buffered bits without the marker padding `drop_bits` adds for baseline scans.
+    /// Progressive scans call this directly.
+    #[inline]
+    fn drop_bits_unpadded(&mut self, n: u8) {
+        self.consume_marker_bits(n);
+        // PS: Its a good check, but triggers fuzzer and a lot of false positives
+        //debug_assert!(self.bits_left >= n);
+        //self.bits_left -= n;
+        self.bits_left = self.bits_left.saturating_sub(n);
+        self.aligned_buffer <<= n;
+    }
+
+    /// Read `n_bits` from the buffer  and discard them
+    #[inline(always)]
+    #[allow(clippy::cast_possible_truncation)]
+    fn get_bits(&mut self, n_bits: u8) -> i32 {
+        if self.baseline && self.bits_left < n_bits && (self.marker.is_some() || self.seen_eoi) {
+            self.fill_marker_zeros();
+        }
+        self.get_bits_unpadded(n_bits)
+    }
+
+    /// Read `n_bits` buffered bits without the marker padding `get_bits` adds for baseline scans.
+    /// Progressive scans call this directly.
+    #[inline(always)]
+    #[allow(clippy::cast_possible_truncation)]
+    fn get_bits_unpadded(&mut self, n_bits: u8) -> i32 {
+        self.consume_marker_bits(n_bits);
+        if n_bits == 0 {
+            return 0;
+        }
+        let bits = (self.aligned_buffer >> (64 - n_bits)) as i32;
+        self.aligned_buffer = if n_bits >= 64 {
+            0
+        } else {
+            self.aligned_buffer << n_bits
+        };
+        let (left, exhausted) = self.bits_left.overflowing_sub(n_bits);
+        self.bits_left = if exhausted { 0 } else { left };
+        self.exhausted |= exhausted;
+        bits
+    }
+
+    #[inline]
+    fn consume_marker_bits(&mut self, bits: u8) {
+        if let Some(remaining) = &mut self.marker_bits {
+            self.marker_padding_consumed |= bits > *remaining;
+            self.insufficient_data |= bits > *remaining;
+            *remaining = remaining.saturating_sub(bits);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refill_slow_from_fast<T: ZByteReaderTrait>(
+        &mut self,
+        reader: &mut ZReader<T>,
+        rewind_bytes: usize,
+    ) -> Result<bool, DecodeErrors> {
+        if rewind_bytes != 0 {
+            reader.rewind(rewind_bytes)?;
+        }
+        for _ in 0..4 {
+            if !self.refill_byte::<T, false>(reader)? {
+                return Ok(false);
+            }
+        }
+        self.aligned_buffer = if self.bits_left == 0 {
+            0
+        } else {
+            self.buffer << (64 - self.bits_left)
+        };
+        Ok(self.marker.is_none()
+            && !self.seen_eoi
+            && self.overread_by == 0
+            && self.marker_bits.is_none()
+            && self.bits_left >= 32)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(
+        clippy::many_single_char_names,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    fn decode_mcu_block_slow<T: ZByteReaderTrait>(
+        &mut self,
+        reader: &mut ZReader<T>,
+        dc_table: &HuffmanTable,
+        ac_table: &HuffmanTable,
+        qt_table: &[i32; DCT_BLOCK],
+        block: &mut [i32; 64],
+        dc_prediction: &mut i32,
+    ) -> Result<u16, DecodeErrors> {
+        if self.skip_mcu {
+            return Ok(0);
+        }
+        if self.strict && self.bits_left < 1 && self.marker.is_some() {
+            return Err(DecodeErrors::FormatStatic("Premature marker in JPEG scan"));
+        }
+        self.decode_dc(reader, dc_table, dc_prediction)?;
+        block[0] = dc_prediction.wrapping_mul(qt_table[0]);
+        self.decode_mcu_block_slow_ac(reader, ac_table, qt_table, block, 1, false)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(
+        clippy::many_single_char_names,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    fn decode_mcu_block_slow_ac<T: ZByteReaderTrait>(
+        &mut self,
+        reader: &mut ZReader<T>,
+        ac_table: &HuffmanTable,
+        qt_table: &[i32; DCT_BLOCK],
+        block: &mut [i32; 64],
+        mut pos: usize,
+        mut skip_first_refill: bool,
+    ) -> Result<u16, DecodeErrors> {
+        let ac_lookup = ac_table.ac_lookup.as_ref().unwrap();
+        let (mut symbol, mut r, mut fast_ac);
+        let mut last_nz = pos;
+        while pos < 64 {
+            if skip_first_refill {
+                skip_first_refill = false;
+            } else if self.bits_left < 32 {
+                self.refill(reader)?;
+            }
+            symbol = self.peek_bits::<HUFF_LOOKAHEAD>();
+            fast_ac = ac_lookup[symbol as usize];
+
+            if fast_ac != 0 {
+                pos += ((fast_ac >> 4) & 15) as usize;
+                let t_pos = UN_ZIGZAG[self.ac_position(pos)?] & 63;
+
+                block[t_pos] = i32::from(fast_ac >> 8).wrapping_mul(qt_table[t_pos]);
+                self.drop_bits((fast_ac & 15) as u8);
+                pos += 1;
+                last_nz = pos;
+            } else {
+                symbol = ac_table.lookup[symbol as usize];
+                decode_huff!(self, symbol, ac_table);
+
+                r = symbol >> 4;
+                symbol &= 15;
+
+                if symbol != 0 {
+                    pos += r as usize;
+                    r = self.get_bits(symbol as u8);
+                    symbol = huff_extend(r, symbol);
+                    let t_pos = UN_ZIGZAG[self.ac_position(pos)?] & 63;
+
+                    block[t_pos] = symbol.wrapping_mul(qt_table[t_pos]);
+
+                    pos += 1;
+                    last_nz = pos;
+                } else if r != 15 {
+                    return self.finish_block(last_nz as u16);
+                } else {
+                    pos += 16;
+                }
+            }
+        }
+
+        self.finish_block(last_nz.min(64) as u16)
+    }
+
+    fn fill_marker_zeros(&mut self) {
+        debug_assert!(self.bits_left < 32);
+        self.buffer <<= 32;
+        self.bits_left += 32;
+        if self.overread_by > 0 {
+            self.zeros_past_end += 32;
+        }
+        self.aligned_buffer = self.buffer << (64 - self.bits_left);
+    }
+
+    #[inline(always)]
+    fn finish_block(&self, position: u16) -> Result<u16, DecodeErrors> {
+        if self.baseline && self.strict && self.insufficient_data {
+            return Err(DecodeErrors::FormatStatic("Premature marker in JPEG scan"));
+        }
+        Ok(position)
+    }
+    /// Decode the DC coefficient in a MCU block.
+    ///
+    /// The decoded coefficient is written to `dc_prediction`
+    ///
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::unwrap_used
+    )]
+    #[inline(always)]
+    fn decode_dc<T>(
+        &mut self,
+        reader: &mut ZReader<T>,
+        dc_table: &HuffmanTable,
+        dc_prediction: &mut i32,
+    ) -> Result<bool, DecodeErrors>
+    where
+        T: ZByteReaderTrait,
+    {
+        let (mut symbol, r);
+
+        if self.bits_left < 32 {
+            self.refill(reader)?;
+        }
+        // look a head HUFF_LOOKAHEAD bits into the bitstream
+        symbol = self.peek_bits::<HUFF_LOOKAHEAD>();
+        symbol = dc_table.lookup[symbol as usize];
+
+        decode_huff!(self, symbol, dc_table);
+
+        if symbol != 0 {
+            r = self.get_bits(symbol as u8);
+            symbol = huff_extend(r, symbol);
+        }
+        // Update DC prediction
+        *dc_prediction = dc_prediction.wrapping_add(symbol);
+
+        Ok(true)
+    }
+
+    /// Like `decode_dc` but we do not need the result of the component, we only want to remove it
+    /// from the bitstream of the MCU.
+    fn discard_dc<T>(
+        &mut self,
+        reader: &mut ZReader<T>,
+        dc_table: &HuffmanTable,
+    ) -> Result<bool, DecodeErrors>
+    where
+        T: ZByteReaderTrait,
+    {
+        let mut symbol;
+
+        if self.bits_left < 32 {
+            self.refill(reader)?;
+        }
+        // look a head HUFF_LOOKAHEAD bits into the bitstream
+        symbol = self.peek_bits::<HUFF_LOOKAHEAD>();
+        symbol = dc_table.lookup[symbol as usize];
+
+        decode_huff!(self, symbol, dc_table);
+
+        if symbol != 0 {
+            let _ = self.get_bits(symbol as u8);
+        }
+
+        Ok(true)
+    }
+}
+
+impl BitStream {
+    #[inline(always)]
+    fn refill_byte<T: ZByteReaderTrait, const SUSPEND: bool>(
+        &mut self,
+        reader: &mut ZReader<T>,
+    ) -> Result<bool, DecodeErrors> {
+        let read_byte = |reader: &mut ZReader<T>| -> Result<Option<u64>, DecodeErrors> {
+            match reader.read_u8_err() {
+                Ok(byte) => Ok(Some(u64::from(byte))),
+                Err(ZByteIoError::NotEnoughBytes(_, _)) => {
+                    if SUSPEND {
+                        Err(DecodeErrors::ExhaustedData)
+                    } else {
+                        Ok(None)
+                    }
+                }
+                Err(err) => Err(err.into()),
+            }
+        };
+        let byte = match read_byte(reader)? {
+            Some(byte) => byte,
+            None => {
+                self.overread_by += 1;
+                self.zeros_past_end += 8;
+                0
+            }
+        };
+        self.buffer = (self.buffer << 8) | byte;
+        self.bits_left += 8;
+        if byte == 0xff {
+            let mut next_byte = match read_byte(reader)? {
+                Some(byte) => byte,
+                None => {
+                    self.stuffed_past_end = true;
+                    self.overread_by += 1;
+                    0
+                }
+            };
+            while next_byte == 0xff {
+                next_byte = match read_byte(reader)? {
+                    Some(byte) => byte,
+                    None => {
+                        self.stuffed_past_end = true;
+                        self.overread_by += 1;
+                        0
+                    }
+                };
+            }
+            if next_byte != 0 {
+                self.buffer >>= 8;
+                self.bits_left -= 8;
+                if self.bits_left != 0 {
+                    self.aligned_buffer = self.buffer << (64 - self.bits_left);
+                } else {
+                    self.aligned_buffer = 0;
+                }
+                let marker = Marker::from_u8(next_byte as u8);
+                self.marker = marker;
+                self.marker_bits = Some(self.bits_left);
+                // Empty restart segments still need safe zero-symbol lookahead.
+                if self.baseline && matches!(marker, Some(Marker::RST(_))) && self.bits_left < 32 {
+                    self.fill_marker_zeros();
+                }
+                if let Some(Marker::UNKNOWN(_)) = marker {
+                    return Err(DecodeErrors::Format(
+                        "Unknown marker in bit stream".to_string(),
+                    ));
+                }
+                if matches!(marker, Some(Marker::EOI)) {
+                    // Special handling for EOI (0xD9): pad 8 zero bits so short
+                    // trailing codes can finish without underflowing; `marker_bits`
+                    // above still tracks the real bits before EOI.
+                    self.buffer <<= 8;
+                    self.bits_left += 8;
+                    self.aligned_buffer = self.buffer << (64 - self.bits_left);
+                }
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn refill_progressive_dc<T: ZByteReaderTrait>(
+        &mut self,
+        reader: &mut ZReader<T>,
+    ) -> Result<(), DecodeErrors> {
+        if self.marker.is_some() || self.seen_eoi {
+            self.refill(reader)?;
+            return Ok(());
+        }
+        // Match libjpeg-turbo's native word-sized refill frontier, not the
+        // width of our accumulator. At physical EOF a partial refill can
+        // leave this local bitstream changed; the caller drops it and retries
+        // from the decoder's scan checkpoint.
+        let minimum_bits = (usize::BITS - 7) as u8;
+        while self.bits_left < minimum_bits {
+            if !self.refill_byte::<T, true>(reader)? {
+                break;
+            }
+        }
+        if self.bits_left < 8 {
+            self.refill(reader)?;
+        }
+        self.aligned_buffer = self.buffer << (64 - self.bits_left);
+        Ok(())
+    }
+
+    fn decode_progressive_dc<T: ZByteReaderTrait>(
+        &mut self,
+        reader: &mut ZReader<T>,
+        table: &HuffmanTable,
+    ) -> Result<i32, DecodeErrors> {
+        // A suspending source cannot commit a partial refill. Use the native
+        // eight-bit lookup and word-sized prefetch before publishing a DC.
+        if self.bits_left < 8 {
+            self.refill_progressive_dc(reader)?;
+        }
+        let mut entry = table.lookup[self.peek_bits::<HUFF_LOOKAHEAD>() as usize];
+        let mut length = entry >> HUFF_LOOKAHEAD;
+        if length > 8 && self.bits_left < HUFF_LOOKAHEAD {
+            self.refill_progressive_dc(reader)?;
+            entry = table.lookup[self.peek_bits::<HUFF_LOOKAHEAD>() as usize];
+            length = entry >> HUFF_LOOKAHEAD;
+        }
+        let mut symbol = entry & ((1 << HUFF_LOOKAHEAD) - 1);
+        if length > i32::from(HUFF_LOOKAHEAD) {
+            while length < 17 {
+                if i32::from(self.bits_left) < length {
+                    self.refill_progressive_dc(reader)?;
+                }
+                let code = self.peek_bits::<16>();
+                if code < table.maxcode[length as usize] {
+                    symbol = i32::from(
+                        table.values[(((code >> (16 - length)) + table.offset[length as usize])
+                            & 0xff) as usize],
+                    );
+                    break;
+                }
+                length += 1;
+            }
+            if length == 17 {
+                if self.strict {
+                    return Err(DecodeErrors::FormatStatic("Bad Huffman Code Corrupt JPEG"));
+                }
+                symbol = 0;
+            }
+        }
+        if i32::from(self.bits_left) < length {
+            self.refill_progressive_dc(reader)?;
+        }
+        self.drop_bits_unpadded(length as u8);
+        if symbol == 0 {
+            return Ok(0);
+        }
+        if self.bits_left < symbol as u8 {
+            self.refill_progressive_dc(reader)?;
+        }
+        Ok(huff_extend(self.get_bits_unpadded(symbol as u8), symbol))
+    }
+}
+
+impl BitStream {
+    #[inline(always)]
+    pub(crate) fn get_dc_table(
+        tables: &mut EntropyTables,
+        dc_pos: usize,
+    ) -> Result<&mut Arc<HuffmanTable>, DecodeErrors> {
+        let dc_table = tables
+            .dc_huffman
+            .get_mut(dc_pos)
+            .ok_or_else(|| {
+                DecodeErrors::Format(format!("No huffman table for DC component: {dc_pos}"))
+            })?
+            .as_mut()
+            .ok_or_else(|| {
+                DecodeErrors::Format(format!(
+                    "DC Huffman table at index {dc_pos} not initialized"
+                ))
+            })?;
+
+        Ok(dc_table)
+    }
+
+    #[inline(always)]
+    pub(crate) fn get_ac_table(
+        tables: &mut EntropyTables,
+        ac_pos: usize,
+    ) -> Result<&mut Arc<HuffmanTable>, DecodeErrors> {
+        let ac_table = tables
+            .ac_huffman
+            .get_mut(ac_pos)
+            .ok_or_else(|| {
+                DecodeErrors::Format(format!("No huffman table for AC component: {ac_pos}"))
+            })?
+            .as_mut()
+            .ok_or_else(|| {
+                DecodeErrors::Format(format!(
+                    "AC Huffman table at index {ac_pos} not initialized"
+                ))
+            })?;
+
+        Ok(ac_table)
+    }
+    #[inline(always)]
+    pub(crate) fn get_dc_ac_tables(
+        tables: &mut EntropyTables,
+        dc_pos: usize,
+        ac_pos: usize,
+    ) -> Result<(&mut Arc<HuffmanTable>, &mut Arc<HuffmanTable>), DecodeErrors> {
+        let dc_table = tables
+            .dc_huffman
+            .get_mut(dc_pos)
+            .ok_or_else(|| {
+                DecodeErrors::Format(format!("No huffman table for DC component: {dc_pos}"))
+            })?
+            .as_mut()
+            .ok_or_else(|| {
+                DecodeErrors::Format(format!(
+                    "DC Huffman table at index {dc_pos} not initialized"
+                ))
+            })?;
+
+        let ac_table = tables
+            .ac_huffman
+            .get_mut(ac_pos)
+            .ok_or_else(|| {
+                DecodeErrors::Format(format!("No huffman table for AC component: {ac_pos}"))
+            })?
+            .as_mut()
+            .ok_or_else(|| {
+                DecodeErrors::Format(format!(
+                    "AC Huffman table at index {ac_pos} not initialized"
+                ))
+            })?;
+
+        Ok((dc_table, ac_table))
+    }
+
     /// Create a new BitStream
     #[rustfmt::skip]
+    #[inline(always)]
     pub(crate) fn new() -> BitStream {
         BitStream {
             buffer:              0,
             aligned_buffer:      0,
             bits_left:           0,
             marker:              None,
+            marker_bits:         None,
+            marker_padding_consumed: false,
             successive_low_mask: 1,
             spec_start:          0,
             spec_end:            0,
             eob_run:             0,
             overread_by:         0,
+            zeros_past_end:      0,
+            exhausted:           false,
+            stuffed_past_end:    false,
             seen_eoi:            false,
-            f:                   Fast::default(),
-            fwin:                core::ptr::null(),
-            fwin_len:            0,
-            fsafe:               0,
-            fmark_from:          1,
-            fmark:               0,
-            fast_on:             false,
-            pad:                 0,
+            strict:              false,
+            baseline:            true,
+            insufficient_data:   false,
             cut:                 false,
+            skip_mcu:            false,
+            warned_bad_code:     false,
         }
     }
 
     /// Create a new Bitstream for progressive decoding
     #[allow(clippy::redundant_field_names)]
     #[rustfmt::skip]
+    #[inline(always)]
     pub(crate) fn new_progressive(al: u8, spec_start: u8, spec_end: u8) -> BitStream {
         BitStream {
             buffer:              0,
             aligned_buffer:      0,
             bits_left:           0,
             marker:              None,
+            marker_bits:         None,
+            marker_padding_consumed: false,
             successive_low_mask: 1i16 << al,
             spec_start:          spec_start,
             spec_end:            spec_end,
             eob_run:             0,
             overread_by:         0,
+            zeros_past_end:      0,
+            exhausted:           false,
+            stuffed_past_end:    false,
             seen_eoi:            false,
-            f:                   Fast::default(),
-            fwin:                core::ptr::null(),
-            fwin_len:            0,
-            fsafe:               0,
-            fmark_from:          1,
-            fmark:               0,
-            fast_on:             false,
-            pad:                 0,
+            strict:              false,
+            baseline:            false,
+            insufficient_data:   false,
             cut:                 false,
+            skip_mcu:            false,
+            warned_bad_code:     false,
         }
+    }
+
+    /// Strict mode: reject malformed entropy data that lenient decoding recovers from.
+    pub(crate) fn set_strict(&mut self, strict: bool) {
+        self.strict = strict;
+    }
+
+    pub(crate) fn begin_mcu(&mut self) {
+        self.skip_mcu = self.baseline && self.insufficient_data && !self.strict;
+    }
+
+    pub(crate) fn remaining_mcus_are_neutral(&self) -> bool {
+        self.baseline
+            && self.insufficient_data
+            && !self.strict
+            && (self.seen_eoi || matches!(self.marker, Some(Marker::EOI)))
+    }
+
+    #[inline(always)]
+    pub(crate) fn overread_by(&self) -> usize {
+        self.overread_by
+    }
+    /// Whether the decoder has consumed bits that were not part of the entropy-coded data.
+    ///
+    /// `overread_by()` turns positive when the reader's lookahead reaches the end of the data,
+    /// which it does while the bits of the last MCUs are still in the buffer, unconsumed. This
+    /// is true only once those buffered bits have been consumed past the end: until then every
+    /// bit the decoder took was in the data, and a scan whose data holds all of its MCUs is
+    /// decoded whole, with or without the `EOI` after it.
+    #[inline(always)]
+    pub(crate) fn consumed_past_end(&self) -> bool {
+        self.overread_by > 0
+            && (self.exhausted
+                || self.zeros_past_end > usize::from(self.bits_left)
+                || self.stuffed_past_end)
+    }
+    /// Whether a code took bits from the zeros that stand in for data after a
+    /// marker. Looking ahead past a marker does not count.
+    #[inline(always)]
+    pub(crate) fn consumed_marker_padding(&self) -> bool {
+        self.marker_padding_consumed
+    }
+    /// Whether decoding has at any point so far used bits the data did not
+    /// hold: past the end of the input, past a marker, or in a restart
+    /// interval or scan since closed by [`Self::reset`].
+    pub(crate) fn truncated(&self) -> bool {
+        self.cut || self.marker_padding_consumed || self.consumed_past_end()
+    }
+    /// The error for a decode that stopped at `e` while truncated images are
+    /// refused: `Truncated` when the scan's data had run out (the input
+    /// ended, a marker was reached, or bits the data did not hold were
+    /// read), otherwise `e`.
+    #[cold]
+    pub(crate) fn refusal(&self, e: DecodeErrors) -> DecodeErrors {
+        if matches!(e, DecodeErrors::Cancelled) {
+            return e;
+        }
+        if e.is_recoverable_eof()
+            || self.overread_by > 0
+            || self.marker.is_some()
+            || self.seen_eoi
+            || self.truncated()
+        {
+            DecodeErrors::Truncated
+        } else {
+            e
+        }
+    }
+    /// True if we have seen end of image marker.
+    /// Don't read anything after that.
+    #[inline(always)]
+    pub(crate) fn seen_eoi(&mut self) -> &mut bool {
+        &mut self.seen_eoi
+    }
+    /// Did we find a marker(RST/EOF) during decoding?
+    #[inline(always)]
+    pub(crate) fn marker(&mut self) -> &mut Option<Marker> {
+        &mut self.marker
+    }
+    /// Latch a marker discovered outside `refill` (e.g. via `get_marker`),
+    /// recording the currently buffered bits as the real-data frontier before
+    /// subsequent zero-padding.
+    #[inline(always)]
+    pub(crate) fn latch_marker(&mut self, marker: Marker) {
+        self.marker = Some(marker);
+        if self.marker_bits.is_none() {
+            self.marker_bits = Some(self.bits_left);
+        }
+    }
+    /// Drop buffered entropy bits read ahead past a restart boundary whose
+    /// marker is not an RST marker.
+    #[inline(always)]
+    pub(crate) fn discard_buffered_bits(&mut self) {
+        self.cut |= self.truncated();
+        self.bits_left = 0;
+        self.buffer = 0;
+        self.aligned_buffer = 0;
+        self.zeros_past_end = 0;
+        self.marker_bits = Some(0);
+    }
+    #[inline(always)]
+    pub(crate) fn eob_run(&mut self) -> &mut i32 {
+        &mut self.eob_run
+    }
+    /// Tell us the bits left the two buffer
+    #[inline(always)]
+    pub(crate) fn bits_left(&self) -> u8 {
+        self.bits_left
+    }
+
+    /// Capture the bitstream state at an MCU boundary (libjpeg-turbo: BITREAD_SAVE_STATE).
+    #[inline(always)]
+    pub(crate) fn save_state(&self) -> BitStreamState {
+        BitStreamState {
+            buffer: self.buffer,
+            aligned_buffer: self.aligned_buffer,
+            bits_left: self.bits_left,
+            marker: self.marker,
+            marker_bits: self.marker_bits,
+            marker_padding_consumed: self.marker_padding_consumed,
+            overread_by: self.overread_by,
+            zeros_past_end: self.zeros_past_end,
+            exhausted: self.exhausted,
+            stuffed_past_end: self.stuffed_past_end,
+            seen_eoi: self.seen_eoi,
+            eob_run: self.eob_run,
+            insufficient_data: self.insufficient_data,
+            cut: self.cut,
+            skip_mcu: self.skip_mcu,
+        }
+    }
+
+    /// Restore a previously captured bitstream state (libjpeg-turbo: BITREAD_LOAD_STATE).
+    #[inline(always)]
+    pub(crate) fn restore_state(&mut self, state: BitStreamState) {
+        self.buffer = state.buffer;
+        self.aligned_buffer = state.aligned_buffer;
+        self.bits_left = state.bits_left;
+        self.marker = state.marker;
+        self.marker_bits = state.marker_bits;
+        self.marker_padding_consumed = state.marker_padding_consumed;
+        self.overread_by = state.overread_by;
+        self.zeros_past_end = state.zeros_past_end;
+        self.exhausted = state.exhausted;
+        self.stuffed_past_end = state.stuffed_past_end;
+        self.seen_eoi = state.seen_eoi;
+        self.eob_run = state.eob_run;
+        self.insufficient_data = state.insufficient_data;
+        self.cut = state.cut;
+        self.skip_mcu = state.skip_mcu;
     }
 
     /// Refill the bit buffer by (a maximum of) 32 bits
@@ -342,75 +944,10 @@ impl BitStream {
     ///
     /// This function will only refill if `self.count` is less than 32
     #[inline(always)] // to many call sites? ( perf improvement by 4%)
-    pub fn refill<T>(&mut self, reader: &mut ZReader<T>) -> Result<bool, DecodeErrors>
+    pub(crate) fn refill<T>(&mut self, reader: &mut ZReader<T>) -> Result<bool, DecodeErrors>
     where
         T: ZByteReaderTrait,
     {
-        /// Macro version of a single byte refill.
-        /// Arguments
-        /// buffer-> our io buffer, because rust macros cannot get values from
-        /// the surrounding environment bits_left-> number of bits left
-        /// to full refill
-        macro_rules! refill {
-            ($buffer:expr,$byte:expr,$bits_left:expr) => {
-                // read a byte from the stream
-                // past the end, the byte read is a zero in place of data
-                let past = reader.eof()?;
-                $byte = u64::from(reader.read_u8());
-                if past {
-                    self.pad = self.pad.saturating_add(8);
-                }
-                self.overread_by += usize::from(reader.eof()?);
-                // append to the buffer
-                // JPEG is a MSB type buffer so that means we append this
-                // to the lower end (0..8) of the buffer and push the rest bits above..
-                $buffer = ($buffer << 8) | $byte;
-                // Increment bits left
-                $bits_left += 8;
-                // Check for special case  of OxFF, to see if it's a stream or a marker
-                if $byte == 0xff {
-                    // read next byte
-                    let mut next_byte = u64::from(reader.read_u8());
-                    // Byte snuffing, if we encounter byte snuff, we skip the byte
-                    if next_byte != 0x00 {
-                        // skip that byte we read
-                        while next_byte == 0xFF {
-                            next_byte = u64::from(reader.read_u8());
-                        }
-
-                        if next_byte != 0x00 {
-                            // Undo the byte append and return
-                            $buffer >>= 8;
-                            $bits_left -= 8;
-
-                            if $bits_left != 0 {
-                                self.aligned_buffer = $buffer << (64 - $bits_left);
-                            }
-
-                            let marker = Marker::from_u8(next_byte as u8);
-                            self.marker = marker;
-
-                            if let Some(Marker::UNKNOWN(_)) = marker {
-                                return Err(DecodeErrors::Format(
-                                    "Unknown marker in bit stream".to_string(),
-                                ));
-                            }
-                            if next_byte == 0xD9 {
-                                // special handling for eoi, fill some bytes,even if its zero,
-                                // removes some panics
-                                self.buffer <<= 8;
-                                self.bits_left += 8;
-                                self.pad = self.pad.saturating_add(8);
-                                self.aligned_buffer = self.buffer << (64 - self.bits_left);
-                            }
-
-                            return Ok(false);
-                        }
-                    }
-                }
-            };
-        }
-
         // 32 bits is enough for a decode(16 bits) and receive_extend(max 16 bits)
         if self.bits_left < 32 {
             if self.marker.is_some() || self.seen_eoi {
@@ -418,10 +955,7 @@ impl BitStream {
                 // also we are in over-reading mode, where we fill it with zeroes
 
                 // fill with zeroes
-                self.buffer <<= 32;
-                self.bits_left += 32;
-                self.pad = self.pad.saturating_add(32);
-                self.aligned_buffer = self.buffer << (64 - self.bits_left);
+                self.fill_marker_zeros();
                 return Ok(true);
             }
 
@@ -457,87 +991,331 @@ impl BitStream {
 
                 reader.rewind(4)?;
             }
-            // This serves two reasons,
-            // 1: Make clippy shut up
-            // 2: Favour register reuse
-            let mut byte;
             // 4 refills, if all succeed the stream should contain enough bits to decode a
             // value
-            refill!(self.buffer, byte, self.bits_left);
-            refill!(self.buffer, byte, self.bits_left);
-            refill!(self.buffer, byte, self.bits_left);
-            refill!(self.buffer, byte, self.bits_left);
+            for _ in 0..4 {
+                if !self.refill_byte::<T, false>(reader)? {
+                    return Ok(false);
+                }
+            }
             // Construct an MSB buffer whose top bits are the bitstream we are currently holding.
-            self.aligned_buffer = self.buffer << (64 - self.bits_left);
+            self.aligned_buffer = if self.bits_left == 0 {
+                0
+            } else {
+                self.buffer << (64 - self.bits_left)
+            };
         }
         Ok(true)
     }
-    /// Decode the DC coefficient in a MCU block.
-    ///
-    /// The decoded coefficient is written to `dc_prediction`
-    ///
+
     #[allow(
+        clippy::many_single_char_names,
         clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::unwrap_used
+        clippy::cast_sign_loss
     )]
-    #[inline(always)]
-    fn decode_dc<T>(
+    /// Fast register-return MCU block decode.
+    ///
+    /// Returns `>= 0` (the decoded ZigZag length) on fast-path completion, `-1` to
+    /// fall back to `decode_mcu_block`, or `<= -2` to resume AC decoding via
+    /// `decode_mcu_block_resume_ac`.
+    #[inline(never)]
+    pub(crate) fn decode_mcu_block_fast<T>(
         &mut self,
         reader: &mut ZReader<T>,
-        dc_table: &HuffmanTable,
+        dc_table: &mut Arc<HuffmanTable>,
+        ac_table: &mut Arc<HuffmanTable>,
+        qt_table: &[i32; DCT_BLOCK],
+        block: &mut [i32; 64],
         dc_prediction: &mut i32,
-    ) -> Result<bool, DecodeErrors>
+    ) -> i32
     where
         T: ZByteReaderTrait,
     {
-        let (mut symbol, r);
-
-        if self.bits_left < 32 {
-            self.refill(reader)?;
-        };
-        // look a head HUFF_LOOKAHEAD bits into the bitstream
-        symbol = self.peek_bits::<HUFF_LOOKAHEAD>();
-        symbol = dc_table.lookup[symbol as usize];
-
-        decode_huff!(self, symbol, dc_table);
-
-        if symbol != 0 {
-            r = self.get_bits(symbol as u8);
-            symbol = huff_extend(r, symbol);
+        if self.skip_mcu
+            || self.marker.is_some()
+            || self.seen_eoi
+            || self.overread_by > 0
+            || self.marker_bits.is_some()
+        {
+            return -1;
         }
-        // Update DC prediction
-        *dc_prediction = dc_prediction.wrapping_add(symbol);
 
-        Ok(true)
+        let Some(ac_lookup) = ac_table.ac_lookup.as_ref() else {
+            return -1;
+        };
+        let strict = self.strict;
+
+        let mut aligned_buffer = self.aligned_buffer;
+        let mut bits_left = self.bits_left;
+
+        macro_rules! sync_to_self {
+            () => {
+                self.aligned_buffer = aligned_buffer;
+                self.bits_left = bits_left;
+                self.buffer = if bits_left == 0 {
+                    0
+                } else {
+                    aligned_buffer >> (64 - bits_left)
+                };
+            };
+        }
+
+        macro_rules! refill_32_dc {
+            () => {
+                if let Ok(bytes) = reader.read_fixed_bytes_or_error::<4>() {
+                    let msb_buf = u32::from_be_bytes(bytes);
+                    if !has_byte(msb_buf, 255) {
+                        aligned_buffer |= u64::from(msb_buf) << (32 - bits_left);
+                        bits_left += 32;
+                    } else {
+                        let _ = reader.rewind(4);
+                        sync_to_self!();
+                        return -1;
+                    }
+                } else {
+                    sync_to_self!();
+                    return -1;
+                }
+            };
+        }
+
+        macro_rules! refill_48_dc {
+            () => {
+                if let Ok(bytes) = reader.read_fixed_bytes_or_error::<6>() {
+                    let v = u64::from_be_bytes([
+                        0, 0, bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
+                    ]);
+                    let x = v ^ 0x0000_FFFF_FFFF_FFFF;
+                    if ((x.wrapping_sub(0x0000_0101_0101_0101)) & !x & 0x0000_8080_8080_8080) == 0 {
+                        aligned_buffer |= v << (16 - bits_left);
+                        bits_left += 48;
+                    } else {
+                        let _ = reader.rewind(6);
+                        sync_to_self!();
+                        return -1;
+                    }
+                } else {
+                    refill_32_dc!();
+                }
+            };
+        }
+
+        macro_rules! refill_32 {
+            ($pos:expr) => {
+                if let Ok(bytes) = reader.read_fixed_bytes_or_error::<4>() {
+                    let msb_buf = u32::from_be_bytes(bytes);
+                    if !has_byte(msb_buf, 255) {
+                        aligned_buffer |= u64::from(msb_buf) << (32 - bits_left);
+                        bits_left += 32;
+                    } else {
+                        sync_to_self!();
+                        match self.refill_slow_from_fast(reader, 4) {
+                            Ok(true) => {
+                                aligned_buffer = self.aligned_buffer;
+                                bits_left = self.bits_left;
+                            }
+                            Ok(false) => return -(($pos as i32) + 2),
+                            Err(_) => return -101,
+                        }
+                    }
+                } else {
+                    sync_to_self!();
+                    return -(($pos as i32) + 200);
+                }
+            };
+        }
+
+        // Refill 6 bytes (48 bits) whenever bits_left < 16 (cuts refills by 33%).
+        macro_rules! refill_48 {
+            ($pos:expr) => {
+                if let Ok(bytes) = reader.read_fixed_bytes_or_error::<6>() {
+                    let v = u64::from_be_bytes([
+                        0, 0, bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
+                    ]);
+                    let x = v ^ 0x0000_FFFF_FFFF_FFFF;
+                    if ((x.wrapping_sub(0x0000_0101_0101_0101)) & !x & 0x0000_8080_8080_8080) == 0 {
+                        aligned_buffer |= v << (16 - bits_left);
+                        bits_left += 48;
+                    } else {
+                        sync_to_self!();
+                        match self.refill_slow_from_fast(reader, 6) {
+                            Ok(true) => {
+                                aligned_buffer = self.aligned_buffer;
+                                bits_left = self.bits_left;
+                            }
+                            Ok(false) => return -(($pos as i32) + 2),
+                            Err(_) => return -101,
+                        }
+                    }
+                } else {
+                    refill_32!($pos);
+                }
+            };
+        }
+
+        // Decode DC (needs up to 16 + 15 = 31 bits).
+        if bits_left < 16 {
+            refill_48_dc!();
+        } else if bits_left < 32 {
+            refill_32_dc!();
+        }
+
+        let dc_idx = (aligned_buffer >> (64 - HUFF_LOOKAHEAD)) as usize;
+        let dc_entry = dc_table.lookup[dc_idx];
+        let mut dc_len = dc_entry >> HUFF_LOOKAHEAD;
+        let mut dc_sym = dc_entry & ((1 << HUFF_LOOKAHEAD) - 1);
+        if dc_len > i32::from(HUFF_LOOKAHEAD) {
+            let peek16 = (aligned_buffer >> 48) as i32;
+            while dc_len < 17 {
+                if peek16 < dc_table.maxcode[dc_len as usize] {
+                    break;
+                }
+                dc_len += 1;
+            }
+            if dc_len == 17 {
+                sync_to_self!();
+                return -1;
+            }
+            dc_sym = i32::from(
+                dc_table.values[(((peek16 >> (16 - dc_len)) + dc_table.offset[dc_len as usize])
+                    & 0xFF) as usize],
+            );
+        }
+        if dc_sym > 15 {
+            sync_to_self!();
+            return -1;
+        }
+        aligned_buffer <<= dc_len as u8;
+        bits_left -= dc_len as u8;
+
+        if dc_sym != 0 {
+            let s = dc_sym as u8;
+            let val = (aligned_buffer >> (64 - s)) as i32;
+            let sign_mask = (aligned_buffer as i64) >> 63;
+            aligned_buffer <<= s;
+            bits_left -= s;
+            dc_sym = val + ((!sign_mask) as i32 & ((-1_i32 << s) + 1));
+        }
+        let saved_dc_pred = *dc_prediction;
+        *dc_prediction = saved_dc_pred.wrapping_add(dc_sym);
+        block[0] = dc_prediction.wrapping_mul(qt_table[0]);
+
+        // Decode AC coefficients.
+        // Fast-AC needs at most HUFF_LOOKAHEAD (10) bits, so only refill when bits_left < 16.
+        let mut pos: usize = 1;
+        let mut last_nz: usize = 1;
+        while pos < 64 {
+            if bits_left < 16 {
+                refill_48!(pos);
+            }
+
+            let idx = (aligned_buffer >> (64 - HUFF_LOOKAHEAD)) as usize;
+            let fast_ac = ac_lookup[idx];
+
+            if fast_ac != 0 {
+                let drop_n = (fast_ac & 15) as u8;
+                aligned_buffer <<= drop_n;
+                bits_left -= drop_n;
+                pos += ((fast_ac >> 4) & 15) as usize;
+                if strict && pos > 63 {
+                    sync_to_self!();
+                    return -100;
+                }
+                let t_pos = UN_ZIGZAG[pos] & 63;
+                block[t_pos] = i32::from(fast_ac >> 8).wrapping_mul(qt_table[t_pos]);
+                pos += 1;
+                last_nz = pos;
+            } else {
+                if bits_left < 32 {
+                    refill_32!(pos);
+                }
+                let idx = (aligned_buffer >> (64 - HUFF_LOOKAHEAD)) as usize;
+                let entry = ac_table.lookup[idx];
+                let mut code_length = entry >> HUFF_LOOKAHEAD;
+                let mut symbol = entry & ((1 << HUFF_LOOKAHEAD) - 1);
+                if code_length > i32::from(HUFF_LOOKAHEAD) {
+                    let peek16 = (aligned_buffer >> 48) as i32;
+                    while code_length < 17 {
+                        if peek16 < ac_table.maxcode[code_length as usize] {
+                            break;
+                        }
+                        code_length += 1;
+                    }
+                    if code_length == 17 {
+                        sync_to_self!();
+                        return -((pos as i32) + 200);
+                    }
+                    symbol = i32::from(
+                        ac_table.values[(((peek16 >> (16 - code_length))
+                            + ac_table.offset[code_length as usize])
+                            & 0xFF) as usize],
+                    );
+                }
+                aligned_buffer <<= code_length as u8;
+                bits_left -= code_length as u8;
+
+                let r = symbol >> 4;
+                let s = symbol & 15;
+
+                if s != 0 {
+                    let s_u8 = s as u8;
+                    let val = (aligned_buffer >> (64 - s_u8)) as i32;
+                    let sign_mask = (aligned_buffer as i64) >> 63;
+                    aligned_buffer <<= s_u8;
+                    bits_left -= s_u8;
+                    pos += r as usize;
+                    if strict && pos > 63 {
+                        sync_to_self!();
+                        return -100;
+                    }
+                    let coeff = val + ((!sign_mask) as i32 & ((-1_i32 << s_u8) + 1));
+                    let t_pos = UN_ZIGZAG[pos] & 63;
+                    block[t_pos] = coeff.wrapping_mul(qt_table[t_pos]);
+                    pos += 1;
+                    last_nz = pos;
+                } else if r != 15 {
+                    sync_to_self!();
+                    return last_nz as i32;
+                } else {
+                    pos += 16;
+                }
+            }
+        }
+
+        sync_to_self!();
+        last_nz.min(64) as i32
     }
 
-    /// Like `decode_dc` but we do not need the result of the component, we only want to remove it
-    /// from the bitstream of the MCU.
-    fn discard_dc<T>(
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn decode_mcu_block_resume_ac<T>(
         &mut self,
         reader: &mut ZReader<T>,
-        dc_table: &HuffmanTable,
-    ) -> Result<bool, DecodeErrors>
+        ac_table: &mut Arc<HuffmanTable>,
+        qt_table: &[i32; DCT_BLOCK],
+        block: &mut [i32; 64],
+        code: i32,
+    ) -> Result<u16, DecodeErrors>
     where
         T: ZByteReaderTrait,
     {
-        let mut symbol;
-
-        if self.bits_left < 32 {
-            self.refill(reader)?;
-        };
-        // look a head HUFF_LOOKAHEAD bits into the bitstream
-        symbol = self.peek_bits::<HUFF_LOOKAHEAD>();
-        symbol = dc_table.lookup[symbol as usize];
-
-        decode_huff!(self, symbol, dc_table);
-
-        if symbol != 0 {
-            let _ = self.get_bits(symbol as u8);
+        if code == -100 {
+            return Err(DecodeErrors::FormatStatic(
+                "AC coefficient run past the end of the block",
+            ));
         }
-
-        Ok(true)
+        if code == -101 {
+            return Err(DecodeErrors::Format(
+                "Unknown marker in bit stream".to_string(),
+            ));
+        }
+        if code <= -200 {
+            let resume_pos = ((-code) - 200) as usize;
+            return self
+                .decode_mcu_block_slow_ac(reader, ac_table, qt_table, block, resume_pos, false);
+        }
+        let resume_pos = ((-code) - 2) as usize;
+        self.decode_mcu_block_slow_ac(reader, ac_table, qt_table, block, resume_pos, true)
     }
 
     /// Decode a Minimum Code Unit(MCU) as quickly as possible
@@ -554,12 +1332,13 @@ impl BitStream {
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss
     )]
+    #[cold]
     #[inline(never)]
-    pub fn decode_mcu_block<T>(
+    pub(crate) fn decode_mcu_block<T>(
         &mut self,
         reader: &mut ZReader<T>,
-        dc_table: &HuffmanTable,
-        ac_table: &HuffmanTable,
+        dc_table: &mut Arc<HuffmanTable>,
+        ac_table: &mut Arc<HuffmanTable>,
         qt_table: &[i32; DCT_BLOCK],
         block: &mut [i32; 64],
         dc_prediction: &mut i32,
@@ -567,72 +1346,29 @@ impl BitStream {
     where
         T: ZByteReaderTrait,
     {
-        // Get fast AC table as a reference before we enter the hot path
-        let ac_lookup = ac_table.ac_lookup.as_ref().unwrap();
-
-        let (mut symbol, mut r, mut fast_ac);
-        // Decode AC coefficients
-        let mut pos: usize = 1;
-        if self.bits_left < 1 && self.marker.is_some() {
-            return Err(DecodeErrors::Format(
-                "No more bytes left in stream before marker".to_string(),
-            ));
+        if self.skip_mcu {
+            return Ok(0);
         }
-        // decode DC, dc prediction will contain the value
-        self.decode_dc(reader, dc_table, dc_prediction)?;
-
-        // set dc to be the dc prediction.
-        block[0] = dc_prediction.wrapping_mul(qt_table[0]);
-
-        while pos < 64 {
-            self.refill(reader)?;
-            symbol = self.peek_bits::<HUFF_LOOKAHEAD>();
-            fast_ac = ac_lookup[symbol as usize];
-            symbol = ac_table.lookup[symbol as usize];
-
-            if fast_ac != 0 {
-                //  FAST AC path
-                pos += ((fast_ac >> 4) & 15) as usize; // run
-                let t_pos = UN_ZIGZAG[min(pos, 63)] & 63;
-
-                block[t_pos] = i32::from(fast_ac >> 8) * (qt_table[t_pos]); // Value
-                self.drop_bits((fast_ac & 15) as u8);
-                pos += 1;
-            } else {
-                decode_huff!(self, symbol, ac_table);
-
-                r = symbol >> 4;
-                symbol &= 15;
-
-                if symbol != 0 {
-                    pos += r as usize;
-                    r = self.get_bits(symbol as u8);
-                    symbol = huff_extend(r, symbol);
-                    let t_pos = UN_ZIGZAG[pos & 63] & 63;
-
-                    block[t_pos] = symbol * qt_table[t_pos];
-
-                    pos += 1;
-                } else if r != 15 {
-                    return Ok(pos as u16);
-                } else {
-                    pos += 16;
-                }
-            }
+        let fast =
+            self.decode_mcu_block_fast(reader, dc_table, ac_table, qt_table, block, dc_prediction);
+        if fast >= 0 {
+            return Ok(fast as u16);
         }
-
-        Ok(64)
+        if fast <= -2 {
+            return self.decode_mcu_block_resume_ac(reader, ac_table, qt_table, block, fast);
+        }
+        self.decode_mcu_block_slow(reader, dc_table, ac_table, qt_table, block, dc_prediction)
     }
 
     /// Advance the bitstream over a block but ignore the data contained.
     ///
     /// This updates DC prediction but we never dequantize and we never do any Zig-Zag translation
     /// either. Still returns the index of the last component read.
-    pub fn discard_mcu_block<T>(
+    pub(crate) fn discard_mcu_block<T>(
         &mut self,
         reader: &mut ZReader<T>,
-        dc_table: &HuffmanTable,
-        ac_table: &HuffmanTable,
+        dc_table: &mut Arc<HuffmanTable>,
+        ac_table: &mut Arc<HuffmanTable>,
     ) -> Result<u16, DecodeErrors>
     where
         T: ZByteReaderTrait,
@@ -643,6 +1379,12 @@ impl BitStream {
         let (mut symbol, mut r, mut fast_ac);
         // Decode AC coefficients
         let mut pos: usize = 1;
+        if self.skip_mcu {
+            return Ok(0);
+        }
+        if self.strict && self.bits_left < 1 && self.marker.is_some() {
+            return Err(DecodeErrors::FormatStatic("Premature marker in JPEG scan"));
+        }
 
         // decode DC, dc prediction will contain the value
         self.discard_dc(reader, dc_table)?;
@@ -656,7 +1398,8 @@ impl BitStream {
             if fast_ac != 0 {
                 //  FAST AC path
                 pos += ((fast_ac >> 4) & 15) as usize; // run
-
+                // nothing is written, but strict mode must reject the same streams
+                self.ac_position(pos)?;
                 self.drop_bits((fast_ac & 15) as u8);
                 pos += 1;
             } else {
@@ -667,48 +1410,20 @@ impl BitStream {
 
                 if symbol != 0 {
                     pos += r as usize;
+                    self.ac_position(pos)?;
                     // Advance over bits but ignore.
                     let _ = self.get_bits(symbol as u8);
 
                     pos += 1;
                 } else if r != 15 {
-                    return Ok(pos as u16);
+                    return self.finish_block(pos as u16);
                 } else {
                     pos += 16;
                 }
             }
         }
 
-        Ok(64)
-    }
-
-    /// Peek `look_ahead` bits ahead without discarding them from the buffer
-    #[inline(always)]
-    #[allow(clippy::cast_possible_truncation)]
-    const fn peek_bits<const LOOKAHEAD: u8>(&self) -> i32 {
-        (self.aligned_buffer >> (64 - LOOKAHEAD)) as i32
-    }
-
-    /// Discard the next `N` bits without checking
-    #[inline]
-    fn drop_bits(&mut self, n: u8) {
-        // PS: Its a good check, but triggers fuzzer and a lot of false positives
-        //debug_assert!(self.bits_left >= n);
-        //self.bits_left -= n;
-        self.bits_left = self.bits_left.saturating_sub(n);
-        self.aligned_buffer <<= n;
-    }
-
-    /// Read `n_bits` from the buffer  and discard them
-    #[inline(always)]
-    #[allow(clippy::cast_possible_truncation)]
-    fn get_bits(&mut self, n_bits: u8) -> i32 {
-        let mask = (1_u64 << n_bits) - 1;
-
-        self.aligned_buffer = self.aligned_buffer.rotate_left(u32::from(n_bits));
-        let bits = (self.aligned_buffer & mask) as i32;
-        self.bits_left = self.bits_left.wrapping_sub(n_bits);
-        bits
+        self.finish_block(64)
     }
 
     /// Decode a DC block
@@ -717,14 +1432,20 @@ impl BitStream {
     pub(crate) fn decode_prog_dc_first<T>(
         &mut self,
         reader: &mut ZReader<T>,
-        dc_table: &HuffmanTable,
+        dc_table: &mut Arc<HuffmanTable>,
         block: &mut i16,
         dc_prediction: &mut i32,
+        suspend_at_eof: bool,
     ) -> Result<(), DecodeErrors>
     where
         T: ZByteReaderTrait,
     {
-        self.decode_dc(reader, dc_table, dc_prediction)?;
+        if suspend_at_eof {
+            *dc_prediction =
+                dc_prediction.wrapping_add(self.decode_progressive_dc(reader, dc_table)?);
+        } else {
+            self.decode_dc(reader, dc_table, dc_prediction)?;
+        }
         *block = (*dc_prediction as i16).wrapping_mul(self.successive_low_mask);
         Ok(())
     }
@@ -756,19 +1477,13 @@ impl BitStream {
         Ok(())
     }
 
-    /// Get a single bit from the bitstream
-    fn get_bit(&mut self) -> u8 {
-        let k = (self.aligned_buffer >> 63) as u8;
-        // discard a bit
-        self.drop_bits(1);
-        k
-    }
     pub(crate) fn decode_mcu_ac_first<T>(
         &mut self,
         reader: &mut ZReader<T>,
-        ac_table: &HuffmanTable,
+        ac_table: &mut Arc<HuffmanTable>,
         block: &mut [i16; 64],
-    ) -> Result<bool, DecodeErrors>
+        nonzero: &mut u64,
+    ) -> Result<(), DecodeErrors>
     where
         T: ZByteReaderTrait,
     {
@@ -790,27 +1505,27 @@ impl BitStream {
             if fac != 0 {
                 // fast ac path
                 k += ((fac >> 4) & 15) as usize; // run
-                let v = (fac >> 8).wrapping_mul(bit);
-                block[UN_ZIGZAG[min(k, 63)] & 63] = v; // value
-                self.drop_bits((fac & 15) as u8);
+                let value = (fac >> 8).wrapping_mul(bit);
+                store_coefficient(block, nonzero, self.ac_position(k)?, value);
+                self.drop_bits_unpadded((fac & 15) as u8);
                 k += 1;
             } else {
-                decode_huff!(self, symbol, ac_table);
+                decode_huff!(self, symbol, ac_table, drop_bits_unpadded);
 
                 r = symbol >> 4;
                 symbol &= 15;
 
                 if symbol != 0 {
                     k += r as usize;
-                    r = self.get_bits(symbol as u8);
+                    r = self.get_bits_unpadded(symbol as u8);
                     symbol = huff_extend(r, symbol);
-                    let v = (symbol as i16).wrapping_mul(bit);
-                    block[UN_ZIGZAG[k & 63] & 63] = v;
+                    let value = (symbol as i16).wrapping_mul(bit);
+                    store_coefficient(block, nonzero, self.ac_position(k)?, value);
                     k += 1;
                 } else {
                     if r != 15 {
                         self.eob_run = 1 << r;
-                        self.eob_run += self.get_bits(r as u8);
+                        self.eob_run += self.get_bits_unpadded(r as u8);
                         self.eob_run -= 1;
                         break;
                     }
@@ -823,14 +1538,15 @@ impl BitStream {
                 break 'block;
             }
         }
-        Ok(true)
+        Ok(())
     }
-    #[allow(clippy::too_many_lines, clippy::op_ref)]
-    fn ac_refine_scalar<T>(
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn decode_mcu_ac_refine<T>(
         &mut self,
         reader: &mut ZReader<T>,
-        table: &HuffmanTable,
+        table: &mut Arc<HuffmanTable>,
         block: &mut [i16; 64],
+        nonzero: &mut u64,
     ) -> Result<bool, DecodeErrors>
     where
         T: ZByteReaderTrait,
@@ -848,7 +1564,7 @@ impl BitStream {
                 symbol = self.peek_bits::<HUFF_LOOKAHEAD>();
                 symbol = table.lookup[symbol as usize];
 
-                decode_huff!(self, symbol, table);
+                decode_huff!(self, symbol, table, drop_bits_unpadded);
 
                 r = symbol >> 4;
                 symbol &= 15;
@@ -857,7 +1573,7 @@ impl BitStream {
                     if r != 15 {
                         // EOB run is 2^r + bits
                         self.eob_run = 1 << r;
-                        self.eob_run += self.get_bits(r as u8);
+                        self.eob_run += self.get_bits_unpadded(r as u8);
                         // EOB runs are handled by the eob logic
                         break 'no_eob;
                     }
@@ -881,41 +1597,50 @@ impl BitStream {
                 // A correction bit is 1 if the absolute value of the coefficient must be increased
 
                 if k <= self.spec_end {
+                    let mut pending = *nonzero & band_mask(k, self.spec_end);
                     'advance_nonzero: loop {
-                        let coefficient = &mut block[UN_ZIGZAG[k as usize & 63] & 63];
-
-                        if *coefficient != 0 {
-                            if self.bits_left < 1 {
-                                self.refill(reader)?;
-                                if self.bits_left < 1 && self.marker.is_some() {
-                                    return Err(DecodeErrors::Format(
-                                        "Marker found where not expected in refine bit".to_string(),
-                                    ));
-                                }
-                            }
-                            let b = self.get_bit();
-                            correct(coefficient, b, bit);
+                        // Zeros before the next correction, or up to the end of the band.
+                        let next = if pending == 0 {
+                            i32::from(self.spec_end) + 1
                         } else {
-                            r -= 1;
-
-                            if r < 0 {
-                                // reached target zero coefficient.
-                                break 'advance_nonzero;
-                            }
+                            pending.trailing_zeros() as i32
                         };
+                        let zeros = next - i32::from(k);
+                        if r < zeros {
+                            // reached target zero coefficient.
+                            k += r as u8;
+                            break 'advance_nonzero;
+                        }
+                        if pending == 0 {
+                            k = self.spec_end;
+                            break 'advance_nonzero;
+                        }
+                        r -= zeros;
+                        k = next as u8;
+                        pending &= pending - 1;
+
+                        if self.bits_left < 1 {
+                            self.refill(reader)?;
+                            if self.bits_left < 1 && self.marker.is_some() {
+                                return Err(DecodeErrors::Format(
+                                    "Marker found where not expected in refine bit".to_string(),
+                                ));
+                            }
+                        }
+                        if self.get_bit() == 1 {
+                            correct_coefficient(block, k as usize, bit);
+                        }
 
                         if k == self.spec_end {
                             break 'advance_nonzero;
                         }
-
                         k += 1;
                     }
                 }
 
                 if symbol != 0 {
-                    let pos = UN_ZIGZAG[k as usize & 63];
                     // output new non-zero coefficient.
-                    block[pos & 63] = symbol as i16;
+                    store_coefficient(block, nonzero, k as usize, symbol as i16);
                 }
 
                 k += 1;
@@ -926,454 +1651,38 @@ impl BitStream {
             }
         }
         if self.eob_run > 0 {
-            // only run if block does not consists of purely zeroes
-            if &block[1..] != &[0; 63] {
+            // Everything left in the band is either a correction or stays zero.
+            let mut pending = *nonzero & band_mask(k, self.spec_end);
+            if pending != 0 {
                 self.refill(reader)?;
 
-                while k <= self.spec_end {
-                    let coefficient = &mut block[UN_ZIGZAG[k as usize & 63] & 63];
-
-                    if *coefficient != 0 {
-                        let b = self.get_bit();
-                        correct(coefficient, b, bit);
-                    }
+                while pending != 0 {
                     if self.bits_left < 1 {
-                        // refill at the last possible moment
                         self.refill(reader)?;
                     }
-                    k += 1;
+                    if self.get_bit() == 1 {
+                        correct_coefficient(block, pending.trailing_zeros() as usize, bit);
+                    }
+                    pending &= pending - 1;
                 }
             }
             // count a block completed in EOB run
             self.eob_run -= 1;
         }
+
         Ok(true)
     }
 
-    /// AC refinement over a per-block nonzero bitmap (zigzag order) instead
-    /// of every coefficient. Every refill and every bit is consumed at the
-    /// same point as in `ac_refine_scalar`, and any state the bitmap path does
-    /// not cover is handed to the scalar code. `nz` is the block's nonzero map
-    /// on entry, read only by the direct-window path.
-    #[allow(clippy::too_many_lines)]
-    pub(crate) fn decode_mcu_ac_refine<T>(
+    pub(crate) fn update_progressive_params(
         &mut self,
-        reader: &mut ZReader<T>,
-        table: &HuffmanTable,
-        block: &mut [i16; 64],
-        nz: &mut u64,
-    ) -> Result<bool, DecodeErrors>
-    where
-        T: ZByteReaderTrait,
-    {
-        if !self.fwin.is_null() {
-            if self.spec_start != 0
-                && self.spec_start <= self.spec_end
-                && self.spec_end <= 63
-                && self.f.p + REFINE_REACH <= self.fsafe
-            {
-                let win = win_of(self.fwin, self.fwin_len);
-                let mut f = self.f;
-                let mut eob = self.eob_run;
-                let r = fast_refine(
-                    &mut f,
-                    win,
-                    table,
-                    block,
-                    nz,
-                    self.successive_low_mask,
-                    self.spec_start,
-                    self.spec_end,
-                    &mut eob,
-                );
-                // On an error the stored reader stays at the block start.
-                r?;
-                self.f = f;
-                self.eob_run = eob;
-                return Ok(true);
-            }
-            self.fast_end(reader);
-        }
-        if self.spec_start == 0 || self.spec_start > self.spec_end || self.spec_end > 63 {
-            return self.ac_refine_scalar(reader, table, block);
-        }
-        let bit = self.successive_low_mask;
-        let (start, end) = (self.spec_start, self.spec_end);
-        let band = band_mask(start, end);
-        let mut map = 0;
-        let mut built = false;
-        let mut k = start;
-
-        if self.eob_run == 0 {
-            loop {
-                self.refill(reader)?;
-                let mut symbol = self.peek_bits::<HUFF_LOOKAHEAD>();
-                symbol = table.lookup[symbol as usize];
-                decode_huff!(self, symbol, table);
-                let r = symbol >> 4;
-                symbol &= 15;
-                if symbol == 0 {
-                    if r != 15 {
-                        self.eob_run = 1 << r;
-                        self.eob_run += self.get_bits(r as u8);
-                        break;
-                    }
-                } else {
-                    if symbol != 1 {
-                        warn!("Bad Huffman code, corrupt JPEG?");
-                    }
-                    symbol = if self.get_bit() == 1 {
-                        i32::from(bit)
-                    } else {
-                        i32::from(-bit)
-                    };
-                }
-                if !built {
-                    map = build_nz(block, start, end);
-                    built = true;
-                }
-                // The walk stops on the (r+1)th zero from k, or at the band end.
-                let range = band & (!0_u64 << k);
-                let zeros = !map & range;
-                let p = if zeros.count_ones() > r as u32 {
-                    nth_set(zeros, r as u32)
-                } else {
-                    u32::from(end)
-                };
-                let mut s = map & range & upto(p);
-                while s != 0 {
-                    let q = s.trailing_zeros();
-                    s &= s - 1;
-                    if self.bits_left < 1 {
-                        self.refill(reader)?;
-                        if self.bits_left < 1 && self.marker.is_some() {
-                            return Err(DecodeErrors::Format(
-                                "Marker found where not expected in refine bit".to_string(),
-                            ));
-                        }
-                    }
-                    let b = self.get_bit();
-                    correct(&mut block[UN_ZIGZAG[q as usize] & 63], b, bit);
-                }
-                k = p as u8;
-                if symbol != 0 {
-                    let v = symbol as i16;
-                    block[UN_ZIGZAG[k as usize & 63] & 63] = v;
-                    set_nz(&mut map, k as usize, v);
-                }
-                k += 1;
-                if k > end {
-                    break;
-                }
-            }
-        }
-        if self.eob_run > 0 {
-            if block[1..] != [0; 63] {
-                self.refill(reader)?;
-                if self.bits_left < 1 {
-                    self.eob_tail_scalar(reader, block, k)?;
-                } else {
-                    if !built {
-                        map = build_nz(block, start, end);
-                    }
-                    let mut s = map & band & (!0_u64 << k);
-                    while s != 0 {
-                        let q = s.trailing_zeros();
-                        s &= s - 1;
-                        let b = self.get_bit();
-                        correct(&mut block[UN_ZIGZAG[q as usize] & 63], b, bit);
-                        if self.bits_left < 1 {
-                            self.refill(reader)?;
-                            if self.bits_left < 1 {
-                                self.eob_tail_scalar(reader, block, q as u8 + 1)?;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            self.eob_run -= 1;
-        }
-        Ok(true)
-    }
-
-    /// The original EOB-run correction loop from `k`, for states the bitmap
-    /// path does not cover (an empty bit buffer, a marker or end of data).
-    fn eob_tail_scalar<T>(
-        &mut self,
-        reader: &mut ZReader<T>,
-        block: &mut [i16; 64],
-        mut k: u8,
-    ) -> Result<(), DecodeErrors>
-    where
-        T: ZByteReaderTrait,
-    {
-        let bit = self.successive_low_mask;
-        while k <= self.spec_end {
-            let coefficient = &mut block[UN_ZIGZAG[k as usize & 63] & 63];
-            if *coefficient != 0 {
-                let b = self.get_bit();
-                correct(coefficient, b, bit);
-            }
-            if self.bits_left < 1 {
-                self.refill(reader)?;
-            }
-            k += 1;
-        }
-        Ok(())
-    }
-
-    pub fn update_progressive_params(&mut self, _ah: u8, al: u8, spec_start: u8, spec_end: u8) {
+        _ah: u8,
+        al: u8,
+        spec_start: u8,
+        spec_end: u8,
+    ) {
         self.successive_low_mask = 1i16 << al;
         self.spec_start = spec_start;
         self.spec_end = spec_end;
-    }
-
-    /// Start reading entropy data straight from the input window, when the
-    /// byte-at-a-time reader has not met a marker, the end of data or EOF.
-    pub(crate) fn fast_begin<T: ZByteReaderTrait>(&mut self, reader: &mut ZReader<T>) {
-        self.fast_begin_if(reader, false);
-    }
-
-    /// `fast_begin` for progressive first-pass and DC refinement blocks.
-    #[inline(always)]
-    pub(crate) fn fast_begin_prog<T: ZByteReaderTrait>(
-        &mut self,
-        reader: &mut ZReader<T>,
-        refine: bool,
-    ) {
-        if self.fwin.is_null() {
-            self.fast_begin_if(reader, refine);
-        }
-    }
-
-    fn fast_begin_if<T: ZByteReaderTrait>(&mut self, reader: &mut ZReader<T>, refine: bool) {
-        if !self.fast_on
-            || !self.fwin.is_null()
-            || self.marker.is_some()
-            || self.seen_eoi
-            || self.overread_by != 0
-            // a refinement scan the bitmap path cannot take stays on the
-            // byte-at-a-time reader for the whole scan
-            || (refine && (self.spec_start == 0 || self.spec_start > self.spec_end || self.spec_end > 63))
-        {
-            return;
-        }
-        let pos = if refine { reader.position().ok() } else { None };
-        let w = reader.window();
-        if w.len() < 64 {
-            return;
-        }
-        self.fwin = w.as_ptr();
-        self.fwin_len = w.len();
-        if refine {
-            // The first marker at or after `pos` is the one found from any
-            // earlier position up to it, so each scan searches its bytes once.
-            self.fsafe = match pos.and_then(|p| usize::try_from(p).ok()) {
-                Some(p) if self.fmark_from <= p && p <= self.fmark => (self.fmark - p).min(w.len()),
-                Some(p) => {
-                    let m = marker_at(w);
-                    self.fmark_from = p;
-                    self.fmark = p + m;
-                    m
-                }
-                None => marker_at(w),
-            };
-        }
-        self.f = Fast {
-            acc: self.aligned_buffer & upto_top(self.bits_left),
-            nb: u32::from(self.bits_left),
-            p: 0,
-            d: 0,
-            e_buf: self.buffer,
-            e_al: self.aligned_buffer,
-            e_bl: self.bits_left,
-        };
-    }
-
-    /// Leave direct-window decoding: rebuild the state the byte-at-a-time
-    /// reader would hold at this point and put the reader there, handing
-    /// back the `d / 8` data bytes it would not have read (a stuffed FF 00
-    /// is one data byte).
-    pub(crate) fn fast_end<T: ZByteReaderTrait>(&mut self, reader: &mut ZReader<T>) {
-        if self.fwin.is_null() {
-            return;
-        }
-        let f = self.f;
-        let win = win_of(self.fwin, self.fwin_len);
-        self.fwin = core::ptr::null();
-        if f.p == 0 && f.d == 0 && f.nb == u32::from(f.e_bl) {
-            self.buffer = f.e_buf;
-            self.aligned_buffer = f.e_al;
-            self.bits_left = f.e_bl;
-            return;
-        }
-        let bl = f.nb.wrapping_sub(f.d);
-        let mut back = f.d / 8;
-        let mut p = f.p;
-        while back > 0 {
-            if p >= 2 && win[p - 1] == 0 && win[p - 2] == 0xFF {
-                p -= 2;
-            } else {
-                p -= 1;
-            }
-            back -= 1;
-        }
-        self.bits_left = bl as u8;
-        self.aligned_buffer = f.acc & upto_top(self.bits_left);
-        self.buffer = if bl == 0 {
-            0
-        } else {
-            self.aligned_buffer >> (64 - bl)
-        };
-        let _ = reader.skip(p);
-    }
-
-    /// `decode_mcu_block` from the input window when direct-window decoding
-    /// is on; any state it does not cover (marker in reach, short window,
-    /// bad code) goes back to the byte-at-a-time reader for the whole block.
-    #[inline(always)]
-    pub fn decode_mcu_block_any<T>(
-        &mut self,
-        reader: &mut ZReader<T>,
-        dc_table: &HuffmanTable,
-        ac_table: &HuffmanTable,
-        qt_table: &[i32; DCT_BLOCK],
-        block: &mut [i32; 64],
-        dc_prediction: &mut i32,
-    ) -> Result<u16, DecodeErrors>
-    where
-        T: ZByteReaderTrait,
-    {
-        if !self.fwin.is_null() {
-            let win = win_of(self.fwin, self.fwin_len);
-            let mut f = self.f;
-            let mut dc = *dc_prediction;
-            if let Some(len) = fast_block(&mut f, win, dc_table, ac_table, qt_table, block, &mut dc)
-            {
-                self.f = f;
-                *dc_prediction = dc;
-                return Ok(len);
-            }
-            block.fill(0);
-            self.fast_end(reader);
-        }
-        self.decode_mcu_block(reader, dc_table, ac_table, qt_table, block, dc_prediction)
-    }
-
-    /// `decode_prog_dc_first` from the input window when it is open.
-    #[inline(always)]
-    pub(crate) fn decode_prog_dc_first_any<T: ZByteReaderTrait>(
-        &mut self,
-        reader: &mut ZReader<T>,
-        dc_table: &HuffmanTable,
-        block: &mut i16,
-        dc_prediction: &mut i32,
-    ) -> Result<(), DecodeErrors> {
-        if !self.fwin.is_null() {
-            let win = win_of(self.fwin, self.fwin_len);
-            let mut f = self.f;
-            let mut dc = *dc_prediction;
-            if fast_dc(&mut f, win, dc_table, &mut dc).is_some() {
-                self.f = f;
-                *dc_prediction = dc;
-                *block = (dc as i16).wrapping_mul(self.successive_low_mask);
-                return Ok(());
-            }
-            self.fast_end(reader);
-        }
-        self.decode_prog_dc_first(reader, dc_table, block, dc_prediction)
-    }
-
-    /// `decode_prog_dc_refine` from the input window when it is open.
-    #[inline(always)]
-    pub(crate) fn decode_prog_dc_refine_any<T: ZByteReaderTrait>(
-        &mut self,
-        reader: &mut ZReader<T>,
-        block: &mut i16,
-    ) -> Result<(), DecodeErrors> {
-        if !self.fwin.is_null() {
-            let win = win_of(self.fwin, self.fwin_len);
-            let mut f = self.f;
-            if f.refill_at(win, 1) {
-                if f.get(1) == 1 {
-                    *block = block.wrapping_add(self.successive_low_mask);
-                }
-                self.f = f;
-                return Ok(());
-            }
-            self.fast_end(reader);
-        }
-        self.decode_prog_dc_refine(reader, block)
-    }
-
-    /// `decode_mcu_ac_first` from the input window when it is open. A block
-    /// handed back is decoded again from its start: its writes are plain
-    /// stores of the same values, so the second pass leaves what one would.
-    #[inline(always)]
-    pub(crate) fn decode_mcu_ac_first_any<T: ZByteReaderTrait>(
-        &mut self,
-        reader: &mut ZReader<T>,
-        ac_table: &HuffmanTable,
-        block: &mut [i16; 64],
-    ) -> Result<bool, DecodeErrors> {
-        if !self.fwin.is_null() {
-            let win = win_of(self.fwin, self.fwin_len);
-            let mut f = self.f;
-            if let Some(eob) = fast_ac_first(
-                &mut f,
-                win,
-                ac_table,
-                block,
-                self.successive_low_mask,
-                self.spec_start,
-                self.spec_end,
-            ) {
-                self.f = f;
-                if let Some(e) = eob {
-                    self.eob_run = e;
-                }
-                return Ok(true);
-            }
-            self.fast_end(reader);
-        }
-        self.decode_mcu_ac_first(reader, ac_table, block)
-    }
-
-    /// Allow direct-window decoding when `on` (the decoder's `use_unsafe`
-    /// option) is true.
-    pub(crate) fn set_fast(&mut self, on: bool) {
-        self.fast_on = on;
-    }
-
-    /// Decoding has read zero bits put in place of data, or a scan stopped
-    /// before its last data unit, at any point so far.
-    pub(crate) fn truncated(&self) -> bool {
-        self.cut || self.pad > u32::from(self.bits_left)
-    }
-
-    /// The error for a decode that stopped at `e` while refusing truncated
-    /// images: `Truncated` when the scan's data had run out (the input
-    /// ended, a marker or EOI was reached, or zero bits in place of data
-    /// were read), otherwise `e`.
-    #[cold]
-    pub(crate) fn refusal(&self, e: DecodeErrors) -> DecodeErrors {
-        if matches!(e, DecodeErrors::ExhaustedData)
-            || self.overread_by > 0
-            || self.marker.is_some()
-            || self.seen_eoi
-            || self.truncated()
-        {
-            DecodeErrors::Truncated
-        } else {
-            e
-        }
-    }
-
-    /// `refusal(e)` when `refuse`, otherwise `e`.
-    #[cold]
-    pub(crate) fn refusal_if(&self, refuse: bool, e: DecodeErrors) -> DecodeErrors {
-        if refuse { self.refusal(e) } else { e }
     }
 
     /// Reset the stream if we have a restart marker
@@ -1381,379 +1690,51 @@ impl BitStream {
     /// Restart markers indicate drop those bits in the stream and zero out
     /// everything
     #[cold]
-    pub fn reset(&mut self) {
-        debug_assert!(self.fwin.is_null());
-        self.cut |= self.pad > u32::from(self.bits_left);
-        self.pad = 0;
+    pub(crate) fn reset(&mut self) {
+        self.cut |= self.truncated();
+        self.insufficient_data = false;
+        self.skip_mcu = false;
         self.bits_left = 0;
         self.marker = None;
+        self.marker_bits = None;
+        self.marker_padding_consumed = false;
         self.buffer = 0;
         self.aligned_buffer = 0;
         self.eob_run = 0;
+        // the zeros went with the buffer
+        self.zeros_past_end = 0;
     }
 }
 
-/// Mask of the top `n` bits.
+/// Store an AC coefficient at zigzag index `k`, keeping the block's non-zero mask in step.
 #[inline(always)]
-fn upto_top(n: u8) -> u64 {
-    if n == 0 {
-        0
-    } else {
-        !0_u64 << (64 - u32::from(n))
-    }
+fn store_coefficient(block: &mut [i16; 64], nonzero: &mut u64, k: usize, value: i16) {
+    let k = k & 63;
+    block[UN_ZIGZAG[k] & 63] = value;
+    *nonzero = (*nonzero & !(1 << k)) | (u64::from(value != 0) << k);
 }
 
-/// `BitStream::decode_mcu_block` over a `Fast` reader: the same symbols, the
-/// same writes and the same refill points. None hands the block back.
+/// Apply a set correction bit to the non-zero coefficient at zigzag index `k`, unless an
+/// earlier (corrupt) scan already set that bit.
 #[inline(always)]
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn fast_block(
-    f: &mut Fast,
-    win: &[u8],
-    dc_table: &HuffmanTable,
-    ac_table: &HuffmanTable,
-    qt_table: &[i32; DCT_BLOCK],
-    block: &mut [i32; 64],
-    dc_prediction: &mut i32,
-) -> Option<u16> {
-    let ac_lookup = ac_table.ac_lookup.as_ref().unwrap();
-    // DC
-    if !f.refill(win) {
-        return None;
-    }
-    let mut symbol = (f.acc >> (64 - HUFF_LOOKAHEAD)) as i32;
-    symbol = dc_table.lookup[symbol as usize];
-    fhuff!(f, symbol, dc_table);
-    if symbol != 0 {
-        if symbol > 16 {
-            return None;
-        }
-        let r = f.get(symbol as u32);
-        symbol = huff_extend(r, symbol);
-    }
-    *dc_prediction = dc_prediction.wrapping_add(symbol);
-    block[0] = dc_prediction.wrapping_mul(qt_table[0]);
-
-    let mut pos: usize = 1;
-    while pos < 64 {
-        if !f.refill(win) {
-            return None;
-        }
-        let peek = (f.acc >> (64 - HUFF_LOOKAHEAD)) as usize;
-        let fast_ac = ac_lookup[peek];
-        let mut symbol = ac_table.lookup[peek];
-        if fast_ac != 0 {
-            pos += ((fast_ac >> 4) & 15) as usize;
-            let t_pos = UN_ZIGZAG[min(pos, 63)] & 63;
-            block[t_pos] = i32::from(fast_ac >> 8) * qt_table[t_pos];
-            f.drop((fast_ac & 15) as u32);
-            pos += 1;
+fn correct_coefficient(block: &mut [i16; 64], k: usize, bit: i16) {
+    let coefficient = &mut block[UN_ZIGZAG[k & 63] & 63];
+    if (*coefficient & bit) == 0 {
+        *coefficient = if *coefficient > 0 {
+            coefficient.wrapping_add(bit)
         } else {
-            fhuff!(f, symbol, ac_table);
-            let r = symbol >> 4;
-            symbol &= 15;
-            if symbol != 0 {
-                pos += r as usize;
-                let v = f.get(symbol as u32);
-                symbol = huff_extend(v, symbol);
-                let t_pos = UN_ZIGZAG[pos & 63] & 63;
-                block[t_pos] = symbol * qt_table[t_pos];
-                pos += 1;
-            } else if r != 15 {
-                return Some(pos as u16);
-            } else {
-                pos += 16;
-            }
-        }
-    }
-    Some(64)
-}
-
-/// `BitStream::decode_dc` over a `Fast` reader.
-#[inline(always)]
-fn fast_dc(
-    f: &mut Fast,
-    win: &[u8],
-    dc_table: &HuffmanTable,
-    dc_prediction: &mut i32,
-) -> Option<()> {
-    if !f.refill(win) {
-        return None;
-    }
-    let mut symbol = (f.acc >> (64 - HUFF_LOOKAHEAD)) as i32;
-    symbol = dc_table.lookup[symbol as usize];
-    fhuff!(f, symbol, dc_table);
-    if symbol != 0 {
-        if symbol > 16 {
-            return None;
-        }
-        let r = f.get(symbol as u32);
-        symbol = huff_extend(r, symbol);
-    }
-    *dc_prediction = dc_prediction.wrapping_add(symbol);
-    Some(())
-}
-
-/// `BitStream::decode_mcu_ac_first` over a `Fast` reader. `Some(Some(n))`
-/// ends the block with an EOB run of `n` more blocks.
-#[inline(always)]
-#[allow(
-    clippy::too_many_arguments,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
-fn fast_ac_first(
-    f: &mut Fast,
-    win: &[u8],
-    ac_table: &HuffmanTable,
-    block: &mut [i16; 64],
-    bit: i16,
-    spec_start: u8,
-    spec_end: u8,
-) -> Option<Option<i32>> {
-    let fast_ac = ac_table.ac_lookup.as_ref().unwrap();
-    let mut k = spec_start as usize;
-    loop {
-        if !f.refill(win) {
-            return None;
-        }
-        let peek = (f.acc >> (64 - HUFF_LOOKAHEAD)) as usize;
-        let fac = fast_ac[peek];
-        let mut symbol = ac_table.lookup[peek];
-        if fac != 0 {
-            k += ((fac >> 4) & 15) as usize;
-            let v = (fac >> 8).wrapping_mul(bit);
-            block[UN_ZIGZAG[min(k, 63)] & 63] = v;
-            f.drop((fac & 15) as u32);
-            k += 1;
-        } else {
-            fhuff!(f, symbol, ac_table);
-            let r = symbol >> 4;
-            symbol &= 15;
-            if symbol != 0 {
-                k += r as usize;
-                let x = f.get(symbol as u32);
-                let v = (huff_extend(x, symbol) as i16).wrapping_mul(bit);
-                block[UN_ZIGZAG[k & 63] & 63] = v;
-                k += 1;
-            } else {
-                if r != 15 {
-                    let extra = if r == 0 { 0 } else { f.get(r as u32) };
-                    return Some(Some((1 << r) + extra - 1));
-                }
-                k += 16;
-            }
-        }
-        if k > spec_end as usize {
-            return Some(None);
-        }
-    }
-}
-
-/// Window bytes one AC refinement block can need: 64 symbols of at most 17
-/// bits, 63 correction bits, every byte stuffed, and the 8-byte load reach.
-const REFINE_REACH: usize = 2 * ((64 * 17 + 63) / 8 + 1) + 16;
-
-/// Offset of the first marker (an FF not followed by 00) in `w`, or the end.
-fn marker_at(w: &[u8]) -> usize {
-    let mut i = 0;
-    while i + 8 <= w.len() {
-        let x = u64::from_be_bytes(w[i..i + 8].try_into().unwrap());
-        if !has_ff64(x) {
-            i += 8;
-            continue;
-        }
-        for j in i..i + 8 {
-            if w[j] == 0xFF && w.get(j + 1) != Some(&0) {
-                return j;
-            }
-        }
-        i += 8;
-    }
-    while i < w.len() {
-        if w[i] == 0xFF && w.get(i + 1) != Some(&0) {
-            return i;
-        }
-        i += 1;
-    }
-    w.len()
-}
-
-impl Fast {
-    /// Take `n` (at most 63) correction bits, the first in bit `n - 1` of the
-    /// result, as `n` single-bit reads that refill when the byte-at-a-time
-    /// reader is empty: before each read, or after each read (`after`).
-    #[inline(always)]
-    fn take(&mut self, win: &[u8], n: u32, after: bool) -> Option<u64> {
-        let bl0 = self.nb.wrapping_sub(self.d);
-        let c = if after {
-            if n >= bl0 { (n - bl0) / 32 + 1 } else { 0 }
-        } else if n > bl0 {
-            (n - bl0).div_ceil(32)
-        } else {
-            0
+            coefficient.wrapping_sub(bit)
         };
-        let mut v = 0_u64;
-        let mut m = n;
-        while m > 0 {
-            let t = m.min(32);
-            if self.nb < t && !self.load(win) {
-                return None;
-            }
-            v = (v << t) | (self.acc >> (64 - t));
-            self.acc <<= t;
-            self.nb -= t;
-            m -= t;
-        }
-        self.d = self.d.wrapping_sub(32 * c);
-        if self.d > 63 && (!self.load(win) || self.d > 63) {
-            return None;
-        }
-        Some(v)
     }
 }
 
-/// Apply correction bits `v` (first bit on top of the low `n`) to `set`,
-/// lowest position first.
+/// Bits `start..=end` of a block mask; empty when `start > end`.
 #[inline(always)]
-fn apply_bits(block: &mut [i16; 64], mut set: u64, n: u32, v: u64, bit: i16) {
-    let mut i = n;
-    while set != 0 {
-        let q = set.trailing_zeros();
-        set &= set - 1;
-        i -= 1;
-        correct(
-            &mut block[UN_ZIGZAG[q as usize] & 63],
-            ((v >> i) & 1) as u8,
-            bit,
-        );
+fn band_mask(start: u8, end: u8) -> u64 {
+    if start > end {
+        return 0;
     }
-}
-
-/// `decode_mcu_ac_refine` over a `Fast` reader, for a block that
-/// starts at least `REFINE_REACH` bytes before the next marker, so the window
-/// can neither run out nor meet a marker inside it. The only way out early is
-/// a bad Huffman code, which is the same error at the same point.
-#[inline(always)]
-#[allow(
-    clippy::too_many_arguments,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
-fn fast_refine(
-    f: &mut Fast,
-    win: &[u8],
-    table: &HuffmanTable,
-    block: &mut [i16; 64],
-    nz: &mut u64,
-    bit: i16,
-    start: u8,
-    end: u8,
-    eob_run: &mut i32,
-) -> Result<(), DecodeErrors> {
-    const LOST: &str = "direct window ran out in a refinement block";
-    let band = band_mask(start, end);
-    let mut map = *nz;
-    let mut k = start;
-    if *eob_run == 0 {
-        loop {
-            if !f.refill(win) {
-                *nz = map;
-                return Err(DecodeErrors::FormatStatic(LOST));
-            }
-            let mut symbol = (f.acc >> (64 - HUFF_LOOKAHEAD)) as i32;
-            symbol = table.lookup[symbol as usize];
-            let mut code_length = symbol >> HUFF_LOOKAHEAD;
-            symbol &= (1 << HUFF_LOOKAHEAD) - 1;
-            if code_length > i32::from(HUFF_LOOKAHEAD) {
-                symbol = (f.acc >> 48) as i32;
-                while code_length < 17 {
-                    if symbol < table.maxcode[code_length as usize] {
-                        break;
-                    }
-                    code_length += 1;
-                }
-                if code_length == 17 {
-                    *nz = map;
-                    return Err(DecodeErrors::Format(format!(
-                        "Bad Huffman Code 0x{:X}, corrupt JPEG",
-                        symbol
-                    )));
-                }
-                symbol >>= 16 - code_length;
-                symbol = i32::from(
-                    table.values[((symbol + table.offset[code_length as usize]) & 0xFF) as usize],
-                );
-            }
-            f.drop(code_length as u32);
-            let r = symbol >> 4;
-            symbol &= 15;
-            if symbol == 0 {
-                if r != 15 {
-                    *eob_run = 1 << r;
-                    if r != 0 {
-                        *eob_run += f.get(r as u32);
-                    }
-                    break;
-                }
-            } else {
-                if symbol != 1 {
-                    warn!("Bad Huffman code, corrupt JPEG?");
-                }
-                symbol = if f.get(1) == 1 {
-                    i32::from(bit)
-                } else {
-                    i32::from(-bit)
-                };
-            }
-            let range = band & (!0_u64 << k);
-            let zeros = !map & range;
-            let p = if zeros.count_ones() > r as u32 {
-                nth_set(zeros, r as u32)
-            } else {
-                u32::from(end)
-            };
-            let set = map & range & upto(p);
-            if set != 0 {
-                let n = set.count_ones();
-                let Some(v) = f.take(win, n, false) else {
-                    *nz = map;
-                    return Err(DecodeErrors::FormatStatic(LOST));
-                };
-                apply_bits(block, set, n, v, bit);
-            }
-            k = p as u8;
-            if symbol != 0 {
-                let v = symbol as i16;
-                block[UN_ZIGZAG[k as usize & 63] & 63] = v;
-                set_nz(&mut map, k as usize, v);
-            }
-            k += 1;
-            if k > end {
-                break;
-            }
-        }
-    }
-    if *eob_run > 0 {
-        if map & !1 != 0 {
-            if !f.refill(win) {
-                *nz = map;
-                return Err(DecodeErrors::FormatStatic(LOST));
-            }
-            let set = map & band & (!0_u64 << k);
-            if set != 0 {
-                let n = set.count_ones();
-                let Some(v) = f.take(win, n, true) else {
-                    *nz = map;
-                    return Err(DecodeErrors::FormatStatic(LOST));
-                };
-                apply_bits(block, set, n, v, bit);
-            }
-        }
-        *eob_run -= 1;
-    }
-    *nz = map;
-    Ok(())
+    (u64::MAX << (start & 63)) & (u64::MAX >> (63 - (end & 63)))
 }
 
 /// Do the equivalent of JPEG HUFF_EXTEND
@@ -1761,146 +1742,6 @@ fn fast_refine(
 fn huff_extend(x: i32, s: i32) -> i32 {
     // if x<s return x else return x+offset[s] where offset[s] = ( (-1<<s)+1)
     (x) + ((((x) - (1 << ((s) - 1))) >> 31) & (((-1) << (s)) + 1))
-}
-
-/// Apply one refinement bit to a nonzero coefficient: when the bit is set and
-/// this bit plane is still clear, move the value one step away from zero.
-#[inline(always)]
-fn correct(c: &mut i16, b: u8, bit: i16) {
-    let flag = i16::from(b) & i16::from((*c & bit) == 0);
-    *c = c.wrapping_add(((*c >> 15) | 1).wrapping_mul(bit) & flag.wrapping_neg());
-}
-
-/// Nonzero bitmap of `block` over zigzag positions `start..=end`.
-#[inline(always)]
-fn build_nz(block: &[i16; 64], start: u8, end: u8) -> u64 {
-    let mut m = 0_u64;
-    for p in usize::from(start)..=usize::from(end) {
-        m |= u64::from(block[UN_ZIGZAG[p] & 63] != 0) << p;
-    }
-    m
-}
-
-/// Zigzag-ordered nonzero bitmap of a natural-order block: bit `p` is set
-/// when coefficient `UN_ZIGZAG[p]` is nonzero. Same as `build_nz(block, 0, 63)`.
-#[inline(always)]
-pub(crate) fn nz_from_block(block: &[i16; 64]) -> u64 {
-    #[cfg(target_arch = "aarch64")]
-    {
-        use core::arch::aarch64::*;
-        static ZZ: [u8; 64] = {
-            let mut t = [0u8; 64];
-            let mut p = 0;
-            while p < 64 {
-                t[p] = (UN_ZIGZAG[p] & 63) as u8;
-                p += 1;
-            }
-            t
-        };
-        static W: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-        // SAFETY: NEON is mandatory on aarch64; every load is within the
-        // 64-entry arrays.
-        unsafe {
-            let b = block.as_ptr();
-            let nzb = |i: usize| {
-                let a = vld1q_s16(b.add(16 * i));
-                let c = vld1q_s16(b.add(16 * i + 8));
-                vcombine_u8(vmovn_u16(vtstq_s16(a, a)), vmovn_u16(vtstq_s16(c, c)))
-            };
-            let tbl = uint8x16x4_t(nzb(0), nzb(1), nzb(2), nzb(3));
-            let w = vld1q_u8(W.as_ptr());
-            let z = ZZ.as_ptr();
-            let r0 = vandq_u8(vqtbl4q_u8(tbl, vld1q_u8(z)), w);
-            let r1 = vandq_u8(vqtbl4q_u8(tbl, vld1q_u8(z.add(16))), w);
-            let r2 = vandq_u8(vqtbl4q_u8(tbl, vld1q_u8(z.add(32))), w);
-            let r3 = vandq_u8(vqtbl4q_u8(tbl, vld1q_u8(z.add(48))), w);
-            let q = vpaddq_u8(vpaddq_u8(r0, r1), vpaddq_u8(r2, r3));
-            let s = vpaddq_u8(q, q);
-            vgetq_lane_u64::<0>(vreinterpretq_u64_u8(s))
-        }
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        use core::arch::x86_64::*;
-        /// `NZ_NIB[k][n]`: the zigzag bits of natural positions `4k..4k+4`
-        /// whose bits are set in nibble `n`.
-        static NZ_NIB: [[u64; 16]; 16] = {
-            let mut zz_of = [0u8; 64];
-            let mut p = 0;
-            while p < 64 {
-                zz_of[UN_ZIGZAG[p] & 63] = p as u8;
-                p += 1;
-            }
-            let mut t = [[0u64; 16]; 16];
-            let mut k = 0;
-            while k < 16 {
-                let mut n = 0;
-                while n < 16 {
-                    let mut j = 0;
-                    while j < 4 {
-                        if n & (1 << j) != 0 {
-                            t[k][n] |= 1 << zz_of[4 * k + j];
-                        }
-                        j += 1;
-                    }
-                    n += 1;
-                }
-                k += 1;
-            }
-            t
-        };
-        // SAFETY: SSE2 is part of x86-64; every load is within the block.
-        let nat = unsafe {
-            let b = block.as_ptr();
-            let z = _mm_setzero_si128();
-            let mut nat = 0_u64;
-            for i in 0..4 {
-                let a = _mm_cmpeq_epi16(_mm_loadu_si128(b.add(16 * i).cast()), z);
-                let c = _mm_cmpeq_epi16(_mm_loadu_si128(b.add(16 * i + 8).cast()), z);
-                let zero = _mm_movemask_epi8(_mm_packs_epi16(a, c)) as u32;
-                nat |= u64::from(!zero & 0xFFFF) << (16 * i);
-            }
-            nat
-        };
-        let mut m = 0_u64;
-        for (k, t) in NZ_NIB.iter().enumerate() {
-            m |= t[((nat >> (4 * k)) & 15) as usize];
-        }
-        m
-    }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    {
-        build_nz(block, 0, 63)
-    }
-}
-
-#[inline(always)]
-pub(crate) fn set_nz(nz: &mut u64, pos: usize, v: i16) {
-    *nz = (*nz & !(1_u64 << pos)) | (u64::from(v != 0) << pos);
-}
-
-#[inline(always)]
-fn band_mask(start: u8, end: u8) -> u64 {
-    let hi = if end >= 63 {
-        !0
-    } else {
-        (1_u64 << (end + 1)) - 1
-    };
-    hi & (!0_u64 << start)
-}
-
-#[inline(always)]
-fn upto(p: u32) -> u64 {
-    if p >= 63 { !0 } else { (1_u64 << (p + 1)) - 1 }
-}
-
-/// Position of the `n`th (0-based) set bit of `z`; `z` has more than `n`.
-#[inline(always)]
-fn nth_set(mut z: u64, n: u32) -> u32 {
-    for _ in 0..n {
-        z &= z - 1;
-    }
-    z.trailing_zeros()
 }
 
 const fn has_zero(v: u32) -> bool {
@@ -1913,4 +1754,173 @@ const fn has_byte(b: u32, val: u8) -> bool {
     // Retrieved from Stanford bithacks
     // @ https://graphics.stanford.edu/~seander/bithacks.html#ZeroInWord
     has_zero(b ^ ((!0_u32 / 255) * (val as u32)))
+}
+
+#[cfg(test)]
+mod marker_padding_tests {
+    use std::sync::Arc;
+
+    use crate::bytestream::{ZByteIoError, ZByteReaderTrait, ZCursor, ZReader, ZSeekFrom};
+
+    use super::BitStream;
+    use crate::errors::DecodeErrors;
+    use crate::huffman::HuffmanTable;
+    use crate::marker::Marker;
+
+    struct NoEofPollReader<'a>(ZCursor<&'a [u8]>);
+
+    impl ZByteReaderTrait for NoEofPollReader<'_> {
+        fn read_byte_no_error(&mut self) -> u8 {
+            self.0.read_byte_no_error()
+        }
+        fn read_exact_bytes(&mut self, buf: &mut [u8]) -> Result<(), ZByteIoError> {
+            self.0.read_exact_bytes(buf)
+        }
+        fn read_bytes(&mut self, buf: &mut [u8]) -> Result<usize, ZByteIoError> {
+            self.0.read_bytes(buf)
+        }
+        fn peek_exact_bytes(&mut self, buf: &mut [u8]) -> Result<(), ZByteIoError> {
+            self.0.peek_exact_bytes(buf)
+        }
+        fn z_seek(&mut self, from: ZSeekFrom) -> Result<u64, ZByteIoError> {
+            self.0.z_seek(from)
+        }
+        fn is_eof(&mut self) -> Result<bool, ZByteIoError> {
+            panic!("refill_byte must not call reader.eof()");
+        }
+        fn z_position(&mut self) -> Result<u64, ZByteIoError> {
+            self.0.z_position()
+        }
+    }
+
+    #[test]
+    fn fast_ac_matches_slow_lookup_across_refill_threshold() {
+        let mut dc_codes = [0; 17];
+        dc_codes[1] = 1;
+        let mut ac_codes = dc_codes;
+        ac_codes[2] = 1;
+        let mut ac_values = [0; 256];
+        ac_values[0] = 0x01;
+        // DC=0, AC=(run=0,size=1), then EOB. Exercise both receive signs.
+        for prefix in [0b00110_u64, 0b00010_u64] {
+            for bits_left in [5, 31, 32, 33, 63] {
+                let mut results = Vec::new();
+                for fast in [true, false] {
+                    let mut dc =
+                        Arc::new(HuffmanTable::new(&dc_codes, [0; 256], true, false).unwrap());
+                    let mut ac_table =
+                        HuffmanTable::new(&ac_codes, ac_values, false, false).unwrap();
+                    if !fast {
+                        ac_table.ac_lookup.as_mut().unwrap().fill(0);
+                    }
+                    let mut ac = Arc::new(ac_table);
+                    let bytes = [0xFF, 0x00, 0xFF, 0xD9];
+                    let mut reader = ZReader::new(ZCursor::new(&bytes));
+                    let mut stream = BitStream::new();
+                    stream.bits_left = bits_left;
+                    stream.buffer = (prefix << (bits_left - 5)) | ((1_u64 << (bits_left - 5)) - 1);
+                    stream.aligned_buffer = stream.buffer << (64 - bits_left);
+                    let mut block = [0; 64];
+                    let length = stream
+                        .decode_mcu_block(
+                            &mut reader,
+                            &mut dc,
+                            &mut ac,
+                            &[7; 64],
+                            &mut block,
+                            &mut 11,
+                        )
+                        .unwrap();
+                    assert_eq!(length, 2);
+                    assert_eq!(block[0], 77);
+                    assert_eq!(block[1], if prefix == 0b00110 { 7 } else { -7 });
+                    assert!(block[2..].iter().all(|&coefficient| coefficient == 0));
+                    results.push((
+                        block,
+                        stream.bits_left,
+                        stream.aligned_buffer >> (64 - stream.bits_left),
+                        stream.marker,
+                        stream.marker_bits,
+                        stream.marker_padding_consumed,
+                        stream.overread_by,
+                        reader.position().unwrap(),
+                    ));
+                }
+                assert_eq!(results[0], results[1]);
+            }
+        }
+    }
+
+    #[test]
+    fn marker_prefetch_and_consumption_survive_checkpoint_restore() {
+        let bytes = [0x00, 0xFF, 0xD9];
+        let mut reader = ZReader::new(ZCursor::new(&bytes));
+        let mut stream = BitStream::new_progressive(0, 0, 0);
+        stream.refill(&mut reader).unwrap();
+        assert!(!stream.consumed_marker_padding());
+        let checkpoint = stream.save_state();
+        stream.drop_bits(8);
+        assert!(!stream.consumed_marker_padding());
+        stream.get_bits(1);
+        assert!(stream.consumed_marker_padding());
+        assert!(stream.insufficient_data);
+        stream.restore_state(checkpoint);
+        assert!(!stream.consumed_marker_padding());
+        assert!(!stream.insufficient_data);
+        stream.get_bits(8);
+        assert!(!stream.consumed_marker_padding());
+        stream.get_bits(1);
+        assert!(stream.consumed_marker_padding());
+        stream.reset();
+        assert!(!stream.consumed_marker_padding());
+        assert!(!stream.insufficient_data);
+    }
+
+    #[test]
+    fn refill_byte_avoids_eof_polling_across_stuffing_eoi_and_truncation() {
+        // Stuffed 0xFF 0x00 followed by EOI (0xFF 0xD9).
+        let with_eoi = [0xFF, 0x00, 0x42, 0xFF, 0xD9];
+        let mut reader = ZReader::new(NoEofPollReader(ZCursor::new(&with_eoi)));
+        let mut stream = BitStream::new_progressive(0, 0, 0);
+        stream.refill_progressive_dc(&mut reader).unwrap();
+        assert_eq!(stream.marker, Some(Marker::EOI));
+        assert_eq!(stream.marker_bits, Some(16));
+        assert_eq!(stream.overread_by, 0);
+
+        // Truncated entropy without EOI: SUSPEND returns ExhaustedData, non-suspend records overread.
+        let truncated = [0x42, 0x10];
+        let mut reader = ZReader::new(NoEofPollReader(ZCursor::new(&truncated)));
+        let mut stream = BitStream::new_progressive(0, 0, 0);
+        assert!(matches!(
+            stream.refill_progressive_dc(&mut reader),
+            Err(DecodeErrors::ExhaustedData)
+        ));
+
+        let mut reader = ZReader::new(NoEofPollReader(ZCursor::new(&truncated)));
+        let mut stream = BitStream::new_progressive(0, 0, 0);
+        stream.refill(&mut reader).unwrap();
+        assert_eq!(stream.overread_by, 2);
+        assert_eq!(stream.zeros_past_end, 16);
+        assert!(!stream.consumed_past_end());
+        stream.drop_bits(16);
+        assert!(!stream.consumed_past_end());
+        stream.drop_bits(1);
+        assert!(stream.consumed_past_end());
+
+        // Trailing 0xFF at EOF sets stuffed_past_end on non-suspend and ExhaustedData on suspend.
+        let trailing_ff = [0xFF];
+        let mut reader = ZReader::new(NoEofPollReader(ZCursor::new(&trailing_ff)));
+        let mut stream = BitStream::new_progressive(0, 0, 0);
+        assert!(matches!(
+            stream.refill_progressive_dc(&mut reader),
+            Err(DecodeErrors::ExhaustedData)
+        ));
+
+        let mut reader = ZReader::new(NoEofPollReader(ZCursor::new(&trailing_ff)));
+        let mut stream = BitStream::new_progressive(0, 0, 0);
+        stream.refill(&mut reader).unwrap();
+        assert!(stream.stuffed_past_end);
+        assert!(stream.overread_by > 0);
+        assert!(stream.consumed_past_end());
+    }
 }

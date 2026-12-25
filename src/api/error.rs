@@ -95,8 +95,6 @@ pub enum Limit {
     Scans,
     /// Bytes of application and comment segments.
     MetadataBytes,
-    /// Segments of extended XMP. At most 256 are read, whatever the limits.
-    ExtendedXmp,
 }
 
 impl From<Malformed> for DecodeError {
@@ -203,7 +201,6 @@ impl fmt::Display for Limit {
         f.write_str(match self {
             Self::Scans => "scans",
             Self::MetadataBytes => "bytes of metadata",
-            Self::ExtendedXmp => "segments of extended XMP",
         })
     }
 }

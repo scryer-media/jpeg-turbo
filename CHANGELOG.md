@@ -5,6 +5,7 @@
 How this crate differs from `zune-jpeg` and `zune-core`, of
 [zune-image](https://github.com/etemesi254/zune-image), at the commits it was
 taken from: `31d81fed` (`zune-jpeg` 0.5.15) and `e9eb0002` (`zune-core` 0.5.4).
+The later work of zune-image up to `4863e620` is merged.
 
 One crate:
 
@@ -28,15 +29,40 @@ Decoding:
 - `JpegDecoder::set_progressive_bands`, on by default, has `decode_rows`
   decode a large progressive image in bands when truncated images are
   refused, without holding all its coefficients.
+- `JpegDecoder::rows_plan` says how much memory `decode_rows` will take, and
+  whether it decodes in bands.
+- `JpegDecoder::try_decode_rows` has a row callback that can stop the decode,
+  and `JpegDecoder::decode_planes` hands out rows of the components as they are
+  stored.
 - After `Ok` every byte of the output is written. What the data did not reach
-  is mid grey with opaque alpha.
-- Sizes and DC values that overflowed are computed without overflow.
-- `DecoderOptions::set_use_unsafe(false)` also turns off the entropy
-  decoder's direct reads of the input.
+  is mid grey with opaque alpha, or in a scan that ends at a marker what zero
+  bits decode to.
+- Images with RGB, CMYK or YCCK components decode to RGB, RGBA, BGR, BGRA and
+  grey, and YCCK to CMYK.
+- Horizontal sampling factors of 3 are decoded. Factors that do not divide the
+  largest one are refused with `UnsupportedSchemes::FractionalSampling`; they
+  decoded to wrong pixels.
+- A progressive image whose first scan has invalid parameters is refused, with
+  and without strict mode. A later scan like that ends the image, as other
+  damage does.
 - `read` and `Still` are a second way to decode, beside `JpegDecoder`. They
   hold a file to `DecodeLimits` before anything is decoded, and refuse a file
-  whose data ends early and sampling factors that `JpegDecoder` would decode
-  to wrong pixels.
+  whose data ends early.
+
+From the later work of zune-image:
+
+- A complete file decodes to the samples libjpeg-turbo gives with its default
+  settings. Before, samples differed by a little in most files, and by more at
+  the right and lower edges of subsampled images and in progressive images
+  whose scans leave coefficients out.
+- Decoding at 1/2, 1/4 and 1/8 of the size, decoding to component planes, rows
+  on demand, input that arrives in parts, and cancelling.
+- Kernels for NEON and AVX2 in all stages. Those for SSE2 and SSE4.1 are gone:
+  an x86 CPU without AVX2 runs the portable code.
+- Hierarchical files (SOF 5 and 6) are refused. They were decoded as if
+  they were not hierarchical.
+- Limits on the scans of baseline images and on the size of metadata, and
+  allocations that fail with an error.
 
 Removed:
 
@@ -45,14 +71,16 @@ Removed:
   formats, the switches for single instruction sets, the colour metadata, and
   the colour spaces no JPEG image is decoded from or to.
 - The error variants of `ZByteIoError` that only the removed code returned.
+- `DecoderOptions::use_sse2` and `use_sse41`.
+- From the later work of zune-image: arithmetic-coded, lossless and 12-bit
+  images.
 - The upsampler for `portable_simd`, and the inverse transform that was public
   for fuzzing.
 - Test images whose terms are not known, and the tests that read them.
 
 ## 0.1.0 (unreleased)
 
-The first version of the fork. An image decodes to the pixels `zune-jpeg`
-0.5.15 gives.
+The first version of the fork.
 
 - `read` opens a file and gives a `Still`, with its size, colours, sampling,
   ICC profile, Exif and XMP. `Still` decodes to RGBA8, RGB8 or grey, into a new

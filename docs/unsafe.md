@@ -10,46 +10,33 @@ every architecture included. "Blocks" are `unsafe {` and "functions" are
 
 | Where | Blocks | Functions |
 | --- | --: | --: |
-| x86 kernels (`idct/{sse2,avx2}.rs`, `color_convert/{x86,avx}.rs`, `upsampler/avx2.rs`, `unsafe_utils_avx2.rs`) | 35 | 44 |
-| AArch64 kernels (`idct/neon.rs`, `color_convert/neon64.rs`, `upsampler/neon.rs`, `unsafe_utils_neon.rs`) | 33 | 21 |
-| Loads and stores of samples (`sample.rs`) | 8 | 12 |
-| Choice of a kernel (`idct.rs`, `upsampler.rs`) | 21 | 1 |
-| Entropy decoding (`bitstream.rs`, `mcu.rs`, `mcu_prog.rs`) | 8 | 0 |
-| **All** | **105** | **78** |
+| x86 kernels (`idct/avx2.rs`, `color_convert/avx.rs`, `upsampler/avx2.rs`, `unsafe_utils_avx2.rs`) | 42 | 24 |
+| AArch64 kernels (`idct/{neon,neon_islow}.rs`, `color_convert/{neon64,neon_ycc}.rs`, `upsampler/neon.rs`, `unsafe_utils_neon.rs`) | 59 | 42 |
+| Choice of a kernel (`idct.rs`, `color_convert.rs`, `upsampler.rs`, `mcu.rs`) | 51 | 0 |
+| **All** | **152** | **66** |
 
 ## What kinds, and what checks each
 
 **Vector kernels.** Intrinsics from `core::arch`. A kernel may run only on a CPU
 that has its features, and loads and stores through pointers. A kernel is
-reached through `DecoderOptions::use_sse2`, `use_sse41`, `use_avx2` and
-`use_neon`, which ask the CPU. Those in `bitstream.rs` use NEON on AArch64 and SSE2 on x86-64,
-which every such CPU has.
+reached through `DecoderOptions::use_avx2` and `use_neon`, which ask the CPU,
+and checks the lengths of its slices before it makes a pointer from them.
 
 - Tests give the kernels and the portable code the same input and compare.
 - `tests/pixels.rs` decodes every test image with and without vector code and
   compares both with recorded values.
 - AddressSanitizer sees every load and store.
 
-**Direct reads of the input.** `bitstream.rs` takes the bytes of the input that
-are in memory as a slice, by its pointer and length, while the reader is not
-otherwise used.
-
-- Tests decode every image with and without it, and cut short at many places.
-- Miri and AddressSanitizer.
-
-**A block of coefficients read as `u64`.** `class_from_coeffs` in `mcu_prog.rs`
-reads the 128 bytes of a block as 16 unaligned numbers.
-
-- The size of the block is part of its type.
-
 **Arrays taken as registers.** Two `transmute` calls, in a test of
 `unsafe_utils_neon.rs`. The compiler checks that the sizes are equal.
+
+Reading the input, entropy decoding and everything else is safe code.
 
 ## The lanes
 
 | Command | What runs | What it does not see |
 | --- | --- | --- |
-| `cargo xtask ci miri` | tests of the reader and the options, and three small pictures decoded without vector code | vector kernels, direct reads of the input |
+| `cargo xtask ci miri` | tests of the reader and the options, and three small pictures decoded without vector code | vector kernels |
 | `cargo xtask ci asan` | all tests, on x86-64 and on AArch64 | |
 | `cargo xtask ci fuzz` | builds the fuzz target, which runs with AddressSanitizer | |
 

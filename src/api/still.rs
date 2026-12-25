@@ -1,11 +1,10 @@
 //! An opened file, and the ways to decode it.
 
-use std::{borrow::Cow, fmt};
+use std::{borrow::Cow, fmt, ops::ControlFlow};
 
 use super::{
     Color, DecodeError, DecodeLimits, Layout, PixelRows,
-    adapter::{Mode, Pixels, Source, decoder_bytes},
-    convert::{Convert, rgb_to_gray, rgb_to_rgba},
+    adapter::{Form, Mode, Pixels, Source, decoder_bytes},
     walk::{Metadata, walk},
 };
 
@@ -82,8 +81,8 @@ pub enum Truncated {
     Refuse,
     /// Decode what is there. What is missing of a file with one scan is mid
     /// grey, and of one with several the detail that was still to come. The
-    /// headers have to be there in full, and the first scan of a progressive
-    /// file: without them it is [`DecodeError::Truncated`] here too.
+    /// headers have to be there in full: without them it is
+    /// [`DecodeError::Truncated`] here too.
     Fill,
 }
 
@@ -284,16 +283,12 @@ impl<'a> Still<'a> {
 
     fn estimate(&self, output: DecodeOutput, mode: Mode) -> u64 {
         let (pixels, target) = output.parts();
-        let (from, convert) = self.route(pixels);
-        let by_rows = target == Target::Rows || convert.is_some();
-        let decoder = decoder_bytes(&self.source, from, mode, by_rows);
-        let own = match target {
-            Target::Write => 0,
-            Target::New => self.len(pixels),
-            Target::Rows if convert.is_some() => self.row_len(pixels),
-            Target::Rows => 0,
+        let (form, own) = match target {
+            Target::Write => (Form::Whole(pixels), 0),
+            Target::New => (Form::Whole(pixels), self.len(pixels)),
+            Target::Rows => (Form::Rows(pixels), 0),
         };
-        decoder.saturating_add(own as u64)
+        decoder_bytes(&self.source, form, mode).saturating_add(own as u64)
     }
 
     /// Decodes to RGBA8 in a new buffer. The alpha is 255.
@@ -412,16 +407,6 @@ impl<'a> Still<'a> {
         self.row_len(pixels) * self.height() as usize
     }
 
-    /// The pixels to ask the decoder for, and how to go on from them to
-    /// `pixels` where it does not convert to those.
-    fn route(&self, pixels: Pixels) -> (Pixels, Option<Convert>) {
-        match pixels {
-            _ if self.source.converts_to(pixels) => (pixels, None),
-            Pixels::Gray => (Pixels::Rgb, Some(rgb_to_gray)),
-            Pixels::Rgb | Pixels::Rgba => (Pixels::Rgb, Some(rgb_to_rgba)),
-        }
-    }
-
     fn to_new(&self, output: DecodeOutput) -> Result<Vec<u8>, DecodeError> {
         self.check_memory(output)?;
         let (pixels, _) = output.parts();
@@ -430,7 +415,7 @@ impl<'a> Still<'a> {
         out.try_reserve_exact(len)
             .map_err(|_| DecodeError::OutOfMemory)?;
         out.resize(len, 0);
-        self.fill(pixels, &mut out)?;
+        self.source.decode_into(pixels, self.mode, &mut out)?;
         Ok(out)
     }
 
@@ -444,22 +429,7 @@ impl<'a> Still<'a> {
             });
         }
         self.check_memory(output)?;
-        self.fill(pixels, out)
-    }
-
-    /// Decodes into `out`, which has the size for it.
-    fn fill(&self, pixels: Pixels, out: &mut [u8]) -> Result<(), DecodeError> {
-        let (from, convert) = self.route(pixels);
-        let Some(convert) = convert else {
-            return self.source.decode_into(from, self.mode, out);
-        };
-        let mut to = out.chunks_exact_mut(self.row_len(pixels));
-        self.source.decode_rows(from, self.mode, |row| {
-            if let Some(to) = to.next() {
-                convert(row, to);
-            }
-            true
-        })
+        self.source.decode_into(pixels, self.mode, out)
     }
 
     fn hand_out<E: From<DecodeError>>(
@@ -469,21 +439,9 @@ impl<'a> Still<'a> {
     ) -> Result<(), E> {
         self.check_memory(output)?;
         let (pixels, _) = output.parts();
-        let (from, convert) = self.route(pixels);
-        let mut converted = match convert {
-            Some(_) => vec![0; self.row_len(pixels)],
-            None => Vec::new(),
-        };
         let mut y = 0;
         let mut reason = None;
-        let result = self.source.decode_rows(from, self.mode, |row| {
-            let row = match convert {
-                Some(convert) => {
-                    convert(row, &mut converted);
-                    &converted
-                }
-                None => row,
-            };
+        let result = self.source.decode_rows(pixels, self.mode, |row| {
             let rows = PixelRows {
                 width: self.width(),
                 height: self.height(),
@@ -493,10 +451,10 @@ impl<'a> Still<'a> {
             };
             y += 1;
             match take(&rows) {
-                Ok(()) => true,
+                Ok(()) => ControlFlow::Continue(()),
                 Err(error) => {
                     reason = Some(error);
-                    false
+                    ControlFlow::Break(())
                 }
             }
         });

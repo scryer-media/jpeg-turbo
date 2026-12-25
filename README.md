@@ -9,14 +9,17 @@ JPEG images for Rust: a decoder with no dependencies and no C in the build.
 - Reads baseline and progressive JPEG files with 8 bits per sample.
 - Decodes to RGBA, RGB or grey, a whole picture at once or a few rows at a
   time.
+- Can decode at 1/2, 1/4 or 1/8 of the size, and to the component planes.
 - Holds every file to limits before memory is taken for it, and refuses a
   picture whose data ends early unless asked to fill in what is missing.
-- Reads ICC profiles, Exif and XMP.
+- Reads ICC profiles, Exif, XMP and IPTC data.
 
 It does not write JPEG files. Lossless and arithmetic-coded files are refused
 with an error that says so.
 
-The crate is a fork of `zune-jpeg` and is not related to libjpeg-turbo.
+A complete file decodes to the samples libjpeg-turbo gives with its default
+settings. The crate is a fork of `zune-jpeg`, and is not made by the
+libjpeg-turbo project.
 
 ## Use
 
@@ -90,8 +93,7 @@ let limits = DecodeLimits::default()
 
 A damaged file gives a `DecodeError`, and one whose data ends early gives
 `DecodeError::Truncated`. With `Still::with_truncated(Truncated::Fill)` the
-second kind decodes as far as it goes, if it has the headers and, when it is
-progressive, the first scan.
+second kind decodes as far as it goes, if it has the headers.
 
 [SECURITY.md](SECURITY.md) says how to report a vulnerability.
 [docs/unsafe.md](https://github.com/scryer-media/jpeg-turbo/blob/main/docs/unsafe.md)
@@ -100,8 +102,8 @@ lists the `unsafe` code and what checks it.
 ## Processors
 
 The portable Rust code is complete on its own. On x86 and x86-64 there are also
-kernels for SSE2, SSE4.1 and AVX2, and on AArch64 for NEON. They are chosen when
-the program runs and give the same pixels.
+kernels for AVX2, and on AArch64 for NEON. They are chosen when the program runs
+and give the same pixels.
 
 ## Moving from zune-jpeg
 
@@ -121,7 +123,10 @@ The [changelog](CHANGELOG.md) lists what is different.
 ## Licence
 
 `MIT OR Apache-2.0 OR Zlib`, at your option: [MIT](LICENSE-MIT),
-[Apache-2.0](LICENSE-APACHE), [Zlib](LICENSE-ZLIB).
+[Apache-2.0](LICENSE-APACHE), [Zlib](LICENSE-ZLIB). Three files come from
+libjpeg-turbo and keep its terms, the IJG licence and the zlib licence;
+[COPYRIGHT.md](COPYRIGHT.md) names them. This software is based in part on the
+work of the Independent JPEG Group.
 
 The code comes from [zune-image](https://github.com/etemesi254/zune-image) by
 Caleb Etemesi and contributors. [CONTRIBUTORS.md](CONTRIBUTORS.md) names the

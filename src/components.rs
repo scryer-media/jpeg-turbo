@@ -11,10 +11,10 @@
 //!
 //! The data is extracted from a SOF header.
 
-use crate::log::trace;
-
+use crate::alloc_util::try_resize_preserving;
 use crate::decoder::MAX_COMPONENTS;
 use crate::errors::DecodeErrors;
+use crate::log::trace;
 use crate::upsampler::upsample_no_op;
 const MAX_SAMP_FACTOR: usize = 4;
 
@@ -45,9 +45,18 @@ pub(crate) struct Components {
     pub quantization_table_number: u8,
     /// Specifies quantization table to use with this component
     pub quantization_table: [i32; 64],
+    /// Whether `quantization_table` holds the component's table, which it takes
+    /// from its DQT destination when its first scan begins.
+    pub quantization_table_set: bool,
     /// dc prediction for the component
     pub dc_pred: i32,
-    /// An up-sampling function, can be basic or SSE, depending
+    /// Successive-approximation bits from accepted progressive scans, in zigzag order.
+    pub progressive_bits: [i8; 64],
+    /// Precision before the most recent scan touching this component.
+    pub progressive_previous_bits: [i8; 10],
+    /// At least one DC coefficient is backed by accepted entropy data.
+    pub progressive_dc_seen: bool,
+    /// An up-sampling function, portable or vector code, depending
     /// on the platform
     pub up_sampler: UpSampler,
     /// How pixels do we need to go to get to the next line?
@@ -65,12 +74,6 @@ pub(crate) struct Components {
     /// current row, used to handle MCU boundaries again
     pub row: Vec<i16>,
     pub first_row_upsample_dest: Vec<i16>,
-    /// `u8` counterparts of `raw_coeff`, `row`, `row_up` and
-    /// `first_row_upsample_dest`, used instead of them by the fused row paths.
-    pub raw_u8: Vec<u8>,
-    pub row_u8: Vec<u8>,
-    pub row_up_u8: Vec<u8>,
-    pub first_u8: Vec<u8>,
     pub idct_pos: usize,
     pub x: usize,
     pub w2: usize,
@@ -125,26 +128,17 @@ impl Components {
                 "Too large quantization number :{quantization_table_number}, expected value between 0 and {MAX_COMPONENTS}"
             )));
         }
-        // check that upsampling ratios are powers of two
-        // if these fail, it's probably a corrupt image.
-        if !horizontal_sample.is_power_of_two() {
-            return Err(DecodeErrors::Format(format!(
-                "Horizontal sample is not a power of two({horizontal_sample}) cannot decode"
-            )));
+        if horizontal_sample == 0 {
+            return Err(DecodeErrors::Format(
+                "Horizontal sample is zero".to_string(),
+            ));
         }
-
-        // if !vertical_sample.is_power_of_two() {
-        //     return Err(DecodeErrors::Format(format!(
-        //         "Vertical sub-sample is not power of two({vertical_sample}) cannot decode"
-        //     )));
-        // }
         if vertical_sample == 0 {
             // Check for invalid vertical sample
             return Err(DecodeErrors::Format("Vertical sample is zero".to_string()));
         }
         trace!(
-            "Component ID:{:?} \tHS:{} VS:{} QT:{}",
-            id, horizontal_sample, vertical_sample, quantization_table_number
+            "Component ID:{id:?} \tHS:{horizontal_sample} VS:{vertical_sample} QT:{quantization_table_number}"
         );
 
         Ok(Components {
@@ -157,7 +151,11 @@ impl Components {
             dc_huff_table: 0,
             ac_huff_table: 0,
             quantization_table: [0; 64],
+            quantization_table_set: false,
             dc_pred: 0,
+            progressive_bits: [-1; 64],
+            progressive_previous_bits: [-1; 10],
+            progressive_dc_seen: false,
             up_sampler: upsample_no_op,
             // set later
             width_stride: horizontal_sample,
@@ -167,10 +165,6 @@ impl Components {
             upsample_dest: vec![],
             row_up: vec![],
             row: vec![],
-            raw_u8: vec![],
-            row_u8: vec![],
-            row_up_u8: vec![],
-            first_u8: vec![],
             idct_pos: 0,
             x: 0,
             y: 0,
@@ -189,35 +183,54 @@ impl Components {
     ///
     /// # Requirements
     ///  - width stride of this element is set for the component.
-    pub fn setup_upsample_scanline(&mut self, vertically_sampled: bool) {
-        // The carried rows are read only when some component is V or HV
-        // sampled; a horizontal-only image never touches them.
-        if vertically_sampled {
-            self.row = vec![0; self.width_stride * self.vertical_sample];
-            self.row_up = vec![0; self.width_stride * self.vertical_sample];
-            self.first_row_upsample_dest =
-                vec![128; self.vertical_sample * self.width_stride * self.sample_ratio.sample()];
-        } else {
-            self.row = Vec::new();
-            self.row_up = Vec::new();
-            self.first_row_upsample_dest = Vec::new();
+    pub fn setup_upsample_scanline(&mut self) -> Result<(), DecodeErrors> {
+        fn init_if_size_changed(
+            buffer: &mut Vec<i16>,
+            len: usize,
+            value: i16,
+        ) -> Result<(), DecodeErrors> {
+            if buffer.len() != len {
+                try_resize_preserving(
+                    buffer,
+                    len,
+                    value,
+                    "Could not allocate upsampling scanline buffer",
+                )?;
+            }
+            Ok(())
         }
-        // Allocated on first use (`upsample_h_dest`): unsampled components
-        // and the fused colour paths never read it.
-        self.upsample_dest = Vec::new();
-    }
-    fn upsample_dest_len(&self) -> Vec<i16> {
-        vec![0; self.width_stride * self.sample_ratio.sample() * self.fix_an_annoying_bug * 8]
-    }
-    /// The H destination, allocated as `setup_upsample_scanline` used to.
-    pub(crate) fn upsample_h_dest(&mut self) {
-        if self.upsample_dest.is_empty() {
-            self.upsample_dest = self.upsample_dest_len();
-        }
+
+        let row_len = self.width_stride.checked_mul(self.vertical_sample).ok_or(
+            DecodeErrors::FormatStatic("Upsampling scanline buffer size overflow"),
+        )?;
+        init_if_size_changed(&mut self.row, row_len, 0)?;
+        init_if_size_changed(&mut self.row_up, row_len, 0)?;
+
+        let first_row_len = self
+            .vertical_sample
+            .checked_mul(self.width_stride)
+            .and_then(|len| len.checked_mul(self.sample_ratio.sample()))
+            .ok_or(DecodeErrors::FormatStatic(
+                "Upsampling scanline buffer size overflow",
+            ))?;
+        init_if_size_changed(&mut self.first_row_upsample_dest, first_row_len, 128)?;
+
+        let upsample_len = self
+            .width_stride
+            .checked_mul(self.sample_ratio.sample())
+            .and_then(|len| len.checked_mul(self.fix_an_annoying_bug))
+            .and_then(|len| len.checked_mul(8))
+            .ok_or(DecodeErrors::FormatStatic(
+                "Upsampling scanline buffer size overflow",
+            ))?;
+        init_if_size_changed(&mut self.upsample_dest, upsample_len, 0)?;
+        Ok(())
     }
 }
 
-/// Component ID's
+/// Role of a component, given by its position in the SOF marker: the first
+/// component is `Y`, the second `Cb`, the third `Cr` and the fourth `Q`,
+/// whatever the image's colorspace.
 #[derive(Copy, Debug, Clone, PartialEq, Eq)]
 pub enum ComponentID {
     /// Luminance channel
@@ -241,6 +254,7 @@ pub enum SampleRatios {
 }
 
 impl SampleRatios {
+    #[must_use]
     pub fn sample(self) -> usize {
         match self {
             SampleRatios::HV => 4,

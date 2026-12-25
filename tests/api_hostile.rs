@@ -141,11 +141,37 @@ fn the_files_built_here_decode() {
     assert_eq!(decode_every_way(&progressive(&[])), Ok(GRAY.to_vec()));
 }
 
+/// Holds a baseline file with these bytes after its first scan to the limits
+/// on its scans and on metadata behind the bytes.
+#[track_caller]
+fn check_counted(between: &[u8]) {
+    let file = baseline(between);
+    assert_eq!(
+        decode_every_way(&file),
+        Ok(GRAY.to_vec()),
+        "{between:x?} is between scans"
+    );
+    let limits = DecodeLimits::default();
+    assert!(read(&file, limits.with_max_scans(3)).is_ok());
+    assert_eq!(
+        read(&file, limits.with_max_scans(2)).unwrap_err(),
+        Limit::Scans.into(),
+        "{between:x?}"
+    );
+
+    let metadata = File(between.to_vec()).segment(0xE2, &[0; 1000]).0;
+    assert_eq!(
+        read(&baseline(&metadata), limits.with_max_metadata_bytes(999)).unwrap_err(),
+        Limit::MetadataBytes.into(),
+        "{between:x?}"
+    );
+}
+
 /// Between the scans of a baseline file the decoder goes past a marker that it
-/// does not expect, without a length and with one that is too small, and it
-/// reads a length after a restart marker too. A walk that ends at such a
-/// marker, or finds an end marker in the bytes the decoder skips, would count
-/// none of the scans and metadata behind it.
+/// does not expect, also with a length that is too small, and it reads a
+/// length after a restart marker too. A walk that ends at such a marker, or
+/// finds an end marker in the bytes the decoder skips, would count none of
+/// the scans and metadata behind it.
 #[test]
 fn nothing_after_the_first_scan_goes_uncounted() {
     let comment = [0xFF, 0xFE, 0, 2];
@@ -153,36 +179,59 @@ fn nothing_after_the_first_scan_goes_uncounted() {
         &[0xFF, 0xC8, 0, 0][..],
         &[0xFF, 0xC8, 0, 1],
         &[0xFF, 0x01, 0, 0],
-        &[0xFF, 0xDC, 0, 0],
         &[0xFF, 0xD8, 0, 1],
-        &[0xFF, 0xE5, 0, 0],
         &[0xFF, 0xD0, 0, 0],
         &[0xFF, 0xD0, 0, 4, 0xFF, 0xD9],
         &[0xFF, 0xD7, 0, 4, 0xFF, 0xD9],
         &[0xFF, 0xC0, 0, 4, 0xFF, 0xD9],
     ] {
-        let between = [&comment, hidden].concat();
-        let file = baseline(&between);
-        assert_eq!(
-            decode_every_way(&file),
-            Ok(GRAY.to_vec()),
-            "{hidden:x?} is between scans"
-        );
-        let limits = DecodeLimits::default();
-        assert!(read(&file, limits.with_max_scans(3)).is_ok());
-        assert_eq!(
-            read(&file, limits.with_max_scans(2)).unwrap_err(),
-            Limit::Scans.into(),
-            "{hidden:x?}"
-        );
-
-        let metadata = File(between).segment(0xE2, &[0; 1000]).0;
-        assert_eq!(
-            read(&baseline(&metadata), limits.with_max_metadata_bytes(999)).unwrap_err(),
-            Limit::MetadataBytes.into(),
-            "{hidden:x?}"
-        );
+        check_counted(&[&comment, hidden].concat());
     }
+    // Without a restart interval, a restart marker at the end of the first
+    // scan has a length as well.
+    check_counted(&[0xFF, 0xD0, 0, 4, 0xFF, 0xD9]);
+    // With one, the first one that is due has none.
+    let restarts = |between: &[u8]| {
+        let plain = baseline(between);
+        File::new().segment(0xDD, &[0, 1]).raw(&plain[2..]).0
+    };
+    assert_eq!(
+        decode_every_way(&restarts(&[0xFF, 0xD0])),
+        Ok(GRAY.to_vec())
+    );
+    let limits = DecodeLimits::default().with_max_scans(2);
+    assert_eq!(
+        read(&restarts(&[0xFF, 0xD0]), limits).unwrap_err(),
+        Limit::Scans.into()
+    );
+}
+
+/// A segment that the decoder reads in full has a length of 2 or more, and
+/// both end at one that has not.
+#[test]
+fn a_segment_without_a_length_ends_the_picture() {
+    let comment = [0xFF, 0xFE, 0, 2];
+    for code in [0xC4, 0xCC, 0xDB, 0xDC, 0xDD, 0xE0, 0xE5, 0xEE, 0xEF, 0xFE] {
+        for ahead in [&[][..], &comment] {
+            let file = baseline(&[ahead, &[0xFF, code, 0, 1]].concat());
+            assert!(decode_every_way(&file).is_err(), "{code:x}");
+            assert!(read(&file, DecodeLimits::default().with_max_scans(1)).is_ok());
+        }
+    }
+}
+
+/// The decoder goes past 64 segments between two scans of a baseline file.
+#[test]
+fn segments_between_scans_are_bounded() {
+    let comments = |count| [0xFF, 0xFE, 0, 2].repeat(count);
+    assert_eq!(
+        decode_every_way(&baseline(&comments(64))),
+        Ok(GRAY.to_vec())
+    );
+    assert_eq!(
+        decode_every_way(&baseline(&comments(66))),
+        Err(Malformed::Data.into())
+    );
 }
 
 /// What the walk could not follow, the decoder does not get to see.
@@ -211,58 +260,40 @@ fn the_decoder_stops_where_the_walk_does() {
     }
 }
 
-/// The decoder goes over all the extended XMP it holds after every marker, so
-/// a marker of four bytes would cost it as much as 256 segments.
+/// Extended XMP that is never complete does not cost anything again at the
+/// markers behind it, and no number of its segments is too many.
 #[test]
-fn markers_after_extended_xmp_are_bounded() {
-    // The first part of one that is larger than all there is.
+fn markers_after_extended_xmp_cost_nothing_more() {
+    // The first part of one of 1 MiB.
     let mut part = b"http://ns.adobe.com/xmp/extension/\0".to_vec();
     part.extend([b'0'; 32]);
-    part.extend([0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]);
-    let with = |markers: usize, code: u8| {
+    part.extend([0, 0x10, 0, 0, 0, 0, 0, 0]);
+    // One that says it is complete, and is not.
+    let mut complete = part.clone();
+    complete[67..75].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+    for part in [part, complete] {
         let mut file = File::new();
-        for _ in 0..256 {
+        for _ in 0..20_000 {
             file = file.segment(0xE1, &part);
         }
-        file.raw(&[0xFF, code, 0, 2].repeat(markers))
-            .frame(0xC0, FACTORS)
-            .scan(1..=3, ALL)
-            .end()
-            .0
-    };
-    for code in [0xFE, 0xE5, 0x01] {
-        assert!(open(&with(1000, code)).is_ok());
-        assert_eq!(
-            open(&with(5000, code)).unwrap_err(),
-            Limit::ExtendedXmp.into()
-        );
+        for code in [0xFE, 0xE5, 0x01] {
+            file = file.raw(&[0xFF, code, 0, 2].repeat(100_000));
+        }
+        let file = file.frame(0xC0, FACTORS).scan(1..=3, ALL).end().0;
+        let start = std::time::Instant::now();
+        assert_eq!(open(&file).unwrap().to_rgb8(), Ok(GRAY.to_vec()));
+        // Going over them all at each marker would take minutes.
+        assert!(start.elapsed().as_secs() < 30);
     }
 }
 
-/// The decoder takes five bytes from an APP0 segment that has four, and would
-/// find other segments behind it than the walk does.
+/// An APP0 segment of any length ends where its length says.
 #[test]
-fn an_app0_segment_the_decoder_reads_past_is_refused() {
+fn a_short_app0_segment_is_passed_over() {
     let plain = File::new().frame(0xC0, FACTORS).scan(1..=3, ALL).end().0;
     for len in [0, 1, 2, 3, 4, 5, 6, 14] {
         let file = File::new().segment(0xE0, &vec![0; len]).raw(&plain[2..]).0;
-        if len == 4 {
-            assert_eq!(open(&file).unwrap_err(), Malformed::Segment.into());
-        } else {
-            assert_eq!(decode_every_way(&file), Ok(GRAY.to_vec()), "{len}");
-        }
-    }
-}
-
-/// An Adobe segment names the colours. After the first scan it would change
-/// them from what `Still` was opened with.
-#[test]
-fn the_colors_do_not_change_after_the_first_scan() {
-    let late = File(Vec::new()).segment(0xEE, b"Adobe\0\x64\0\0\0\0\0").0;
-    for file in [baseline(&late), progressive(&late)] {
-        let still = open(&file).unwrap();
-        assert_eq!(still.to_rgb8(), Err(Malformed::Segment.into()));
-        _ = decode_every_way(&file);
+        assert_eq!(decode_every_way(&file), Ok(GRAY.to_vec()), "{len}");
     }
 }
 

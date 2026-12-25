@@ -512,23 +512,21 @@ fn same_full_output(b: &[u8], options: crate::options::DecoderOptions) -> Vec<u8
     zeros
 }
 
-/// Every pixel of rows `0..coded` is `value` grey, and every later pixel is
-/// the fill pixel: mid grey, with opaque alpha in RGBA.
-fn grey_then_fill(
-    out: &[u8],
-    cs: crate::colorspace::ColorSpace,
-    width: usize,
-    coded: usize,
-    value: u8,
-) {
+/// The rows the data reaches are `value` grey. Zero bits stand in for the rest
+/// of the scan, as in libjpeg, so later rows are flat blocks too, but not the
+/// fill of a stream that ends. Alpha is opaque throughout.
+fn grey_then_zero_bits(out: &[u8], cs: crate::colorspace::ColorSpace, coded: usize, value: u8) {
     let n = cs.num_components();
-    for (i, px) in out.chunks_exact(n).enumerate() {
-        let want = if i / width < coded { value } else { 128 };
+    if let Some(alpha) = cs.alpha_position() {
+        assert!(out.chunks_exact(n).all(|px| px[alpha] == 255));
+    }
+    assert!(out[coded..].chunks_exact(n).any(|px| px[0] != 128));
+    for (i, px) in out[..coded].chunks_exact(n).enumerate() {
         for (c, &p) in px.iter().enumerate() {
             let want = if cs.alpha_position() == Some(c) {
                 255
             } else {
-                want
+                value
             };
             assert_eq!(p, want, "pixel {i} component {c} ({cs:?})");
         }
@@ -536,10 +534,11 @@ fn grey_then_fill(
 }
 
 #[test]
-fn a_marker_then_eoi_before_the_last_row_fills_the_rest() {
+fn a_marker_before_the_last_row_decodes_zero_bits_after_it() {
     use crate::colorspace::ColorSpace;
     // 13x17 grey: two blocks per row, three block rows. Only the first
-    // block row is coded; an APP1 segment and EOI follow.
+    // block row is coded; an APP1 segment and EOI follow. Zero bits
+    // stand in for the rest of the scan.
     let s = Synth::grey(13, 17);
     let mut app = s.build(Some(2), false);
     seg(&mut app, 0xE1, b"synthetic");
@@ -553,13 +552,13 @@ fn a_marker_then_eoi_before_the_last_row_fills_the_rest() {
             let options = crate::options::DecoderOptions::default().jpeg_set_out_colorspace(cs);
             let out = same_full_output(b, options);
             assert_eq!(out.len(), 13 * 17 * cs.num_components());
-            grey_then_fill(&out, cs, 13, 8, 143);
+            grey_then_zero_bits(&out, cs, 13 * 8 * cs.num_components(), 143);
         }
     }
 }
 
 #[test]
-fn rgba_fill_rows_are_grey_with_opaque_alpha() {
+fn a_marker_in_a_colour_scan_decodes_zero_bits_after_it() {
     use crate::colorspace::ColorSpace;
     let s = Synth {
         width: 13,
@@ -574,21 +573,7 @@ fn rgba_fill_rows_are_grey_with_opaque_alpha() {
     for cs in [ColorSpace::RGBA, ColorSpace::RGB, ColorSpace::Luma] {
         let options = crate::options::DecoderOptions::default().jpeg_set_out_colorspace(cs);
         let out = same_full_output(&b, options);
-        let n = cs.num_components();
-        let fill = &out[13 * 8 * n..];
-        assert!(!fill.is_empty());
-        for px in fill.chunks_exact(n) {
-            match cs {
-                ColorSpace::RGBA => assert_eq!(px, [128, 128, 128, 255]),
-                _ => assert!(px.iter().all(|&p| p == 128)),
-            }
-        }
-        if cs == ColorSpace::RGBA {
-            assert!(
-                out.chunks_exact(4).all(|p| p[3] == 255),
-                "every alpha byte is opaque"
-            );
-        }
+        grey_then_zero_bits(&out, cs, 13 * 8 * cs.num_components(), 143);
     }
 }
 
