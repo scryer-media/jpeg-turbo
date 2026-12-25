@@ -135,9 +135,9 @@ The first release.
 - `uses_assembly` tells whether both decoding and encoding use vector kernels.
 - Writes progressive and baseline files in 4:4:4, 4:2:2 and 4:2:0 and in grey,
   with trellis quantization, a search for the best scans and Huffman tables made
-  for the picture. All of these are on by default, as in mozjpeg.
-- `EncodeOptions::with_effort` gives file size up for speed in four steps, from
-  `Effort::Best`, the default, to `Effort::Fastest`.
+  for the picture. All but the search are on by default.
+- `EncodeOptions::with_effort` trades file size for speed in four steps, from
+  `Effort::Best` to `Effort::Fastest`; `Effort::Balanced` is the default.
 - `EncodeOptions::with_scans` searches for the best scans or uses one of two
   scripts, `Scans::Refined` and `Scans::Simple`.
 - Keeps all chroma from quality 80 and writes 4:2:0 below, unless a subsampling
