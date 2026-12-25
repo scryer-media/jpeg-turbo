@@ -23,6 +23,7 @@ mod huffman;
 mod kernels;
 mod markers;
 mod masks;
+mod parallel;
 mod picture;
 mod quant;
 mod rows;
@@ -217,8 +218,11 @@ impl<'a> EncodeOptions<'a> {
 
     /// Encodes on up to `threads` threads, 1 by default; 0 is taken for 1.
     ///
-    /// Two is the most that are used: luma on one and chroma on the other,
-    /// once all rows are there. The file is the same for any number.
+    /// Rows are transformed on one as they come. Once all are there, the levels
+    /// are chosen for several rows of blocks at once, and several scans are
+    /// coded at once. A baseline file without
+    /// [`with_trellis`](Self::with_trellis), and one with the standard Huffman
+    /// tables, use one thread. The file is the same for any number.
     pub const fn with_threads(mut self, threads: u16) -> Self {
         self.threads = threads;
         self

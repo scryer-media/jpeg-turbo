@@ -5,12 +5,7 @@
 //! the units are written at once. In any other the coefficients of the whole
 //! picture are kept, in 16 bits each.
 
-use std::{
-    cell::RefCell,
-    panic::resume_unwind,
-    sync::{Mutex, PoisonError},
-    thread,
-};
+use std::ops::Range;
 
 use super::{
     Block, EncodeError, EncodeOptions, Subsampling,
@@ -18,11 +13,12 @@ use super::{
     deringing,
     entropy::{Coder, Scan},
     fdct,
-    huffman::{Codes, Counts, Table},
+    huffman::{Codes, Table},
     markers::{self, Sampling},
+    parallel,
     quant::Quantizer,
     samples,
-    scans::{self, Candidate, Found},
+    scans::{self, Candidate, Found, Make},
     tables::{STANDARD_HUFFMAN, Standard},
     tally::Tally,
     trellis::{self, Trellis},
@@ -132,14 +128,22 @@ impl Component {
     /// Chooses levels with the code lengths given, a row of units at a time.
     fn quantize(&mut self, quantizer: &Quantizer, dc: &Codes, ac: &Codes) {
         let mut trellis = Trellis::new(quantizer, dc, ac);
-        let rows = self.blocks.chunks_exact_mut(self.stride);
-        let mut before = 0;
-        for (at, row) in rows.take(self.blocks_high).enumerate() {
-            if at % self.vertical == 0 {
-                before = 0;
-            }
-            trellis.row(&mut row[..self.blocks_wide], &mut before);
+        for band in self.bands(1) {
+            band.quantize(&mut trellis);
         }
+    }
+
+    /// The blocks of the picture in bands of up to `units` rows of units.
+    fn bands(&mut self, units: usize) -> impl Iterator<Item = Band<'_>> {
+        let (stride, wide, vertical) = (self.stride, self.blocks_wide, self.vertical);
+        let blocks = &mut self.blocks[..self.blocks_high * stride];
+        let bands = blocks.chunks_mut(stride * vertical * units);
+        bands.map(move |blocks| Band {
+            blocks,
+            stride,
+            wide,
+            vertical,
+        })
     }
 
     /// Gives the blocks that only fill up units the DC level of the block
@@ -159,6 +163,29 @@ impl Component {
                     self.blocks[at][0] = self.blocks[last - self.stride][0];
                 }
             }
+        }
+    }
+}
+
+/// Some rows of units of a component, from which those without samples of the
+/// picture are left out.
+struct Band<'a> {
+    blocks: &'a mut [Block],
+    stride: usize,
+    /// Blocks in a row that hold samples of the picture.
+    wide: usize,
+    /// Rows of blocks in a row of units.
+    vertical: usize,
+}
+
+impl Band<'_> {
+    fn quantize(self, trellis: &mut Trellis<'_>) {
+        let mut before = 0;
+        for (at, row) in self.blocks.chunks_exact_mut(self.stride).enumerate() {
+            if at % self.vertical == 0 {
+                before = 0;
+            }
+            trellis.row(&mut row[..self.wide], &mut before);
         }
     }
 }
@@ -273,43 +300,68 @@ struct AcScans<'a> {
     /// The number of the first of them.
     first: usize,
     interval: u16,
+    threads: usize,
     /// The symbols of the scans that come first for their coefficients, by the
     /// component and the low bits they leave out.
-    tallies: RefCell<Vec<(usize, u32, Tally)>>,
+    tallies: Vec<(usize, u32, Tally)>,
 }
 
 impl AcScans<'_> {
-    /// Makes the tables for a scan.
-    fn count(&self, scan: &Scan) -> Candidate {
-        let component = &self.components[scan.first - self.first];
-        let mut plain = 0;
-        let counts = self.tallied(scan, component).unwrap_or_else(|| {
-            let component = std::slice::from_ref(component);
-            let counter = code_all(scan, component, self.interval, Counter::new());
-            plain = counter.plain;
-            counter.counts[AC + usize::from(scan.first > 0)]
-        });
-        if scan.high == 0 {
-            // The bits of the coefficients, or of the length of a run.
-            plain = (0..256_u64)
-                .zip(&counts)
-                .map(|(symbol, count)| match (symbol >> 4, symbol & 15) {
-                    (15, 0) => 0,
-                    (run, 0) => run * count,
-                    (_, bits) => bits * count,
-                })
-                .sum();
+    fn component(&self, number: usize) -> &Component {
+        &self.components[number - self.first]
+    }
+
+    /// Counts what is in several scans at once, where it is not there yet.
+    fn tally(&mut self, scans: &[Scan]) {
+        let from = self.tallies.len();
+        for scan in scans.iter().filter(|scan| scan.high == 0) {
+            let is_there =
+                |tally: &(usize, u32, Tally)| (tally.0, tally.1) == (scan.first, scan.low);
+            if !self.tallies.iter().any(is_there) {
+                let tally = Tally::new(scan.low, self.interval);
+                self.tallies.push((scan.first, scan.low, tally));
+            }
         }
+        let components = &self.components;
+        let new = self.tallies[from..].iter_mut().collect();
+        parallel::each(self.threads, new, |(number, _, tally)| {
+            let component = &components[*number - self.first];
+            let rows = component.blocks.chunks_exact(component.stride);
+            for row in rows.take(component.blocks_high) {
+                tally.blocks(&row[..component.blocks_wide]);
+            }
+            tally.finish();
+        });
+    }
+
+    /// Makes the tables for a scan.
+    fn candidate(&self, scan: &Scan) -> Candidate {
+        let table = AC + usize::from(scan.first > 0);
+        let tallied = self.tallies.iter().find_map(|(first, _, tally)| {
+            let counts = (*first == scan.first).then(|| tally.counts(scan));
+            counts.flatten()
+        });
+        let (counts, plain) = if let Some(counts) = tallied {
+            // The bits of the coefficients, or of the length of a run.
+            let bits = |(symbol, count): (u64, &u64)| match (symbol >> 4, symbol & 15) {
+                (15, 0) => 0,
+                (run, 0) => run * count,
+                (_, bits) => bits * count,
+            };
+            let plain = (0..).zip(&counts).map(bits).sum();
+            (counts, plain)
+        } else {
+            let component = std::slice::from_ref(self.component(scan.first));
+            let counter = code_all(scan, component, self.interval, Counter::new());
+            (counter.counts[table], counter.plain)
+        };
 
         let tables = tables_of(scan, |_, _| Table::optimal(&counts));
         let mut header = Vec::new();
         markers::scan(&mut header, scan, &tables);
-        let codes = codes_of(&tables)[AC + usize::from(scan.first > 0)];
-        let coded: u64 = counts
-            .iter()
-            .zip(&codes.length)
-            .map(|(count, &length)| count * u64::from(length))
-            .sum();
+        let codes = codes_of(&tables)[table];
+        let coded = |(count, &length): (&u64, &u8)| count * u64::from(length);
+        let coded: u64 = counts.iter().zip(&codes.length).map(coded).sum();
         Candidate {
             scan: *scan,
             least: header.len() + (coded + plain).div_ceil(8) as usize,
@@ -319,39 +371,42 @@ impl AcScans<'_> {
         }
     }
 
-    fn tallied(&self, scan: &Scan, component: &Component) -> Option<Counts> {
-        if scan.high > 0 {
-            return None;
-        }
-        let mut tallies = self.tallies.borrow_mut();
-        let key = (scan.first, scan.low);
-        let found = tallies
-            .iter()
-            .position(|(first, low, _)| (*first, *low) == key);
-        let at = found.unwrap_or_else(|| {
-            let mut tally = Tally::new(scan.low, self.interval);
-            let rows = component.blocks.chunks_exact(component.stride);
-            for row in rows.take(component.blocks_high) {
-                tally.blocks(&row[..component.blocks_wide]);
-            }
-            tally.finish();
-            tallies.push((scan.first, scan.low, tally));
-            tallies.len() - 1
-        });
-        tallies[at].2.counts(scan)
-    }
-
-    fn code(&self, candidate: &Candidate) -> Vec<u8> {
+    fn write(&self, candidate: &Candidate, out: &mut Vec<u8>) {
         let scan = &candidate.scan;
-        let mut out = Vec::new();
-        // One byte in 256 is all ones when all are as likely.
+        // When all bytes are as likely, one in 256 is all ones.
         out.reserve(candidate.least + candidate.least / 128);
         out.extend_from_slice(&candidate.header);
         let mut codes = Box::new([NO_CODES; TABLES]);
         codes[AC + usize::from(scan.first > 0)] = candidate.codes;
-        let components = &self.components[scan.first - self.first..];
-        write_with(scan, components, self.interval, &codes, &mut out);
-        out
+        let component = std::slice::from_ref(self.component(scan.first));
+        write_with(scan, component, self.interval, &codes, out);
+    }
+}
+
+impl Make for AcScans<'_> {
+    fn count(&mut self, scans: &[Scan]) -> Vec<Candidate> {
+        self.tally(scans);
+        let mut candidates: Vec<Option<Candidate>> = scans.iter().map(|_| None).collect();
+        let work = scans.iter().zip(&mut candidates).collect();
+        parallel::each(self.threads, work, |(scan, candidate)| {
+            *candidate = Some(self.candidate(scan));
+        });
+        candidates.into_iter().flatten().collect()
+    }
+
+    fn at_once(&self) -> usize {
+        self.threads.max(1)
+    }
+
+    fn code(&self, candidates: &mut [Candidate]) {
+        let left = candidates
+            .iter_mut()
+            .filter(|candidate| candidate.coded.is_none());
+        parallel::each(self.threads, left.collect(), |candidate| {
+            let mut out = Vec::new();
+            self.write(candidate, &mut out);
+            candidate.coded = Some(out);
+        });
     }
 }
 
@@ -640,75 +695,101 @@ impl<'a> Picture<'a> {
 
         let options = &self.options;
         let interval = options.restart_interval;
-        let quantizers = &self.quantizers;
-        // Quantizes luma, or chroma, and finds the scans of its AC
-        // coefficients.
-        let work = |group: &mut [Component], first: usize| {
-            let quantizer = &quantizers[usize::from(first > 0)];
-            for (number, component) in (first..).zip(&mut *group) {
-                if options.trellis {
-                    let [dc, ac] = lengths(options, component, number, quantizer);
-                    component.quantize(quantizer, &dc, &ac);
-                }
-                component.fill_units();
-            }
-            if !options.progressive || !options.scan_search {
-                return Found::default();
-            }
-            let numbers: Vec<usize> = (first..first + group.len()).collect();
-            let most_low = if first == 0 { 3 } else { 2 };
-            let scans = AcScans {
-                components: group,
-                first,
-                interval,
-                tallies: RefCell::default(),
-            };
-            scans::search(
-                &numbers,
-                most_low,
-                |scan| scans.count(scan),
-                |candidate| scans.code(candidate),
-            )
-        };
+        let threads = usize::from(options.threads);
+        if options.trellis {
+            choose_levels(options, &mut self.components, &self.quantizers, threads);
+        }
+        self.components.iter_mut().for_each(Component::fill_units);
 
-        let (luma, chroma) = self.components.split_at_mut(1);
-        let [luma, chroma] = if chroma.is_empty() {
-            [work(luma, 0), Found::default()]
-        } else if options.threads < 2 {
-            [work(luma, 0), work(chroma, 1)]
-        } else {
-            let luma = Mutex::new(luma);
-            let job = || work(&mut luma.lock().unwrap_or_else(PoisonError::into_inner), 0);
-            thread::scope(|scope| {
-                let started = thread::Builder::new().spawn_scoped(scope, &job);
-                let chroma = work(chroma, 1);
-                let luma = match started {
-                    Ok(thread) => thread.join().unwrap_or_else(|panic| resume_unwind(panic)),
-                    // No thread to be had, so this one does it.
-                    Err(_) => job(),
-                };
-                [luma, chroma]
-            })
-        };
-
+        let components = &self.components[..];
+        let count = components.len();
         let mut out = self.header;
-        let count = self.components.len();
-        let write = |scan: &Scan, out: &mut Vec<u8>| {
-            write_scan(scan, &self.components[scan.first..], interval, out);
-        };
         if !options.progressive {
-            write(&Scan::sequential(count), &mut out);
-        } else if options.scan_search {
-            write(&scans::first(count), &mut out);
+            write_scan(&Scan::sequential(count), components, interval, &mut out);
+            out.extend(markers::END);
+            return out;
+        }
+        let ac_scans = |numbers: Range<usize>, threads| AcScans {
+            components: &components[numbers.clone()],
+            first: numbers.start,
+            interval,
+            threads,
+            tallies: Vec::new(),
+        };
+        if options.scan_search {
+            write_scan(&scans::first(count), components, interval, &mut out);
+            let search = |numbers: Range<usize>, most_low, threads| {
+                let mut make = ac_scans(numbers.clone(), threads);
+                let numbers: Vec<usize> = numbers.collect();
+                scans::search(&numbers, most_low, &mut make)
+            };
+            // Luma and chroma are searched at once, each with its share of the
+            // threads.
+            let (mut luma, mut chroma) = (Found::default(), Found::default());
+            let mut work = vec![(&mut luma, 0..1, 3)];
+            if count > 1 {
+                work.push((&mut chroma, 1..count, 2));
+            }
+            let each = threads.div_ceil(work.len());
+            parallel::each(threads, work, |(found, numbers, most_low)| {
+                *found = search(numbers, most_low, each);
+            });
             scans::arrange(luma, chroma, &mut out);
         } else {
-            for scan in scans::fixed(count) {
-                write(&scan, &mut out);
+            let scans = scans::fixed(count);
+            write_scan(&scans[0], components, interval, &mut out);
+            let mut make = ac_scans(0..count, threads);
+            let mut candidates = make.count(&scans[1..]);
+            if threads < 2 {
+                for candidate in &candidates {
+                    make.write(candidate, &mut out);
+                }
+            } else {
+                make.code(&mut candidates);
+                for coded in candidates.iter().filter_map(|scan| scan.coded.as_ref()) {
+                    out.extend_from_slice(coded);
+                }
             }
         }
         out.extend(markers::END);
         out
     }
+}
+
+/// Chooses the levels of the whole picture.
+fn choose_levels(
+    options: &EncodeOptions<'_>,
+    components: &mut [Component],
+    quantizers: &[Quantizer; 2],
+    threads: usize,
+) {
+    let quantizer = |number: usize| &quantizers[usize::from(number > 0)];
+    let mut codes: Vec<Option<[Codes; 2]>> = components.iter().map(|_| None).collect();
+    let work = components.iter().zip(&mut codes).enumerate().collect();
+    parallel::each(threads, work, |(number, (component, codes))| {
+        *codes = Some(lengths(options, component, number, quantizer(number)));
+    });
+
+    if threads < 2 {
+        for (number, (component, codes)) in components.iter_mut().zip(&codes).enumerate() {
+            if let Some([dc, ac]) = codes {
+                component.quantize(quantizer(number), dc, ac);
+            }
+        }
+        return;
+    }
+    // A band is large enough that making its tables is a small part of it, and
+    // small enough that no thread waits long for the last one.
+    const BLOCKS: usize = 2048;
+    let mut bands = Vec::new();
+    for (number, (component, codes)) in components.iter_mut().zip(&codes).enumerate() {
+        let units = BLOCKS.div_ceil(component.stride * component.vertical);
+        let Some(codes) = codes else { continue };
+        bands.extend(component.bands(units).map(|band| (number, codes, band)));
+    }
+    parallel::each(threads, bands, |(number, [dc, ac], band)| {
+        band.quantize(&mut Trellis::new(quantizer(number), dc, ac));
+    });
 }
 
 /// The codes whose lengths the trellis weighs: those that would suit the levels
