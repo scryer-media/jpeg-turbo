@@ -28,8 +28,6 @@
 **/fuzz/artifacts/
 **/fuzz/coverage/
 
-# The decoder that tools/same-pixels compares with.
-/tools/same-pixels/reference
 /tools/*/target/
 
 # Raw benchmark evidence belongs in an external local archive.
@@ -42,3 +40,15 @@
 
 # Local worktrees.
 /.worktrees/
+
+# What a desktop, an editor or a patch tool leaves behind.
+Thumbs.db
+desktop.ini
+*~
+.#*
+*.swp
+*.swo
+*.bak
+*.orig
+*.rej
+*.tmp
