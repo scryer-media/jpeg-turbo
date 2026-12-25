@@ -1,0 +1,127 @@
+# What is read, and what it takes
+
+`read` opens a JPEG file under `DecodeLimits` and gives a `Still`, which
+decodes it. This page says which files are read, how the others are refused, and
+what bounds the memory. `JpegDecoder`, the interface that comes from
+`zune-jpeg`, has options of its own and is not covered here.
+
+## Files
+
+| Read | |
+| --- | --- |
+| Coding | baseline, extended sequential and progressive, with Huffman codes |
+| Samples | 8 bits |
+| Colours | grey; YCbCr and RGB; CMYK and YCCK, as `Still::color` tells |
+| Scans | one for all components or several, with restart intervals or without |
+| Sampling | the layouts below, as `Still::layout` tells |
+
+Every file that is read decodes to RGBA8, RGB8 and grey. The alpha is always 255.
+
+The size of each component is that of the frame, divided by whole numbers:
+
+- `I444`, `I422`, `I440`, `I420` and `I411` are the usual layouts, and `I400` is
+  grey alone.
+- `Other` is anything else that can be brought to one size, such as two chroma
+  components of different sizes.
+- A sampling factor of 3 across is refused, and so is one down that does not
+  divide the largest one. A frame is refused too when some components have half
+  the rows and others are repeated by another ratio.
+
+## Files that are refused
+
+`DecodeError` tells why, and its `source` names the part of the file:
+
+| Error | Files |
+| --- | --- |
+| `NotJpeg` | that do not start as a JPEG file |
+| `Truncated` | that end before the picture does |
+| `Unsupported(Lossless)`, `Unsupported(Arithmetic)`, `Unsupported(Hierarchical)` | with these kinds of coding |
+| `Unsupported(Precision(bits))` | with samples that do not have 8 bits |
+| `Unsupported(Components(count))` | that do not have 1, 3 or 4 components |
+| `Unsupported(Sampling)` | with the sampling factors named above |
+| `Unsupported(Color)` | whose components are in no known colour space |
+| `Unsupported(LateHeight)` | that give their height after the picture data |
+| `Malformed(part)` | that break the format |
+| `TooLarge`, `TooMany(limit)`, `TooMuchMemory` | over a limit |
+
+What the headers show, `read` refuses. Damage in or after the first scan shows
+when the picture is decoded.
+
+A file ends at its end marker. What comes behind it is not looked at, so of two
+pictures in one file the first is read.
+
+## Limits
+
+| `DecodeLimits` | Default |
+| --- | --- |
+| `with_max_pixels` | 100,000,000 (`MAX_PIXELS`) |
+| `with_max_width`, `with_max_height` | none; the format ends at 65,535 (`MAX_DIMENSION`) |
+| `with_max_scans` | 100 |
+| `with_max_metadata_bytes` | 16 MiB of application and comment segments |
+| `with_max_memory` | none |
+
+`read` goes over the whole file before anything is decoded or copied, and holds
+it to all of them. The decode then gets no more of the file than was held to
+them.
+
+Each scan of a progressive file, and of a baseline file with several, may go
+over the whole picture again, however few bytes it has. The time of a decode is
+bounded by the pixels times the scans, so set both for files that are not
+trusted.
+
+At most 256 segments of extended XMP are read, whatever the limits, and fewer
+when a great many other segments follow them. `TooMany(ExtendedXmp)` is the error
+for more.
+
+## Memory
+
+`Still::memory_estimate` gives the most bytes a `DecodeOutput` may have
+allocated at one time, from the headers alone. With `with_max_memory`, `read`
+refuses a file that no output is within the limit for, and each decode is
+refused before it starts when its own estimate is over it.
+
+The estimate counts what the crate allocates and what it returns. It leaves out
+the caller's buffers, the bytes of the file, what the `Still` holds and the
+stack. It has these parts:
+
+| Part | When |
+| --- | --- |
+| the pixels: 4, 3 or 1 bytes each | `to_rgba8`, `to_rgb8`, `to_gray8` |
+| a few rows of pixels | `decode_pixel_rows`, `decode_rgb_rows`, and other outputs whose colours are converted a second time |
+| the samples of a row of blocks, and of the row beside it | always |
+| the coefficients of the whole picture, 2 bytes for each stored sample | a progressive file, or a baseline file whose first scan does not have every component |
+| the metadata, about twice | always |
+
+`write_rgba8`, `write_rgb8` and `write_gray8` put the pixels in the caller's
+buffer.
+
+A large progressive file that is taken in rows is decoded in bands when that
+takes less than its coefficients would. The scans are then gone over twice, for
+a map of 10 bytes for each block of 64 samples and for a row of blocks at a time.
+This needs `Truncated::Refuse`, and `with_progressive_bands(false)` turns it off.
+The estimate is for the way that is taken.
+
+## Files that are cut short
+
+`Still::with_truncated` says what to do with one:
+
+- `Truncated::Refuse`, the default, gives `DecodeError::Truncated`. Rows are
+  only handed out when the file has them in full.
+- `Truncated::Fill` decodes what is there. What is missing of a file with one
+  scan is mid grey, and of one with several the detail that was still to come.
+
+The headers have to be there in full either way, and of a progressive file the
+first scan.
+
+## Metadata
+
+`Still` has the metadata that is ahead of the first scan:
+
+- `icc_profile` puts a profile together that is cut into parts. It is `None` when
+  a part is missing or is there twice.
+- `exif` is the Exif block from its TIFF header on. The orientation in it is not
+  applied to the pixels.
+- `xmp` is the XMP packet, without the extended part.
+
+Of two Exif or XMP segments the second one counts. The metadata is handed out as
+it is in the file, and its contents are not checked.
