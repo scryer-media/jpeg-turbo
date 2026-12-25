@@ -93,7 +93,7 @@ impl Encoder for Here {
 
 /// This crate's encoder, in each setting that is measured.
 fn here(threads: u16) -> Vec<Box<dyn Encoder>> {
-    let settings: [(&str, Setting); 6] = [
+    let settings: [(&str, Setting); 8] = [
         ("search", |options| options),
         ("fixed scans", |options| options.with_scan_search(false)),
         ("baseline trellis", |options| {
@@ -101,6 +101,14 @@ fn here(threads: u16) -> Vec<Box<dyn Encoder>> {
         }),
         ("progressive plain", |options| {
             options.with_scan_search(false).with_trellis(false)
+        }),
+        ("progressive adaptive", |options| {
+            let options = options.with_scan_search(false).with_trellis(false);
+            options.with_adaptive_quantization(true)
+        }),
+        ("baseline adaptive", |options| {
+            let options = options.with_progressive(false).with_trellis(false);
+            options.with_adaptive_quantization(true)
         }),
         ("baseline plain", |options| {
             options.with_progressive(false).with_trellis(false)

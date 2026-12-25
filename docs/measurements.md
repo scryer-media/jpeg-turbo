@@ -137,22 +137,54 @@ read the file, which leaves the most doubt about the smallest pictures.
 
 | Encoder | 250 wide | 500 wide | 1280x720 |
 | --- | --: | --: | --: |
-| this crate, defaults, 4:2:0 | 2.20 | 6.56 | 12.98 |
-| this crate, defaults, 4:4:4 | 3.16 | 9.98 | 20.79 |
-| this crate, without the scan search, 4:2:0 | 1.69 | 5.21 | 10.42 |
-| this crate, baseline, 4:2:0 | 1.16 | 3.82 | 7.88 |
-| this crate, progressive without trellis or search, 4:2:0 | 0.73 | 2.37 | 4.88 |
-| this crate, baseline without trellis, 4:2:0 | 0.36 | 1.24 | 2.65 |
-| this crate, standard tables without trellis, 4:2:0 | 0.28 | 0.97 | 2.17 |
-| mozjpeg, defaults, 4:2:0 | 9.16 | 26.50 | 52.37 |
-| mozjpeg, defaults, 4:4:4 | 12.93 | 45.83 | 81.23 |
-| mozjpeg, baseline, 4:2:0 | 5.22 | 16.04 | 29.56 |
-| jpegli, progressive, 4:2:0 | 2.22 | 5.13 | 9.23 |
-| jpegli, baseline, 4:2:0 | 0.82 | 3.06 | 4.73 |
-| libjpeg-turbo, progressive, 4:2:0 | 1.31 | 4.30 | 9.19 |
-| libjpeg-turbo, standard tables, 4:2:0 | 0.23 | 0.80 | 1.77 |
+| this crate, defaults, 4:2:0 | 2.11 | 5.81 | 11.27 |
+| this crate, defaults, 4:4:4 | 2.59 | 7.55 | 14.80 |
+| this crate, without the scan search, 4:2:0 | 1.65 | 4.70 | 8.99 |
+| this crate, baseline, 4:2:0 | 1.09 | 3.43 | 6.68 |
+| this crate, progressive without trellis or search, 4:2:0 | 0.69 | 2.19 | 4.21 |
+| this crate, progressive without trellis or search, 4:4:4 | 0.88 | 2.86 | 5.70 |
+| this crate, the same, adaptive, 4:2:0 | 0.75 | 2.40 | 4.94 |
+| this crate, baseline without trellis, 4:2:0 | 0.31 | 1.03 | 2.06 |
+| this crate, the same, adaptive, 4:2:0 | 0.40 | 1.36 | 2.95 |
+| this crate, standard tables without trellis, 4:2:0 | 0.22 | 0.77 | 1.68 |
+| this crate, standard tables without trellis, 4:4:4 | 0.30 | 1.11 | 2.40 |
+| mozjpeg, defaults, 4:2:0 | 7.56 | 25.01 | 46.87 |
+| mozjpeg, defaults, 4:4:4 | 10.63 | 38.42 | 72.72 |
+| mozjpeg, baseline, 4:2:0 | 5.38 | 14.82 | 28.53 |
+| jpegli, progressive, 4:2:0 | 0.72 | 4.03 | 9.29 |
+| jpegli, progressive, 4:4:4 | 2.15 | 5.72 | 13.28 |
+| jpegli, baseline, 4:2:0 | 0.26 | 2.62 | 5.40 |
+| libjpeg-turbo, progressive, 4:2:0 | 1.26 | 4.18 | 8.87 |
+| libjpeg-turbo, standard tables, 4:2:0 | 0.22 | 0.77 | 1.70 |
+| libjpeg-turbo, standard tables, 4:4:4 | 0.34 | 1.24 | 2.72 |
 
 An encode of a 1280x720 picture with the defaults holds 3.3 bytes for each pixel
 in 4:2:0 and 6.4 in 4:4:4, of which 3 and 6 are the coefficients. With the
 standard tables it holds 0.5. `EncodeOptions::memory_estimate` allows for a
 picture of noise, and is twice the first two and 13 times or more the last.
+
+## File size for the time it takes
+
+The same posters 500 pixels wide, and 12 backdrops of 1280x720. The numbers are
+file sizes at equal SSIMULACRA 2, `libjpeg-turbo progressive 4:2:0` being 100, as
+geometric means of the 10 to 12 pictures that reach the value. The last column is
+the time for a backdrop from the table above.
+
+| Encoder | 500 wide, 70 | 500 wide, 80 | 1280x720, 70 | 1280x720, 80 | ms |
+| --- | --: | --: | --: | --: | --: |
+| this crate, defaults, 4:2:0 | 85.7 | 88.6 | 81.1 | 84.6 | 11.27 |
+| this crate, defaults, 4:4:4 | 87.1 | 86.7 | 85.6 | 83.1 | 14.80 |
+| this crate, without the scan search, 4:2:0 | 86.9 | 89.3 | 82.6 | 85.4 | 8.99 |
+| this crate, baseline, 4:2:0 | 88.0 | 91.8 | 83.0 | 86.9 | 6.68 |
+| this crate, progressive without trellis or search, 4:2:0 | 89.2 | 90.5 | 85.6 | 86.9 | 4.21 |
+| this crate, progressive without trellis or search, 4:4:4 | 91.9 | 90.4 | 92.0 | 87.4 | 5.70 |
+| this crate, the same, adaptive, 4:2:0 | 92.8 | 95.6 | 87.3 | 91.8 | 4.94 |
+| this crate, baseline without trellis, 4:2:0 | 91.2 | 94.2 | 86.8 | 89.1 | 2.06 |
+| this crate, the same, adaptive, 4:2:0 | 94.6 | 98.6 | 88.0 | 93.7 | 2.95 |
+| this crate, standard tables without trellis, 4:2:0 | 94.0 | 97.6 | 91.4 | 92.3 | 1.68 |
+| this crate, standard tables without trellis, 4:4:4 | 98.7 | 99.6 | 103.9 | 95.0 | 2.40 |
+| mozjpeg, defaults, 4:2:0 | 89.8 | 95.4 | 86.1 | 92.6 | 46.87 |
+| mozjpeg, defaults, 4:4:4 | 101.2 | 105.4 | 102.1 | 102.3 | 72.72 |
+| jpegli, progressive, 4:2:0 | 91.8 | 94.7 | 85.9 | 91.1 | 9.29 |
+| jpegli, progressive, 4:4:4 | 93.2 | 92.6 | 89.5 | 89.4 | 13.28 |
+| libjpeg-turbo, progressive, 4:2:0 | 100.0 | 100.0 | 100.0 | 100.0 | 8.87 |

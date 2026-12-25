@@ -16,9 +16,9 @@ every architecture included. "Blocks" are `unsafe {` and "functions" are
 | Choice of a kernel (`idct.rs`, `upsampler.rs`) | 21 | 1 |
 | Adaptive quantization (`encode/adaptive.rs`) | 3 | 0 |
 | Entropy decoding (`bitstream.rs`, `mcu.rs`, `mcu_prog.rs`) | 8 | 0 |
-| Encoder kernels (`encode/kernels/{neon,x86}.rs`, `encode/masks.rs`) | 11 | 0 |
-| Choice of an encoder kernel (`encode/{fdct,masks,picture,samples,trellis}.rs`) | 11 | 0 |
-| **All** | **130** | **78** |
+| Encoder kernels (`encode/kernels/{neon,x86}.rs`, `encode/masks.rs`) | 20 | 0 |
+| Choice of an encoder kernel (`encode/{fdct,masks,picture,quant,samples,trellis}.rs`) | 16 | 0 |
+| **All** | **144** | **78** |
 
 ## What kinds, and what checks each
 
@@ -35,7 +35,9 @@ which every such CPU has.
 
 **Vector kernels of the encoder.** Those with NEON and SSE2 run on every CPU of
 their architectures, those with AVX2 after asking the CPU. Loads and stores go
-through pointers of arrays or of slices whose length has just been checked. The
+through pointers of arrays or of slices whose length has just been checked; the
+transform reads the eight rows of a block from the samples of a row of blocks,
+whose length is checked for the last of them. The
 trellis, the entropy coder and the walk over the blocks have no intrinsics for
 AVX2 but are compiled a second time with it and with BMI, which needs the same
 question.
@@ -52,6 +54,13 @@ needs a CPU that has AVX2. They hold no intrinsics and no pointers.
 
 - `Kernels::best` asks the CPU before it hands them out.
 - A test gives both versions the same rows and compares every bit.
+
+**An empty line of assembly.** `encode/kernels/neon.rs` passes two registers of
+constants through an `asm!` with no instructions, so that the compiler keeps
+them in those two instead of making one for each constant.
+
+- It says that it touches no memory, stack or flags, and there is nothing in it
+  that could.
 
 **Direct reads of the input.** `bitstream.rs` takes the bytes of the input that
 are in memory as a slice, by its pointer and length, while the reader is not
