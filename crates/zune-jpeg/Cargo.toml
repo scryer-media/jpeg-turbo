@@ -30,7 +30,3 @@ default = ["x86", "neon", "std"]
 
 [dependencies]
 zune-core = { path = "../zune-core", version = "0.5.1" }
-
-
-[dev-dependencies]
-zune-ppm = { path = "../zune-ppm" }

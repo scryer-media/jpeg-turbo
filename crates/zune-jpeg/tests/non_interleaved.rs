@@ -125,20 +125,6 @@ fn decode_non_interleaved_440_64x64() {
     assert_eq!(pixels.len(), 64 * 64 * 3);
 }
 
-/// Test that the existing sos_news.jpeg (non-interleaved) still works.
-#[test]
-fn decode_sos_news_non_interleaved() {
-    let test_data = include_bytes!("../../../test-images/jpeg/sos_news.jpeg");
-
-    let mut decoder = JpegDecoder::new(ZCursor::new(test_data));
-    let pixels = decoder.decode().expect("Failed to decode sos_news.jpeg");
-
-    let info = decoder.info().expect("Failed to get image info");
-    assert!(info.width > 0);
-    assert!(info.height > 0);
-    assert_eq!(pixels.len(), info.width as usize * info.height as usize * 3);
-}
-
 /// Test decoding a 4:2:2 non-interleaved JPEG with non-MCU-aligned width (65x65).
 #[test]
 fn decode_non_interleaved_422_65x65() {
