@@ -10,8 +10,9 @@ use std::{
 };
 
 use jpeg_turbo::{
-    Effort, EncodeError, EncodeInput, EncodeOptions, InputPlane, InputPlanes, Layout, MetadataKind,
-    RowEncoder, Scans, encode_gray8, encode_rgb8, encode_rgba8, encode_ycbcr8_planes,
+    CodedRows, DecodeError, DecodeLimits, Effort, EncodeError, EncodeInput, EncodeOptions,
+    InputPlane, Layout, MetadataKind, PlanarFormat, PlanarImage, RowEncoder, Scans, Still,
+    encode_gray8, encode_planes, encode_rgb8, encode_rgba8, read,
 };
 
 /// The system's allocator, and how much of it is in use.
@@ -196,10 +197,11 @@ fn rows_are_not_kept_for_a_file_that_is_written_at_once() {
 }
 
 /// The ways a picture can come in, planes in each subsampling.
-const INPUTS: [EncodeInput; 6] = [
+const INPUTS: [EncodeInput; 7] = [
     EncodeInput::Rgb8,
     EncodeInput::Rgba8,
     EncodeInput::Gray8,
+    EncodeInput::Planes(Layout::I400),
     EncodeInput::Planes(Layout::I420),
     EncodeInput::Planes(Layout::I422),
     EncodeInput::Planes(Layout::I444),
@@ -217,9 +219,11 @@ fn encode(
         EncodeInput::Rgb8 => encode_rgb8(&samples[..size * 3], w, h, options),
         EncodeInput::Rgba8 => encode_rgba8(&samples[..size * 4], w, h, options),
         EncodeInput::Gray8 => encode_gray8(&samples[..size], w, h, options),
-        EncodeInput::Planes(subsampling) => {
+        EncodeInput::Planes(layout) => {
             let plane = InputPlane::new(samples, w as usize);
-            encode_ycbcr8_planes(&InputPlanes::new(subsampling, [plane; 3]), w, h, options)
+            let planes = [plane; 3];
+            let count = if layout == Layout::I400 { 1 } else { 3 };
+            encode_planes(&PlanarImage::new(w, h, layout, &planes[..count]), options)
         }
         other => panic!("{other:?} is not measured"),
     }
@@ -280,13 +284,16 @@ fn an_encode_over_the_limit_is_refused_before_it_takes_memory() {
             assert_eq!(file, Err(refused));
             assert!(taken <= REFUSED, "{input:?}: took {taken}");
 
-            let rows = match input {
-                EncodeInput::Rgb8 => RowEncoder::rgb8,
-                EncodeInput::Rgba8 => RowEncoder::rgba8,
-                EncodeInput::Gray8 => RowEncoder::gray8,
-                _ => continue,
+            let rows = || match input {
+                EncodeInput::Rgb8 => RowEncoder::rgb8(w, h, &too_little).err(),
+                EncodeInput::Rgba8 => RowEncoder::rgba8(w, h, &too_little).err(),
+                EncodeInput::Gray8 => RowEncoder::gray8(w, h, &too_little).err(),
+                EncodeInput::Planes(layout) => {
+                    RowEncoder::planes(&PlanarFormat::new(w, h, layout), &too_little).err()
+                }
+                other => panic!("{other:?} is not measured"),
             };
-            let (encoder, taken) = most(|| rows(w, h, &too_little).err());
+            let (encoder, taken) = most(rows);
             assert_eq!(encoder, Some(refused));
             assert!(taken <= REFUSED, "rows of {input:?}: took {taken}");
         }
@@ -316,4 +323,78 @@ fn there_is_no_estimate_for_what_cannot_be_encoded() {
             ..
         })
     ));
+}
+
+fn format_of(still: &Still<'_>) -> PlanarFormat {
+    PlanarFormat::new(still.width(), still.height(), still.layout())
+}
+
+/// Encodes `still` again from its planes, a few rows at a time.
+fn again(still: &Still<'_>, options: &EncodeOptions<'_>) -> Vec<u8> {
+    let mut encoder = RowEncoder::planes(&format_of(still), options).unwrap();
+    still
+        .decode_coded_rows(|rows| {
+            encoder.push_plane_rows(rows.planes()).unwrap();
+            Ok::<_, DecodeError>(())
+        })
+        .unwrap();
+    encoder.finish().unwrap()
+}
+
+/// Neither the pixels nor the planes of the picture are ever there as a whole.
+#[test]
+fn a_file_encoded_again_by_rows_takes_a_band_and_what_the_encoder_keeps() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let (w, h) = (1024, 1536);
+    let pixels = &pictures(w, h)[0];
+    for layout in [Layout::I420, Layout::I422, Layout::I444] {
+        let options = EncodeOptions::new(80).with_subsampling(layout);
+        for progressive in [false, true] {
+            let first = options.with_effort(Effort::Fastest);
+            let first = encode_rgb8(pixels, w, h, &first.with_progressive(progressive)).unwrap();
+            let still = read(&first, DecodeLimits::default()).unwrap();
+            let (_, decoder) = most(|| {
+                let nothing = |_: &CodedRows<'_>| Ok::<_, DecodeError>(());
+                still.decode_coded_rows(nothing).unwrap();
+            });
+            let mut planes: Vec<(usize, Vec<u8>)> = vec![(0, Vec::new()); 3];
+            still
+                .decode_coded_rows(|rows| {
+                    for ((width, samples), plane) in planes.iter_mut().zip(rows.planes()) {
+                        *width = plane.width() as usize;
+                        for y in plane.rows() {
+                            samples.extend_from_slice(plane.row(y).unwrap());
+                        }
+                    }
+                    Ok::<_, DecodeError>(())
+                })
+                .unwrap();
+            let whole: usize = planes.iter().map(|(_, samples)| samples.len()).sum();
+            let planes = [0, 1, 2].map(|at| InputPlane::new(&planes[at].1, planes[at].0));
+            let image = PlanarImage::new(w, h, layout, &planes);
+
+            for effort in [Effort::Best, Effort::Fastest] {
+                let context = format!("{layout:?}, progressive: {progressive}, {effort:?}");
+                let options = options.with_effort(effort);
+                let (expected, encoder) = most(|| encode_planes(&image, &options).unwrap());
+                let (file, taken) = most(|| again(&still, &options));
+                assert!(file == expected, "{context}");
+                assert!(
+                    taken <= decoder + encoder,
+                    "{context}: took {taken}, the decoder alone {decoder} and the encoder {encoder}"
+                );
+                let estimate = options.memory_estimate(w, h, EncodeInput::Planes(layout));
+                assert!(encoder <= estimate.unwrap(), "{context}: {encoder}");
+                // One band of all planes, and the tables of the decoder. In a
+                // progressive file there is more for each scan.
+                if !progressive {
+                    let band = 16 * whole / h as usize;
+                    assert!(decoder <= 6 * band as u64 + 65_536, "{context}: {decoder}");
+                    if effort == Effort::Fastest {
+                        assert!(taken < whole as u64 / 4, "{context}: {taken} of {whole}");
+                    }
+                }
+            }
+        }
+    }
 }

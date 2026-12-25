@@ -8,7 +8,7 @@
 use std::{iter::repeat, ops::Range};
 
 use super::{
-    Block, EncodeError, EncodeOptions, QuantTables, Scans, Subsampling,
+    Block, EncodeError, EncodeInput, EncodeOptions, QuantTables, Scans, Subsampling,
     adaptive::Field,
     bits::{AC, Counter, DC, Sink, TABLES, Writer},
     deringing,
@@ -39,6 +39,16 @@ pub(super) enum Pixels {
 }
 
 impl Pixels {
+    /// Those of `input`, or `None` when it is planes.
+    pub(super) const fn of(input: EncodeInput) -> Option<Self> {
+        match input {
+            EncodeInput::Rgb8 => Some(Self::Rgb),
+            EncodeInput::Rgba8 => Some(Self::Rgba),
+            EncodeInput::Gray8 => Some(Self::Gray),
+            EncodeInput::Planes(_) => None,
+        }
+    }
+
     pub(super) const fn bytes(self) -> usize {
         match self {
             Self::Rgb => 3,
@@ -894,11 +904,23 @@ impl<'a> Picture<'a> {
         }
     }
 
-    /// Takes all planes at once: `row` gives the row of a plane.
-    pub(super) fn push_planes<'p>(&mut self, row: impl Fn(usize, usize) -> &'p [u8]) {
+    /// The width and the height.
+    pub(super) const fn size(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
+    /// The subsampling, or `None` when the picture is grey.
+    pub(super) fn subsampling(&self) -> Option<Subsampling> {
+        (self.components.len() > 1).then_some(self.subsampling)
+    }
+
+    /// Takes the next rows of all planes, up to row `end` of the picture: `row`
+    /// gives the row of a plane. A row of chroma belongs to as many rows of the
+    /// picture as there are, so `end` is a multiple of them or the last row.
+    pub(super) fn push_planes<'p>(&mut self, end: usize, row: impl Fn(usize, usize) -> &'p [u8]) {
         let (_, vertical) = self.subsampling.factors();
-        while self.rows < self.height {
-            let rows = vertical.min(self.height - self.rows);
+        while self.rows < end {
+            let rows = vertical.min(end - self.rows);
             for y in self.rows..self.rows + rows {
                 self.push_plane_row(0, row(0, y));
             }

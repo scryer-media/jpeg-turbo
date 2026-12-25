@@ -264,6 +264,14 @@ impl<'a> Still<'a> {
         self.mode.scale.of_side(self.height())
     }
 
+    /// The sizes that [`Self::decode_coded_rows`] gives the planes beside each
+    /// other: [`Self::layout`], or after [`Self::with_scale`] what
+    /// [`CodedRows::layout`] has.
+    #[must_use]
+    pub fn scaled_layout(&self) -> Layout {
+        self.source.mcu(self.mode.scale).1
+    }
+
     /// The bytes of the picture as RGBA8: [`Self::scaled_width`] times
     /// [`Self::scaled_height`] times 4.
     #[must_use]

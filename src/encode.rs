@@ -37,6 +37,7 @@ mod masks;
 mod memory;
 mod parallel;
 mod picture;
+mod planar;
 mod quant;
 mod rows;
 mod samples;
@@ -48,12 +49,10 @@ mod trellis;
 use self::picture::{Picture, Pixels};
 pub use self::{
     error::{EncodeError, MetadataKind},
+    planar::{InputPlane, PlanarFormat, PlanarImage},
     rows::RowEncoder,
 };
-use crate::{Channel, Layout};
-
-/// The planes of [`InputPlanes`], in their order.
-const CHANNELS: [Channel; 3] = [Channel::Luma, Channel::Cb, Channel::Cr];
+use crate::Layout;
 
 /// The coefficients of a block, in zigzag order.
 type Block = [i16; 64];
@@ -131,16 +130,21 @@ pub enum EncodeInput {
     Rgba8,
     /// Grey: [`encode_gray8`] and [`RowEncoder::gray8`].
     Gray8,
-    /// Planes of this layout: [`encode_ycbcr8_planes`].
+    /// Planes of this layout: [`encode_planes`] and [`RowEncoder::planes`].
     Planes(Layout),
 }
 
 impl EncodeInput {
+    /// The bytes of a pixel, and 0 for planes.
+    fn pixel_bytes(self) -> usize {
+        Pixels::of(self).map_or(0, Pixels::bytes)
+    }
+
     /// The subsampling of the file, or `None` for one in grey.
     fn subsampling(self, options: &EncodeOptions<'_>) -> Result<Option<Subsampling>, EncodeError> {
         match self {
             Self::Rgb8 | Self::Rgba8 => options.chosen_subsampling().map(Some),
-            Self::Gray8 => Ok(None),
+            Self::Gray8 | Self::Planes(Layout::I400) => Ok(None),
             Self::Planes(layout) => Subsampling::of(layout).map(Some),
         }
     }
@@ -509,7 +513,7 @@ pub fn encode_rgb8(
     height: u32,
     options: &EncodeOptions<'_>,
 ) -> Result<Vec<u8>, EncodeError> {
-    encode(pixels, width, height, options, Pixels::Rgb)
+    encode(pixels, width, height, options, EncodeInput::Rgb8)
 }
 
 /// Encodes red, green, blue and alpha, row by row. A JPEG file has no alpha: it
@@ -520,7 +524,7 @@ pub fn encode_rgba8(
     height: u32,
     options: &EncodeOptions<'_>,
 ) -> Result<Vec<u8>, EncodeError> {
-    encode(pixels, width, height, options, Pixels::Rgba)
+    encode(pixels, width, height, options, EncodeInput::Rgba8)
 }
 
 /// Encodes grey, row by row, as a file with one component.
@@ -530,7 +534,7 @@ pub fn encode_gray8(
     height: u32,
     options: &EncodeOptions<'_>,
 ) -> Result<Vec<u8>, EncodeError> {
-    encode(pixels, width, height, options, Pixels::Gray)
+    encode(pixels, width, height, options, EncodeInput::Gray8)
 }
 
 fn encode(
@@ -538,12 +542,12 @@ fn encode(
     width: u32,
     height: u32,
     options: &EncodeOptions<'_>,
-    kind: Pixels,
+    input: EncodeInput,
 ) -> Result<Vec<u8>, EncodeError> {
     options.check(width, height)?;
     let expected = (width as usize)
         .checked_mul(height as usize)
-        .and_then(|count| count.checked_mul(kind.bytes()))
+        .and_then(|count| count.checked_mul(input.pixel_bytes()))
         .ok_or(EncodeError::OutOfMemory)?;
     if pixels.len() != expected {
         return Err(EncodeError::BufferLength {
@@ -551,86 +555,40 @@ fn encode(
             actual: pixels.len(),
         });
     }
-    let mut encoder = RowEncoder::new(width, height, options, kind)?;
+    let mut encoder = RowEncoder::new(width, height, options, input)?;
     encoder.push_rows(pixels)?;
     encoder.finish()
 }
 
-/// Samples of one component, row by row.
-#[derive(Clone, Copy, Debug)]
-pub struct InputPlane<'a> {
-    samples: &'a [u8],
-    stride: usize,
-}
-
-impl<'a> InputPlane<'a> {
-    /// Rows that begin `stride` samples apart. The last one may end with its
-    /// last sample.
-    #[must_use]
-    pub const fn new(samples: &'a [u8], stride: usize) -> Self {
-        Self { samples, stride }
-    }
-}
-
-/// A picture as JPEG has it: full-range BT.601 luma, blue chroma and red
-/// chroma, each in a plane.
-#[derive(Clone, Copy, Debug)]
-pub struct InputPlanes<'a> {
-    layout: Layout,
-    planes: [InputPlane<'a>; 3],
-}
-
-impl<'a> InputPlanes<'a> {
-    /// The planes in the order Y, Cb, Cr. Where the chroma planes have half the
-    /// width or the height of the picture, half of an odd number is rounded up.
-    #[must_use]
-    pub const fn new(layout: Layout, planes: [InputPlane<'a>; 3]) -> Self {
-        Self { layout, planes }
-    }
-}
-
-/// Encodes planes as they are, without converting or scaling them. The planes
-/// decide the layout, which is 4:4:4, 4:2:2 or 4:2:0, and [`EncodeOptions::with_subsampling`] does
-/// nothing.
-pub fn encode_ycbcr8_planes(
-    planes: &InputPlanes<'_>,
-    width: u32,
-    height: u32,
+/// Encodes planes as they are, without converting or scaling them, as a file
+/// with their layout. [`EncodeOptions::with_subsampling`] does nothing.
+///
+/// [`RowEncoder::planes`] takes them a few rows at a time.
+///
+/// ```
+/// use jpeg_turbo::{EncodeOptions, InputPlane, Layout, PlanarImage, encode_planes};
+///
+/// // 4:2:0, each plane without a gap between its rows.
+/// let luma = vec![90; 64 * 48];
+/// let chroma = vec![128; 32 * 24];
+/// let planes = [
+///     InputPlane::new(&luma, 64),
+///     InputPlane::new(&chroma, 32),
+///     InputPlane::new(&chroma, 32),
+/// ];
+/// let image = PlanarImage::new(64, 48, Layout::I420, &planes);
+/// let file = encode_planes(&image, &EncodeOptions::new(80))?;
+/// # Ok::<(), jpeg_turbo::EncodeError>(())
+/// ```
+pub fn encode_planes(
+    image: &PlanarImage<'_>,
     options: &EncodeOptions<'_>,
 ) -> Result<Vec<u8>, EncodeError> {
-    let (w, h) = options.check(width, height)?;
-    let (across, down) = Subsampling::of(planes.layout)?.factors();
-    for (channel, plane) in CHANNELS.into_iter().zip(&planes.planes) {
-        let (across, down) = match channel {
-            Channel::Luma => (1, 1),
-            _ => (across, down),
-        };
-        let width = usize::from(w).div_ceil(across);
-        let height = usize::from(h).div_ceil(down);
-        if plane.stride < width {
-            return Err(EncodeError::PlaneStride {
-                plane: channel,
-                width,
-                stride: plane.stride,
-            });
-        }
-        let expected = plane
-            .stride
-            .checked_mul(height - 1)
-            .and_then(|before| before.checked_add(width))
-            .ok_or(EncodeError::OutOfMemory)?;
-        if plane.samples.len() < expected {
-            return Err(EncodeError::PlaneLength {
-                plane: channel,
-                expected,
-                actual: plane.samples.len(),
-            });
-        }
-    }
-    let mut picture = options.picture(width, height, EncodeInput::Planes(planes.layout))?;
-    picture.push_planes(|plane, row| {
-        let InputPlane { samples, stride } = planes.planes[plane];
-        &samples[row * stride..]
-    });
+    let format = image.format();
+    let (width, height, input) = (format.width(), format.height(), format.input());
+    options.check(width, height)?;
+    image.check(input.subsampling(options)?)?;
+    let mut picture = options.picture(width, height, input)?;
+    image.push_to(&mut picture);
     Ok(picture.finish())
 }

@@ -55,8 +55,9 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! [`encode_rgba8`], [`encode_gray8`] and [`encode_ycbcr8_planes`] take other
-//! input, and [`RowEncoder`] takes the rows as they come. [`EncodeOptions`] sets
+//! [`encode_rgba8`], [`encode_gray8`] and [`encode_planes`] take other
+//! input, and [`RowEncoder`] takes the rows as they come, those of
+//! [`Still::decode_coded_rows`] among them. [`EncodeOptions`] sets
 //! the quality, how much work goes into a small file ([`Effort`]), the
 //! chroma subsampling and the metadata. [`EncodeOptions::memory_estimate`] gives
 //! the most memory an encode may take, and [`EncodeOptions::with_max_memory`]
@@ -115,8 +116,9 @@ pub use decoder::{
     RawImcuRowStatus, ScanlineDecodeSession, ScanlineReadStatus, ScanlineStatus,
 };
 pub use encode::{
-    Effort, EncodeError, EncodeInput, EncodeOptions, InputPlane, InputPlanes, MetadataKind,
-    QuantTables, RowEncoder, Scans, encode_gray8, encode_rgb8, encode_rgba8, encode_ycbcr8_planes,
+    Effort, EncodeError, EncodeInput, EncodeOptions, InputPlane, MetadataKind, PlanarFormat,
+    PlanarImage, QuantTables, RowEncoder, Scans, encode_gray8, encode_planes, encode_rgb8,
+    encode_rgba8,
 };
 pub use errors::{DecodeErrors, UnsupportedSchemes};
 pub use marker::Marker;

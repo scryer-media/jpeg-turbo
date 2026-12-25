@@ -87,8 +87,8 @@ From the later work of zune-image:
 
 Encoding, which `zune-jpeg` does not do:
 
-- `encode_rgb8`, `encode_rgba8`, `encode_gray8` and `encode_ycbcr8_planes` write
-  a JPEG file, and `RowEncoder` writes one from rows as they come.
+- `encode_rgb8`, `encode_rgba8`, `encode_gray8` and `encode_planes` write a JPEG
+  file, and `RowEncoder` writes one from rows as they come.
 - Parts of it are ported from libjpeg-turbo and mozjpeg, under the IJG licence,
   and from jpegli, under the 3-clause BSD licence. `COPYRIGHT.md` names the
   files.
@@ -144,6 +144,10 @@ The first version of the fork.
   of annex K can be chosen.
 - Quantizes adaptively, as jpegli does, when the trellis is off and
   `with_adaptive_quantization` is set.
+- `encode_planes` encodes a `PlanarImage`, whose planes go into the file as they
+  are, in 4:2:0, 4:2:2, 4:4:4 or luma alone. `RowEncoder::planes` takes them a few
+  rows at a time, as `Still::decode_coded_rows` hands them out, and
+  `Still::scaled_layout` is their layout at a reduced size.
 - Writes ICC profiles, Exif, XMP and restart markers.
 - `EncodeOptions::with_threads` divides the choice of the levels and the coding
   of the scans among as many threads as it is given. The file is the same for

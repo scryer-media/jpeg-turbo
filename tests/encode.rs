@@ -2,8 +2,9 @@
 
 use jpeg_turbo::{
     Channel, ColorSpace, DecoderOptions, Effort, EncodeError, EncodeInput, EncodeOptions,
-    InputPlane, InputPlanes, JpegDecoder, Layout, MetadataKind, QuantTables, RowEncoder, Scans,
-    ZCursor, encode_gray8, encode_rgb8, encode_rgba8, encode_ycbcr8_planes,
+    InputPlane, JpegDecoder, Layout, MetadataKind, PlanarFormat, PlanarImage, PlaneRows,
+    QuantTables, RowEncoder, Scans, ZCursor, encode_gray8, encode_planes, encode_rgb8,
+    encode_rgba8,
 };
 
 const SUBSAMPLINGS: [Layout; 3] = [Layout::I444, Layout::I422, Layout::I420];
@@ -209,8 +210,8 @@ fn every_mode_size_and_input_is_read_back() {
                     let input = own
                         .each_ref()
                         .map(|(samples, width, _)| InputPlane::new(samples, width + 3));
-                    let input = InputPlanes::new(subsampling, input);
-                    let file = encode_ycbcr8_planes(&input, w, h, &options).unwrap();
+                    let input = PlanarImage::new(w, h, subsampling, &input);
+                    let file = encode_planes(&input, &options).unwrap();
                     let (found_w, found_h, found) = decode_as(&file, ColorSpace::YCbCr);
                     assert_eq!((found_w, found_h), (width, height), "{context}");
                     let expected: Vec<u8> = own[0]
@@ -602,13 +603,29 @@ fn wrong_input_is_an_error() {
 
     let samples = [0; 16];
     let plane = |length, stride| InputPlane::new(&samples[..length], stride);
-    let encode = |planes| {
-        let planes = InputPlanes::new(Layout::I420, planes);
-        encode_ycbcr8_planes(&planes, 3, 3, &options).err()
+    let encode_as = |layout, planes: &[InputPlane<'_>]| {
+        encode_planes(&PlanarImage::new(3, 3, layout, planes), &options).err()
     };
+    let encode = |planes: [InputPlane<'_>; 3]| encode_as(Layout::I420, &planes);
     let chroma = plane(4, 2);
     assert_eq!(encode([plane(9, 3), chroma, chroma]), None);
     assert_eq!(encode([plane(11, 4), chroma, chroma]), None);
+    assert_eq!(encode_as(Layout::I400, &[plane(9, 3)]), None);
+    for (layout, expected, planes) in [
+        (Layout::I400, 1, &[plane(9, 3); 3][..]),
+        (Layout::I420, 3, &[plane(9, 3)]),
+        (Layout::I444, 3, &[]),
+    ] {
+        let actual = planes.len();
+        let expected = Some(EncodeError::PlaneCount { expected, actual });
+        assert_eq!(encode_as(layout, planes), expected);
+    }
+    for layout in [Layout::I440, Layout::I411, Layout::Other] {
+        let expected = Some(EncodeError::Layout(layout));
+        assert_eq!(encode_as(layout, &[plane(9, 3); 3]), expected);
+        let format = PlanarFormat::new(3, 3, layout);
+        assert_eq!(RowEncoder::planes(&format, &options).err(), expected);
+    }
     assert_eq!(
         encode([plane(9, 3), plane(4, 1), chroma]),
         Some(EncodeError::PlaneStride {
@@ -623,6 +640,146 @@ fn wrong_input_is_an_error() {
             plane: Channel::Cr,
             expected: 4,
             actual: 3
+        })
+    );
+}
+
+#[test]
+fn wrong_rows_of_planes_are_an_error_and_not_taken() {
+    use Channel::{Cb, Cr, Luma, Red};
+
+    let options = EncodeOptions::new(80);
+    let samples = [90; 64];
+    let rows = |channel, width, rows| PlaneRows::new(channel, width, rows, 8, &samples);
+    // 5 by 7 pixels in 4:2:0.
+    let first = [rows(Luma, 5, 0..4), rows(Cb, 3, 0..2), rows(Cr, 3, 0..2)];
+    let last = [rows(Luma, 5, 4..7), rows(Cb, 3, 2..4), rows(Cr, 3, 2..4)];
+    let nothing = [rows(Luma, 5, 7..7), rows(Cb, 3, 4..4), rows(Cr, 3, 4..4)];
+
+    let format = PlanarFormat::new(5, 7, Layout::I420);
+    let mut encoder = RowEncoder::planes(&format, &options).unwrap();
+    let [luma, cb, cr] = first.clone();
+    let short = PlaneRows::new(Cr, 3, 0..2, 8, &samples[..10]);
+    let narrow = PlaneRows::new(Cb, 3, 0..2, 2, &samples);
+    let far = PlaneRows::new(Cb, 3, 0..2, usize::MAX, &samples);
+    let start = |plane, expected, actual| EncodeError::PlaneStart {
+        plane,
+        expected,
+        actual,
+    };
+    let count = |plane, expected, actual| EncodeError::PlaneRowCount {
+        plane,
+        expected,
+        actual,
+    };
+    let wrong: [(&[PlaneRows<'_>], EncodeError); 13] = [
+        (
+            &[],
+            EncodeError::PlaneCount {
+                expected: 3,
+                actual: 0,
+            },
+        ),
+        (
+            std::slice::from_ref(&luma),
+            EncodeError::PlaneCount {
+                expected: 3,
+                actual: 1,
+            },
+        ),
+        (
+            &[rows(Red, 5, 0..4), cb.clone(), cr.clone()],
+            EncodeError::PlaneChannel {
+                expected: Luma,
+                actual: Red,
+            },
+        ),
+        (
+            &[luma.clone(), cr.clone(), cb.clone()],
+            EncodeError::PlaneChannel {
+                expected: Cb,
+                actual: Cr,
+            },
+        ),
+        (
+            &[luma.clone(), rows(Cb, 2, 0..2), cr.clone()],
+            EncodeError::PlaneWidth {
+                plane: Cb,
+                expected: 3,
+                actual: 2,
+            },
+        ),
+        (&last, start(Luma, 0, 4)),
+        (
+            &[luma.clone(), cb.clone(), rows(Cr, 3, 1..3)],
+            start(Cr, 0, 1),
+        ),
+        (
+            &[rows(Luma, 5, 0..3), cb.clone(), cr.clone()],
+            count(Luma, 4, 3),
+        ),
+        (
+            &[luma.clone(), cb.clone(), rows(Cr, 3, 0..1)],
+            count(Cr, 2, 1),
+        ),
+        (
+            &[rows(Luma, 5, 0..8), rows(Cb, 3, 0..4), rows(Cr, 3, 0..4)],
+            EncodeError::RowCount {
+                expected: 7,
+                actual: 8,
+            },
+        ),
+        (
+            &[luma.clone(), narrow, cr.clone()],
+            EncodeError::PlaneStride {
+                plane: Cb,
+                width: 3,
+                stride: 2,
+            },
+        ),
+        (
+            &[luma.clone(), cb.clone(), short],
+            EncodeError::PlaneLength {
+                plane: Cr,
+                expected: 11,
+                actual: 10,
+            },
+        ),
+        (
+            &[luma.clone(), far, cr],
+            EncodeError::PlaneLength {
+                plane: Cb,
+                expected: usize::MAX,
+                actual: 64,
+            },
+        ),
+    ];
+    for (planes, expected) in &wrong {
+        assert_eq!(encoder.push_plane_rows(planes), Err(*expected));
+    }
+    let planes = EncodeInput::Planes(Layout::I420);
+    assert_eq!(encoder.push_rows(&[]), Err(EncodeError::Input(planes)));
+    assert_eq!(encoder.push_plane_rows(&first), Ok(()));
+    assert_eq!(encoder.push_plane_rows(&first), Err(start(Luma, 4, 0)));
+    assert_eq!(encoder.push_plane_rows(&last), Ok(()));
+    assert_eq!(encoder.push_plane_rows(&nothing), Ok(()));
+    let file = encoder.finish().unwrap();
+    let plane = |width| InputPlane::new(&samples, width);
+    let planes = [plane(5), plane(3), plane(3)];
+    let whole = PlanarImage::new(5, 7, Layout::I420, &planes);
+    assert!(file == encode_planes(&whole, &options).unwrap());
+
+    let mut encoder = RowEncoder::gray8(5, 7, &options).unwrap();
+    assert_eq!(
+        encoder.push_plane_rows(&first[..1]),
+        Err(EncodeError::Input(EncodeInput::Gray8))
+    );
+    let encoder = RowEncoder::planes(&format, &options).unwrap();
+    assert_eq!(
+        encoder.finish().err(),
+        Some(EncodeError::RowCount {
+            expected: 7,
+            actual: 0
         })
     );
 }

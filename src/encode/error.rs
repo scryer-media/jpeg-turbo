@@ -2,6 +2,7 @@
 
 use std::{error::Error, fmt};
 
+use super::EncodeInput;
 use crate::{Channel, Layout};
 
 /// A kind of metadata that a file can hold, for [`EncodeError::MetadataLength`].
@@ -30,8 +31,8 @@ pub enum EncodeError {
     },
     /// The quality is not from 1 to 100.
     Quality(u8),
-    /// The encoder does not write this layout for a picture in colour, only
-    /// 4:4:4, 4:2:2 and 4:2:0.
+    /// The encoder does not write this layout: only 4:4:4, 4:2:2 and 4:2:0, and
+    /// planes with luma alone.
     Layout(Layout),
     /// The buffer of the pixels has the wrong size.
     BufferLength {
@@ -40,6 +41,9 @@ pub enum EncodeError {
         /// The bytes the buffer holds.
         actual: usize,
     },
+    /// A [`RowEncoder`](crate::RowEncoder) for this input was pushed rows of
+    /// pixels when it takes planes, or planes when it takes pixels.
+    Input(EncodeInput),
     /// What was pushed to a [`RowEncoder`](crate::RowEncoder) is not whole rows.
     RowLength {
         /// The bytes of one row.
@@ -55,6 +59,48 @@ pub enum EncodeError {
         /// The rows there would have been after the push, or those that had
         /// come when it was finished.
         actual: u64,
+    },
+    /// There are more or fewer planes than the layout has.
+    PlaneCount {
+        /// The planes of the layout.
+        expected: usize,
+        /// The planes given.
+        actual: usize,
+    },
+    /// A plane is not the one that comes at its place.
+    PlaneChannel {
+        /// The plane that the layout has there.
+        expected: Channel,
+        /// The plane given.
+        actual: Channel,
+    },
+    /// The rows of a plane have the wrong width.
+    PlaneWidth {
+        /// The plane.
+        plane: Channel,
+        /// The samples in a row of the plane.
+        expected: u32,
+        /// The width given.
+        actual: u32,
+    },
+    /// The rows of a plane do not go on where those before them ended.
+    PlaneStart {
+        /// The plane.
+        plane: Channel,
+        /// The row of the plane that is next.
+        expected: u32,
+        /// The first row given.
+        actual: u32,
+    },
+    /// The rows of a plane are not as many as belong to those of the others, or
+    /// end inside a row of chroma.
+    PlaneRowCount {
+        /// The plane.
+        plane: Channel,
+        /// The rows there should have been.
+        expected: u32,
+        /// The rows given.
+        actual: u32,
     },
     /// The rows of a plane are closer together than they are long.
     PlaneStride {
@@ -115,6 +161,37 @@ impl fmt::Display for EncodeError {
             Self::RowCount { expected, actual } => {
                 write!(f, "the picture has {expected} rows, not {actual}")
             }
+            Self::Input(input) => write!(f, "the encoder takes {input:?} and nothing else"),
+            Self::PlaneCount { expected, actual } => {
+                write!(f, "the picture has {expected} planes, not {actual}")
+            }
+            Self::PlaneChannel { expected, actual } => {
+                write!(f, "the {expected:?} plane comes here, not {actual:?}")
+            }
+            Self::PlaneWidth {
+                plane,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "the {plane:?} plane is {expected} samples wide, not {actual}"
+            ),
+            Self::PlaneStart {
+                plane,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "the next row of the {plane:?} plane is {expected}, not {actual}"
+            ),
+            Self::PlaneRowCount {
+                plane,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "{expected} rows of the {plane:?} plane belong here, not {actual}"
+            ),
             Self::PlaneStride {
                 plane,
                 width,

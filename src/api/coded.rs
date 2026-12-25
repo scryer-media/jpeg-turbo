@@ -129,7 +129,8 @@ impl<'a> CodedRows<'a> {
     }
 }
 
-/// Some rows of one component, of [`CodedRows`].
+/// Some rows of one component, of [`CodedRows`] or for
+/// [`RowEncoder::push_plane_rows`](crate::RowEncoder::push_plane_rows).
 #[derive(Clone, Debug)]
 pub struct PlaneRows<'a> {
     channel: Channel,
@@ -140,6 +141,29 @@ pub struct PlaneRows<'a> {
 }
 
 impl<'a> PlaneRows<'a> {
+    /// Rows to encode: `rows` of a component, counted from its top, of `width`
+    /// samples each. In `samples` the first of them comes first, and `stride` is
+    /// the distance between the starts of two rows; the last one may end with its
+    /// last sample.
+    ///
+    /// Nothing is checked until an encoder takes them.
+    #[must_use]
+    pub const fn new(
+        channel: Channel,
+        width: u32,
+        rows: Range<u32>,
+        stride: usize,
+        samples: &'a [u8],
+    ) -> Self {
+        Self {
+            channel,
+            width,
+            rows,
+            stride,
+            samples,
+        }
+    }
+
     /// The rows as the decoder hands them out.
     pub(super) fn of_decoder(channel: Channel, from: &ComponentRows<'a>) -> Self {
         Self {
@@ -186,14 +210,14 @@ impl<'a> PlaneRows<'a> {
     }
 
     /// The samples of row `y` of the component, [`Self::width`] bytes; `None`
-    /// unless it is in [`Self::rows`].
+    /// unless it is in [`Self::rows`] and all of it is there.
     #[must_use]
     pub fn row(&self, y: u32) -> Option<&'a [u8]> {
         if !self.rows.contains(&y) {
             return None;
         }
-        let start = (y - self.rows.start) as usize * self.stride();
-        self.samples.get(start..start + self.width as usize)
+        let start = ((y - self.rows.start) as usize).checked_mul(self.stride)?;
+        self.samples.get(start..)?.get(..self.width as usize)
     }
 }
 

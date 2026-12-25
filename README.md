@@ -147,7 +147,26 @@ fn save_rows<'a>(
 }
 ```
 
-It does not keep the pixels, but the coefficients: 3 bytes per pixel in 4:2:0, 4
+`encode_planes` and `RowEncoder::planes` take YCbCr planes in 4:2:0, 4:2:2 or
+4:4:4, or luma alone, and encode them as they are. They fit what
+`Still::decode_coded_rows` gives, so a file can be encoded again a few rows at a
+time:
+
+```rust
+use jpeg_turbo::{DecodeLimits, EncodeOptions, PlanarFormat, RowEncoder, read};
+
+fn again(file: &[u8], quality: u8) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let still = read(file, DecodeLimits::default())?;
+    let format = PlanarFormat::new(still.width(), still.height(), still.layout());
+    let mut encoder = RowEncoder::planes(&format, &EncodeOptions::new(quality))?;
+    still.decode_coded_rows(|rows| -> Result<(), Box<dyn std::error::Error>> {
+        Ok(encoder.push_plane_rows(rows.planes())?)
+    })?;
+    Ok(encoder.finish()?)
+}
+```
+
+`RowEncoder` does not keep the samples, but the coefficients: 3 bytes per pixel in 4:2:0, 4
 in 4:2:2 and 6 in 4:4:4. With `Effort::Fastest` it holds a few rows and the file,
 whatever the height. `EncodeOptions::memory_estimate` gives the most an encode may
 take, and `EncodeOptions::with_max_memory` refuses one that may take more, before
