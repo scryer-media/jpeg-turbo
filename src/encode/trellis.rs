@@ -42,8 +42,8 @@
 // place. What mozjpeg leaves off by default is not there: runs of blocks
 // without coefficients, the weight of vertical gradients, new quantization
 // tables and arithmetic coding. Costs are looked up in tables made once, ways
-// that cannot be the best are passed over, and the first of equal ones is still
-// the one taken.
+// that cannot be the best are passed over, for DC as well, and the first of
+// equal ones is still the one taken.
 
 //! For each block the levels are chosen that have the least sum of squared
 //! error, weighted by the quantization table and the block's activity, and
@@ -134,6 +134,8 @@ pub(super) struct Trellis<'a> {
     /// The bits of each difference of DC levels, from the lowest on. A
     /// difference and its opposite take the same.
     dc_bits: [u8; 2 * MAX_DC_DIFFERENCE + DC_LANES],
+    /// How many bits more the dearest of these takes than the cheapest.
+    dc_spread: f32,
     /// The bits of a level by the zeros before it, up to 15, and its category,
     /// less one. Infinite where there is no code.
     ac_bits: [[f32; 10]; 16],
@@ -157,11 +159,13 @@ impl<'a> Trellis<'a> {
         let dc_levels = (2 + 60 / usize::from(quantizer.table[0])) | 1;
         let mut dc_bits = [0; 2 * MAX_DC_DIFFERENCE + DC_LANES];
         let (mut from, mut bits) = (0, 0);
+        let (mut fewest, mut most) = (u8::MAX, 0);
         while from <= MAX_DC_DIFFERENCE {
             let to = ((1 << bits) - 1).min(MAX_DC_DIFFERENCE);
             let all = bits as u8 + dc.length[bits];
             dc_bits[MAX_DC_DIFFERENCE + from..=MAX_DC_DIFFERENCE + to].fill(all);
             dc_bits[MAX_DC_DIFFERENCE - to..=MAX_DC_DIFFERENCE - from].fill(all);
+            (fewest, most) = (all.min(fewest), all.max(most));
             (from, bits) = (to + 1, bits + 1);
         }
         let ac_bits: [[f32; 10]; 16] = std::array::from_fn(|run| {
@@ -179,6 +183,7 @@ impl<'a> Trellis<'a> {
         Self {
             quantizer,
             dc_bits,
+            dc_spread: f32::from(most - fewest),
             ac_bits,
             ac_least: over_runs(f32::min),
             ac_most: over_runs(f32::max),
@@ -285,9 +290,24 @@ impl<'a> Trellis<'a> {
         let mut cost = [f32::INFINITY; N];
         let mut from_which = [0_i32; N];
         if let Some(previous) = self.steps.last() {
+            // A way that is behind the best one by more than the bits can make up
+            // for is never taken. The one is for rounding, which takes less than
+            // a half from sums this small.
+            let ways = &previous.cost[..self.dc_levels];
+            let least = ways
+                .iter()
+                .fold(f32::INFINITY, |least, &way| least.min(way));
+            let limit = if least < 1e6 {
+                least + self.dc_spread + 1.0
+            } else {
+                f32::INFINITY
+            };
             for from in 0..self.dc_levels {
-                let bits = bits(previous.level[from].into());
                 let way = previous.cost[from];
+                if way > limit {
+                    continue;
+                }
+                let bits = bits(previous.level[from].into());
                 for at in 0..N {
                     let new = f32::from(bits[at]) + distortion[at] + way;
                     let better = new < cost[at];
