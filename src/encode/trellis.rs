@@ -200,6 +200,21 @@ impl<'a> Trellis<'a> {
     /// transform. `before` is the DC level of the block before the first, and
     /// becomes that of the last.
     pub(super) fn row(&mut self, blocks: &mut [Block], before: &mut i32) {
+        #[cfg(target_arch = "x86_64")]
+        if super::kernels::has_avx2() {
+            // Without fused operations, which would round otherwise.
+            #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+            fn wide(this: &mut Trellis<'_>, blocks: &mut [Block], before: &mut i32) {
+                this.row_with(blocks, before);
+            }
+            // SAFETY: the CPU has these features.
+            return unsafe { wide(self, blocks, before) };
+        }
+        self.row_with(blocks, before);
+    }
+
+    #[inline(always)]
+    fn row_with(&mut self, blocks: &mut [Block], before: &mut i32) {
         self.steps.clear();
         self.steps.reserve_exact(blocks.len());
         for block in blocks.iter_mut() {
@@ -233,6 +248,7 @@ impl<'a> Trellis<'a> {
     /// The levels near a DC coefficient, each with the best way to it. `N` is
     /// at least the number of levels that are tried; what is computed for the
     /// lanes above that number is not used.
+    #[inline(always)]
     fn dc_step<const N: usize>(&self, value: i32, lambda: f32, before: i32) -> DcStep {
         let lambda = lambda * self.weights[0];
         let magnitude = value.abs();
@@ -292,6 +308,7 @@ impl<'a> Trellis<'a> {
     }
 
     /// Quantizes the AC coefficients of a block.
+    #[inline(always)]
     fn ac_levels(&mut self, block: &mut Block, lambda: f32) {
         let nearest = self.quantizer.quantize(block);
         let mut present = nonzero(&nearest) & !1;

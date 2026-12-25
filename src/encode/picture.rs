@@ -83,6 +83,20 @@ impl Component {
     /// Transforms the samples of a row of units and appends the blocks. Those
     /// without samples of the picture stay empty.
     fn transform(&mut self, quantizer: &Quantizer, plain: bool, deringing: bool) {
+        #[cfg(target_arch = "x86_64")]
+        if super::kernels::has_avx2() {
+            #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+            fn wide(this: &mut Component, quantizer: &Quantizer, plain: bool, deringing: bool) {
+                this.transform_with(quantizer, plain, deringing);
+            }
+            // SAFETY: the CPU has these features.
+            return unsafe { wide(self, quantizer, plain, deringing) };
+        }
+        self.transform_with(quantizer, plain, deringing);
+    }
+
+    #[inline(always)]
+    fn transform_with(&mut self, quantizer: &Quantizer, plain: bool, deringing: bool) {
         // Below the picture its last row goes on.
         let line = self.stride * 8;
         let last = (self.filled - 1) * line;
@@ -192,6 +206,20 @@ impl Band<'_> {
 
 /// Codes a scan of `components`, the first of which is the first of the scan.
 fn code<S: Sink>(scan: &Scan, components: &[Component], coder: &mut Coder, sink: &mut S) {
+    #[cfg(target_arch = "x86_64")]
+    if super::kernels::has_avx2() {
+        #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+        fn wide<S: Sink>(scan: &Scan, components: &[Component], coder: &mut Coder, sink: &mut S) {
+            code_with(scan, components, coder, sink);
+        }
+        // SAFETY: the CPU has these features.
+        return unsafe { wide(scan, components, coder, sink) };
+    }
+    code_with(scan, components, coder, sink);
+}
+
+#[inline(always)]
+fn code_with<S: Sink>(scan: &Scan, components: &[Component], coder: &mut Coder, sink: &mut S) {
     let mut state = sink.take();
     let components = &components[..scan.components];
     if let [component] = components {
