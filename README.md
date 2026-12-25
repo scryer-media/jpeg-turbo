@@ -119,9 +119,9 @@ chosen for the picture. `with_effort` gives some of that up for speed:
 | `Effort` | Time | File size at equal quality |
 | --- | --: | --: |
 | `Best`, the default | 1 | 100 % |
-| `Balanced` | 0.63 to 0.74 | 101 to 102 % |
-| `Fast` | 0.23 to 0.30 | 103 to 109 % |
-| `Fastest` | 0.12 to 0.17 | 110 to 121 % |
+| `Balanced` | 0.62 to 0.66 | 101 to 102 % |
+| `Fast` | 0.18 to 0.22 | 105 to 109 % |
+| `Fastest` | 0.11 to 0.14 | 112 to 131 % |
 
 `Balanced` tries one way to split the scans, `Fast` also leaves out the trellis,
 and `Fastest` writes a baseline file with the standard Huffman tables. Other
@@ -174,7 +174,7 @@ any `std::io::Write` as it is made, and do not hold it. With `Effort::Fastest`
 all that is held then is a few rows of the picture and some tables, whatever the
 height.
 
-The other efforts hold the quantized coefficients, packed: 0.2 to 0.6 bytes per
+The other efforts hold the quantized coefficients, packed: 0.2 to 0.9 bytes per
 pixel of a photograph in 4:2:0 at quality 80. `Effort::Best` and
 `Effort::Balanced` go over the picture twice, so `RowEncoder` and `RowWriter` keep
 its samples for them: 1.5 bytes per pixel in 4:2:0, 2 in 4:2:2 and 3 in 4:4:4.

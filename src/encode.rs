@@ -176,9 +176,9 @@ impl EncodeInput {
 /// | | Time | Size | Memory |
 /// | --- | --: | --: | --: |
 /// | `Best` | 1 | 100 % | 0.3 to 0.7, 0.4 to 0.8 |
-/// | `Balanced` | 0.63 to 0.74 | 101 to 102 % | 0.2 to 0.5, 0.3 to 0.7 |
-/// | `Fast` | 0.23 to 0.30 | 103 to 109 % | 0.2 to 0.6, 0.3 to 0.7 |
-/// | `Fastest` | 0.12 to 0.17 | 110 to 121 % | 0.1 to 0.4, 0.2 to 0.5 |
+/// | `Balanced` | 0.62 to 0.66 | 101 to 102 % | 0.2 to 0.5, 0.3 to 0.7 |
+/// | `Fast` | 0.18 to 0.22 | 105 to 109 % | 0.2 to 0.6, 0.3 to 0.7 |
+/// | `Fastest` | 0.11 to 0.14 | 112 to 131 % | 0.1 to 0.4, 0.2 to 0.5 |
 ///
 /// Some of that is the file. Written out as it is made, by [`encode_rgb8_into`]
 /// and the like, `Fastest` holds rows alone, 0.05 bytes for each pixel at these

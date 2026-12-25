@@ -164,7 +164,7 @@ The first version of the fork.
   is made instead of holding it. `EncodeOptions::memory_estimate_into` is the
   estimate for these, and an error of the writer is `EncodeError::Write`.
 - The encoder holds quantized coefficients in as few bytes as they fit in: 0.2 to
-  0.6 per pixel of a photograph at quality 80 in 4:2:0, where two bytes for each
+  0.9 per pixel of a photograph at quality 80 in 4:2:0, where two bytes for each
   took 3. The trellis reads a picture that is given whole a second time, and
   `RowEncoder` keeps the samples for it.
 - The encoder uses NEON, SSE2 and, where the processor has them, AVX2 and the
