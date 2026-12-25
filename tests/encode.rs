@@ -2,11 +2,11 @@
 
 use jpeg_turbo::{
     Channel, ColorSpace, DecoderOptions, Effort, EncodeError, EncodeInput, EncodeOptions,
-    InputPlane, InputPlanes, JpegDecoder, MetadataKind, QuantTables, RowEncoder, Scans,
-    Subsampling, ZCursor, encode_gray8, encode_rgb8, encode_rgba8, encode_ycbcr8_planes,
+    InputPlane, InputPlanes, JpegDecoder, Layout, MetadataKind, QuantTables, RowEncoder, Scans,
+    ZCursor, encode_gray8, encode_rgb8, encode_rgba8, encode_ycbcr8_planes,
 };
 
-const SUBSAMPLINGS: [Subsampling; 3] = [Subsampling::I444, Subsampling::I422, Subsampling::I420];
+const SUBSAMPLINGS: [Layout; 3] = [Layout::I444, Layout::I422, Layout::I420];
 
 struct Image {
     name: String,
@@ -152,11 +152,12 @@ fn encode(image: &Image, options: &EncodeOptions<'_>) -> Vec<u8> {
 }
 
 /// Planes of a smooth picture, with rows further apart than they are long.
-fn planes(subsampling: Subsampling, width: usize, height: usize) -> [(Vec<u8>, usize, usize); 3] {
+fn planes(subsampling: Layout, width: usize, height: usize) -> [(Vec<u8>, usize, usize); 3] {
     let (across, down) = match subsampling {
-        Subsampling::I444 => (1, 1),
-        Subsampling::I422 => (2, 1),
-        Subsampling::I420 => (2, 2),
+        Layout::I444 => (1, 1),
+        Layout::I422 => (2, 1),
+        Layout::I420 => (2, 2),
+        other => panic!("{other:?} is not written"),
     };
     [(1, 1, 50), (across, down, 90), (across, down, 140)].map(|(across, down, base)| {
         let (width, height) = (width.div_ceil(across), height.div_ceil(down));
@@ -221,7 +222,7 @@ fn every_mode_size_and_input_is_read_back() {
                     let luma: Vec<u8> = found.iter().step_by(3).copied().collect();
                     let score = psnr(&expected, &luma);
                     assert!(score > floor, "planes, {context}: {score}");
-                    if subsampling == Subsampling::I444 {
+                    if subsampling == Layout::I444 {
                         for plane in [1, 2] {
                             let expected: Vec<u8> = own[plane]
                                 .0
@@ -338,7 +339,7 @@ fn more_quality_is_never_worse() {
         let mut before = vec![0.0; images.len() + 1];
         for quality in [10, 25, 40, 55, 70, 85, 95, 100] {
             let options = EncodeOptions::new(quality)
-                .with_subsampling(Subsampling::I444)
+                .with_subsampling(Layout::I444)
                 .with_trellis(trellis);
             let (mut all, mut all_found) = (Vec::new(), Vec::new());
             let mut scores = Vec::new();
@@ -457,7 +458,7 @@ fn an_effort_stands_for_four_options() {
 #[test]
 fn quality_decides_the_subsampling() {
     let image = smooth(32, 32);
-    for (quality, subsampling) in [(79, Subsampling::I420), (80, Subsampling::I444)] {
+    for (quality, subsampling) in [(79, Layout::I420), (80, Layout::I444)] {
         let options = EncodeOptions::new(quality);
         assert!(encode(&image, &options) == encode(&image, &options.with_subsampling(subsampling)));
     }
@@ -561,6 +562,14 @@ fn wrong_input_is_an_error() {
         let found = encode_gray8(&[0], 1, 1, &EncodeOptions::new(quality)).err();
         assert_eq!(found, Some(EncodeError::Quality(quality)));
     }
+    for layout in [Layout::I400, Layout::I440, Layout::I411, Layout::Other] {
+        let options = options.with_subsampling(layout);
+        let expected = Some(EncodeError::Layout(layout));
+        assert_eq!(encode_rgb8(&[0; 3], 1, 1, &options).err(), expected);
+        assert_eq!(RowEncoder::rgba8(1, 1, &options).err(), expected);
+        // Grey has no chroma, and the planes have a layout of their own.
+        assert_eq!(encode_gray8(&[0], 1, 1, &options).err(), None);
+    }
     assert_eq!(
         encode_rgba8(&[0; 15], 2, 2, &options).err(),
         Some(EncodeError::BufferLength {
@@ -594,7 +603,7 @@ fn wrong_input_is_an_error() {
     let samples = [0; 16];
     let plane = |length, stride| InputPlane::new(&samples[..length], stride);
     let encode = |planes| {
-        let planes = InputPlanes::new(Subsampling::I420, planes);
+        let planes = InputPlanes::new(Layout::I420, planes);
         encode_ycbcr8_planes(&planes, 3, 3, &options).err()
     };
     let chroma = plane(4, 2);

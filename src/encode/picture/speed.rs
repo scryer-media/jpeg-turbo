@@ -474,7 +474,7 @@ fn speed_of_pictures() {
     for (width, height, rounds) in [(500, 750, 25), (1280, 720, 15), (3840, 2160, 7)] {
         for (kind, detail) in [("smooth", 0.0), ("detailed", 0.9)] {
             let pixels = picture(width, height, detail);
-            for subsampling in [Subsampling::I420, Subsampling::I444] {
+            for subsampling in [crate::Layout::I420, crate::Layout::I444] {
                 for effort in [
                     Effort::Best,
                     Effort::Balanced,

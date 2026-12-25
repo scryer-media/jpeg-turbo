@@ -2,7 +2,7 @@
 
 use jpeg_turbo::{
     Channel, Color, DecodeError, DecodeLimits, Effort, EncodeOptions, InputPlane, InputPlanes,
-    Layout, MAX_DIMENSION, RowEncoder, Still, Subsampling, encode_gray8, encode_rgb8, encode_rgba8,
+    Layout, MAX_DIMENSION, RowEncoder, Still, encode_gray8, encode_rgb8, encode_rgba8,
     encode_ycbcr8_planes, read,
 };
 
@@ -13,11 +13,7 @@ const EFFORTS: [Effort; 4] = [
     Effort::Fastest,
 ];
 
-const SUBSAMPLINGS: [(Subsampling, Layout); 3] = [
-    (Subsampling::I420, Layout::I420),
-    (Subsampling::I422, Layout::I422),
-    (Subsampling::I444, Layout::I444),
-];
+const LAYOUTS: [Layout; 3] = [Layout::I420, Layout::I422, Layout::I444];
 
 /// One pixel, the edges of a block and of a unit, and more than one unit.
 const SIZES: [(u32, u32); 5] = [(1, 1), (8, 8), (17, 9), (16, 33), (203, 121)];
@@ -84,11 +80,11 @@ fn every_effort_is_read_back() {
         let rgba = picture(width, height, 4);
         let gray = picture(width, height, 1);
         for effort in EFFORTS {
-            for (subsampling, layout) in SUBSAMPLINGS {
-                let context = format!("{width}x{height}, {effort:?}, {subsampling:?}");
+            for layout in LAYOUTS {
+                let context = format!("{width}x{height}, {effort:?}, {layout:?}");
                 let options = EncodeOptions::new(90)
                     .with_effort(effort)
-                    .with_subsampling(subsampling);
+                    .with_subsampling(layout);
                 let file = encode_rgb8(&rgb, width, height, &options).expect("it encodes");
                 let still = open(&file);
                 assert_eq!(
@@ -150,11 +146,11 @@ fn decoded_components_can_be_encoded_again() {
     for (width, height) in SIZES {
         let rgb = picture(width, height, 3);
         for effort in EFFORTS {
-            for (subsampling, layout) in SUBSAMPLINGS {
-                let context = format!("{width}x{height}, {effort:?}, {subsampling:?}");
+            for layout in LAYOUTS {
+                let context = format!("{width}x{height}, {effort:?}, {layout:?}");
                 let options = EncodeOptions::new(95)
                     .with_effort(effort)
-                    .with_subsampling(subsampling);
+                    .with_subsampling(layout);
                 let file = encode_rgb8(&rgb, width, height, &options).expect("it encodes");
                 let before = planes(&open(&file));
                 let [luma, cb, cr] = &before[..] else {
@@ -166,7 +162,7 @@ fn decoded_components_can_be_encoded_again() {
                     "{context}"
                 );
                 let input = InputPlanes::new(
-                    subsampling,
+                    layout,
                     [luma, cb, cr].map(|(_, width, samples)| InputPlane::new(samples, *width)),
                 );
                 let again =

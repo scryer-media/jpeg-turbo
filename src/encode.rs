@@ -50,7 +50,7 @@ pub use self::{
     error::{EncodeError, MetadataKind},
     rows::RowEncoder,
 };
-use crate::Channel;
+use crate::{Channel, Layout};
 
 /// The planes of [`InputPlanes`], in their order.
 const CHANNELS: [Channel; 3] = [Channel::Luma, Channel::Cb, Channel::Cr];
@@ -58,19 +58,25 @@ const CHANNELS: [Channel; 3] = [Channel::Luma, Channel::Cb, Channel::Cr];
 /// The coefficients of a block, in zigzag order.
 type Block = [i16; 64];
 
-/// How many chroma samples a picture in colour has. Each has the name of the
-/// [`Layout`](crate::Layout) that it is read back with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Subsampling {
-    /// 4:4:4, as many as there are pixels.
+/// The layouts in colour that are written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Subsampling {
     I444,
-    /// 4:2:2, half the width.
     I422,
-    /// 4:2:0, half the width and half the height.
     I420,
 }
 
 impl Subsampling {
+    /// That of a picture in colour with this layout.
+    fn of(layout: Layout) -> Result<Self, EncodeError> {
+        match layout {
+            Layout::I444 => Ok(Self::I444),
+            Layout::I422 => Ok(Self::I422),
+            Layout::I420 => Ok(Self::I420),
+            _ => Err(EncodeError::Layout(layout)),
+        }
+    }
+
     /// Luma samples to a chroma sample, across and down.
     const fn factors(self) -> (usize, usize) {
         match self {
@@ -125,17 +131,17 @@ pub enum EncodeInput {
     Rgba8,
     /// Grey: [`encode_gray8`] and [`RowEncoder::gray8`].
     Gray8,
-    /// Planes with this subsampling: [`encode_ycbcr8_planes`].
-    Planes(Subsampling),
+    /// Planes of this layout: [`encode_ycbcr8_planes`].
+    Planes(Layout),
 }
 
 impl EncodeInput {
     /// The subsampling of the file, or `None` for one in grey.
-    fn subsampling(self, options: &EncodeOptions<'_>) -> Option<Subsampling> {
+    fn subsampling(self, options: &EncodeOptions<'_>) -> Result<Option<Subsampling>, EncodeError> {
         match self {
-            Self::Rgb8 | Self::Rgba8 => Some(options.chosen_subsampling()),
-            Self::Gray8 => None,
-            Self::Planes(subsampling) => Some(subsampling),
+            Self::Rgb8 | Self::Rgba8 => options.chosen_subsampling().map(Some),
+            Self::Gray8 => Ok(None),
+            Self::Planes(layout) => Subsampling::of(layout).map(Some),
         }
     }
 }
@@ -181,10 +187,10 @@ impl Effort {
 /// How to encode a picture.
 ///
 /// ```
-/// use jpeg_turbo::{EncodeOptions, Subsampling};
+/// use jpeg_turbo::{EncodeOptions, Layout};
 ///
 /// let options = EncodeOptions::new(85)
-///     .with_subsampling(Subsampling::I444)
+///     .with_subsampling(Layout::I444)
 ///     .with_progressive(false);
 /// ```
 #[derive(Clone, Copy, Debug)]
@@ -192,7 +198,7 @@ impl Effort {
 pub struct EncodeOptions<'a> {
     quality: u8,
     progressive: bool,
-    subsampling: Option<Subsampling>,
+    subsampling: Option<Layout>,
     optimized_huffman: bool,
     trellis: bool,
     adaptive: bool,
@@ -271,7 +277,10 @@ impl<'a> EncodeOptions<'a> {
     /// low quality the bits that more chroma takes are better spent on luma; at
     /// a high one the loss of chroma would be the largest error left. 4:2:2 is
     /// only written when it is asked for.
-    pub const fn with_subsampling(mut self, subsampling: Subsampling) -> Self {
+    ///
+    /// These three are all there are for a picture in colour: with any other
+    /// [`Layout`] an encode gives [`EncodeError::Layout`].
+    pub const fn with_subsampling(mut self, subsampling: Layout) -> Self {
         self.subsampling = Some(subsampling);
         self
     }
@@ -407,8 +416,8 @@ impl<'a> EncodeOptions<'a> {
     /// # Errors
     ///
     /// Those an encode with these options and this size gives before it looks at
-    /// the picture: [`EncodeError::Dimensions`], [`EncodeError::Quality`] and
-    /// [`EncodeError::MetadataLength`], and [`EncodeError::OutOfMemory`] for more
+    /// the picture: [`EncodeError::Dimensions`], [`EncodeError::Quality`],
+    /// [`EncodeError::Layout`] and [`EncodeError::MetadataLength`], and [`EncodeError::OutOfMemory`] for more
     /// bytes than an address of this processor can tell apart.
     /// [`with_max_memory`](Self::with_max_memory) is not looked at.
     pub fn memory_estimate(
@@ -418,7 +427,7 @@ impl<'a> EncodeOptions<'a> {
         input: EncodeInput,
     ) -> Result<u64, EncodeError> {
         let (width, height) = self.check(width, height)?;
-        self.estimate(width, height, input.subsampling(self))
+        self.estimate(width, height, input.subsampling(self)?)
     }
 
     fn estimate(
@@ -431,11 +440,12 @@ impl<'a> EncodeOptions<'a> {
             .ok_or(EncodeError::OutOfMemory)
     }
 
-    fn chosen_subsampling(&self) -> Subsampling {
-        self.subsampling.unwrap_or(match self.quality {
-            80.. => Subsampling::I444,
-            _ => Subsampling::I420,
-        })
+    fn chosen_subsampling(&self) -> Result<Subsampling, EncodeError> {
+        match self.subsampling {
+            Some(layout) => Subsampling::of(layout),
+            None if self.quality >= 80 => Ok(Subsampling::I444),
+            None => Ok(Subsampling::I420),
+        }
     }
 
     /// Whether the strengths for adaptive quantization are needed.
@@ -470,7 +480,7 @@ impl<'a> EncodeOptions<'a> {
         input: EncodeInput,
     ) -> Result<Picture<'a>, EncodeError> {
         let (width, height) = self.check(width, height)?;
-        let subsampling = input.subsampling(self);
+        let subsampling = input.subsampling(self)?;
         if self.max_memory != u64::MAX {
             let estimate = self.estimate(width, height, subsampling)?;
             if estimate > self.max_memory {
@@ -566,7 +576,7 @@ impl<'a> InputPlane<'a> {
 /// chroma, each in a plane.
 #[derive(Clone, Copy, Debug)]
 pub struct InputPlanes<'a> {
-    subsampling: Subsampling,
+    layout: Layout,
     planes: [InputPlane<'a>; 3],
 }
 
@@ -574,16 +584,13 @@ impl<'a> InputPlanes<'a> {
     /// The planes in the order Y, Cb, Cr. Where the chroma planes have half the
     /// width or the height of the picture, half of an odd number is rounded up.
     #[must_use]
-    pub const fn new(subsampling: Subsampling, planes: [InputPlane<'a>; 3]) -> Self {
-        Self {
-            subsampling,
-            planes,
-        }
+    pub const fn new(layout: Layout, planes: [InputPlane<'a>; 3]) -> Self {
+        Self { layout, planes }
     }
 }
 
 /// Encodes planes as they are, without converting or scaling them. The planes
-/// decide the subsampling, and [`EncodeOptions::with_subsampling`] does
+/// decide the layout, which is 4:4:4, 4:2:2 or 4:2:0, and [`EncodeOptions::with_subsampling`] does
 /// nothing.
 pub fn encode_ycbcr8_planes(
     planes: &InputPlanes<'_>,
@@ -592,7 +599,7 @@ pub fn encode_ycbcr8_planes(
     options: &EncodeOptions<'_>,
 ) -> Result<Vec<u8>, EncodeError> {
     let (w, h) = options.check(width, height)?;
-    let (across, down) = planes.subsampling.factors();
+    let (across, down) = Subsampling::of(planes.layout)?.factors();
     for (channel, plane) in CHANNELS.into_iter().zip(&planes.planes) {
         let (across, down) = match channel {
             Channel::Luma => (1, 1),
@@ -620,7 +627,7 @@ pub fn encode_ycbcr8_planes(
             });
         }
     }
-    let mut picture = options.picture(width, height, EncodeInput::Planes(planes.subsampling))?;
+    let mut picture = options.picture(width, height, EncodeInput::Planes(planes.layout))?;
     picture.push_planes(|plane, row| {
         let InputPlane { samples, stride } = planes.planes[plane];
         &samples[row * stride..]

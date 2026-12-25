@@ -5,7 +5,7 @@
 //! file for any groups of rows and any number of threads.
 
 use jpeg_turbo::{
-    Effort, EncodeError, EncodeOptions, JpegDecoder, QuantTables, RowEncoder, Scans, Subsampling,
+    Effort, EncodeError, EncodeOptions, JpegDecoder, Layout, QuantTables, RowEncoder, Scans,
     ZCursor, encode_gray8, encode_rgb8, encode_rgba8,
 };
 use libfuzzer_sys::{
@@ -125,9 +125,9 @@ fn options<'a>(input: &Input<'a>) -> EncodeOptions<'a> {
     };
     match input.subsampling.map(|number| number % 3) {
         None => options,
-        Some(0) => options.with_subsampling(Subsampling::I420),
-        Some(1) => options.with_subsampling(Subsampling::I422),
-        Some(_) => options.with_subsampling(Subsampling::I444),
+        Some(0) => options.with_subsampling(Layout::I420),
+        Some(1) => options.with_subsampling(Layout::I422),
+        Some(_) => options.with_subsampling(Layout::I444),
     }
 }
 

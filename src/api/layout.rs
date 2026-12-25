@@ -18,6 +18,8 @@ pub enum Color {
 
 /// How large the second and third component are beside the first. The black of
 /// a four-component file has the size of the first.
+///
+/// The encoder writes `I420`, `I422` and `I444`, and grey.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Layout {

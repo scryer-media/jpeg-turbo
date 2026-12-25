@@ -90,7 +90,7 @@ pub(super) fn each_level(mut run: impl FnMut(&'static str)) {
 #[cfg(test)]
 mod tests {
     use super::{
-        super::{Effort, EncodeOptions, Subsampling, encode_rgb8, encode_rgba8},
+        super::{Effort, EncodeOptions, encode_rgb8, encode_rgba8},
         each_level,
     };
 
@@ -115,7 +115,7 @@ mod tests {
             Effort::Fastest,
         ] {
             for quality in [30, 75, 95] {
-                for subsampling in [Subsampling::I420, Subsampling::I444] {
+                for subsampling in [crate::Layout::I420, crate::Layout::I444] {
                     let options = EncodeOptions::new(quality)
                         .with_effort(effort)
                         .with_subsampling(subsampling);

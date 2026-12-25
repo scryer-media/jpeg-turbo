@@ -137,7 +137,9 @@ The first version of the fork.
 - `EncodeOptions::with_scans` searches for the best scans or uses one of two
   scripts, `Scans::Refined` and `Scans::Simple`.
 - Keeps all chroma from quality 80 and writes 4:2:0 below, unless a subsampling
-  is chosen. 4:2:2 is written only when it is asked for.
+  is chosen. 4:2:2 is written only when it is asked for. A `Layout` names the
+  subsampling, as it does in `Still::layout`; a layout that is not written gives
+  `EncodeError::Layout`.
 - The quantization tables are those of jpegli by default; those of mozjpeg and
   of annex K can be chosen.
 - Quantizes adaptively, as jpegli does, when the trellis is off and

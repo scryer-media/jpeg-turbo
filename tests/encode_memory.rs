@@ -2,7 +2,7 @@
 //! allocator.
 
 use std::{
-    alloc::{GlobalAlloc, Layout, System},
+    alloc::{GlobalAlloc, Layout as Block, System},
     sync::{
         Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering::SeqCst},
@@ -10,8 +10,8 @@ use std::{
 };
 
 use jpeg_turbo::{
-    Effort, EncodeError, EncodeInput, EncodeOptions, InputPlane, InputPlanes, MetadataKind,
-    RowEncoder, Scans, Subsampling, encode_gray8, encode_rgb8, encode_rgba8, encode_ycbcr8_planes,
+    Effort, EncodeError, EncodeInput, EncodeOptions, InputPlane, InputPlanes, Layout, MetadataKind,
+    RowEncoder, Scans, encode_gray8, encode_rgb8, encode_rgba8, encode_ycbcr8_planes,
 };
 
 /// The system's allocator, and how much of it is in use.
@@ -29,31 +29,31 @@ fn add(bytes: usize) {
 
 // SAFETY: every call goes on to the system's allocator as it is.
 unsafe impl GlobalAlloc for Counted {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        add(layout.size());
+    unsafe fn alloc(&self, block: Block) -> *mut u8 {
+        add(block.size());
         // SAFETY: the caller keeps the rules of this same call.
-        unsafe { System.alloc(layout) }
+        unsafe { System.alloc(block) }
     }
 
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        add(layout.size());
+    unsafe fn alloc_zeroed(&self, block: Block) -> *mut u8 {
+        add(block.size());
         // SAFETY: the caller keeps the rules of this same call.
-        unsafe { System.alloc_zeroed(layout) }
+        unsafe { System.alloc_zeroed(block) }
     }
 
-    unsafe fn realloc(&self, old: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+    unsafe fn realloc(&self, old: *mut u8, block: Block, size: usize) -> *mut u8 {
         // Both are there while the contents move.
         add(size);
         // SAFETY: the caller keeps the rules of this same call.
-        let new = unsafe { System.realloc(old, layout, size) };
-        USED.fetch_sub(layout.size(), SeqCst);
+        let new = unsafe { System.realloc(old, block, size) };
+        USED.fetch_sub(block.size(), SeqCst);
         new
     }
 
-    unsafe fn dealloc(&self, old: *mut u8, layout: Layout) {
+    unsafe fn dealloc(&self, old: *mut u8, block: Block) {
         // SAFETY: the caller keeps the rules of this same call.
-        unsafe { System.dealloc(old, layout) };
-        USED.fetch_sub(layout.size(), SeqCst);
+        unsafe { System.dealloc(old, block) };
+        USED.fetch_sub(block.size(), SeqCst);
     }
 }
 
@@ -100,7 +100,7 @@ fn each_mode(mut check: impl FnMut(&EncodeOptions<'_>, bool)) {
     // Each is with trellis, adaptive or neither.
     let quantizers = [(true, false), (false, true), (false, false)];
     for quality in [1, 80, 100] {
-        for subsampling in [Subsampling::I420, Subsampling::I444] {
+        for subsampling in [Layout::I420, Layout::I444] {
             for effort in [
                 Effort::Best,
                 Effort::Balanced,
@@ -200,9 +200,9 @@ const INPUTS: [EncodeInput; 6] = [
     EncodeInput::Rgb8,
     EncodeInput::Rgba8,
     EncodeInput::Gray8,
-    EncodeInput::Planes(Subsampling::I420),
-    EncodeInput::Planes(Subsampling::I422),
-    EncodeInput::Planes(Subsampling::I444),
+    EncodeInput::Planes(Layout::I420),
+    EncodeInput::Planes(Layout::I422),
+    EncodeInput::Planes(Layout::I444),
 ];
 
 /// Encodes the first of `samples` as `input`.

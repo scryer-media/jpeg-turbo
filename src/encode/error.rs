@@ -2,7 +2,7 @@
 
 use std::{error::Error, fmt};
 
-use crate::Channel;
+use crate::{Channel, Layout};
 
 /// A kind of metadata that a file can hold, for [`EncodeError::MetadataLength`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -30,6 +30,9 @@ pub enum EncodeError {
     },
     /// The quality is not from 1 to 100.
     Quality(u8),
+    /// The encoder does not write this layout for a picture in colour, only
+    /// 4:4:4, 4:2:2 and 4:2:0.
+    Layout(Layout),
     /// The buffer of the pixels has the wrong size.
     BufferLength {
         /// The bytes the picture needs.
@@ -102,6 +105,7 @@ impl fmt::Display for EncodeError {
                 write!(f, "a JPEG picture cannot be {width}x{height}")
             }
             Self::Quality(quality) => write!(f, "the quality {quality} is not from 1 to 100"),
+            Self::Layout(layout) => write!(f, "the layout {layout:?} is not written"),
             Self::BufferLength { expected, actual } => {
                 write!(f, "the picture needs {expected} bytes, not {actual}")
             }

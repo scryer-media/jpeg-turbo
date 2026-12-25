@@ -8,7 +8,7 @@ use std::{
 };
 
 use jpeg_oracle::reference::{self, Library};
-use jpeg_turbo::{Effort, EncodeInput, EncodeOptions, Scans, Subsampling, encode_rgb8};
+use jpeg_turbo::{Effort, EncodeInput, EncodeOptions, Layout, Scans, encode_rgb8};
 
 use crate::memory;
 
@@ -54,7 +54,7 @@ pub trait Encoder: Sync {
 /// This crate's encoder in one setting.
 struct Here {
     name: String,
-    subsampling: Subsampling,
+    subsampling: Layout,
     set: Setting,
     threads: u16,
 }
@@ -121,7 +121,7 @@ fn here(threads: u16) -> Vec<Box<dyn Encoder>> {
     ];
     let mut encoders: Vec<Box<dyn Encoder>> = Vec::new();
     for (setting, set) in settings {
-        for (name, subsampling) in [("4:2:0", Subsampling::I420), ("4:4:4", Subsampling::I444)] {
+        for (name, subsampling) in [("4:2:0", Layout::I420), ("4:4:4", Layout::I444)] {
             encoders.push(Box::new(Here {
                 name: format!("jpeg-turbo {setting} {name}"),
                 subsampling,
