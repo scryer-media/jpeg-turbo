@@ -12,12 +12,13 @@
 //   file.
 //
 // Changed here: written in Rust, for 8-bit samples only. The two passes share
-// one function, and the coefficients come out in zigzag order.
+// one function, and the coefficients come out in zigzag order. Where there are
+// vector instructions a kernel does the same.
 
 //! The accurate integer forward transform, "islow", after Loeffler, Ligtenberg
 //! and Moschytz.
 
-use super::tables::ZIGZAG;
+use super::{kernels, tables::ZIGZAG};
 
 const CONST_BITS: u32 = 13;
 /// Bits of fraction the values have between the two passes.
@@ -27,8 +28,25 @@ const ROWS: bool = true;
 const COLUMNS: bool = false;
 
 /// Transforms samples, less 128 and row by row, into coefficients in zigzag
-/// order, each eight times what the standard defines.
+/// order, each eight times what the standard defines. The samples are from -128
+/// to 127 + 31.
+#[inline]
 pub(super) fn forward(samples: &[i16; 64]) -> [i16; 64] {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: every CPU that Rust's AArch64 targets are for has NEON.
+    return unsafe { kernels::neon::forward(samples) };
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: every x86-64 CPU has SSE2.
+        let rows = unsafe { kernels::x86::forward(samples) };
+        return ZIGZAG.map(|place| rows[usize::from(place) & 63]);
+    }
+    #[allow(unreachable_code)]
+    portable(samples)
+}
+
+#[cfg_attr(any(target_arch = "aarch64", target_arch = "x86_64"), allow(dead_code))]
+fn portable(samples: &[i16; 64]) -> [i16; 64] {
     let mut data = [0_i32; 64];
     for (out, &sample) in data.iter_mut().zip(samples) {
         *out = i32::from(sample);
@@ -111,6 +129,34 @@ mod tests {
     use std::f64::consts::PI;
 
     use super::*;
+
+    #[test]
+    fn vectors_give_what_the_portable_code_gives() {
+        let mut state = 1_u32;
+        let mut random = || {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) as usize
+        };
+        let check = |samples: [i16; 64]| assert_eq!(forward(&samples), portable(&samples));
+        for round in 0..20_000 {
+            check(std::array::from_fn(|_| match round % 4 {
+                0 => (random() % 287) as i16 - 128,
+                1 => [-128, 158][random() % 2],
+                2 => [-128, 127, 158, 0][random() % 4],
+                _ => (random() % 7) as i16 + (round % 280) as i16 - 128,
+            }));
+        }
+        // What makes each coefficient as large as it can be.
+        for (u, v) in (0..64).map(|at| (at % 8, at / 8)) {
+            for (low, high) in [(-128, 158), (158, -128)] {
+                let wave = |x: usize, u: usize| ((2 * x + 1) * u) as f64 * PI / 16.0;
+                check(std::array::from_fn(|at| {
+                    let positive = wave(at % 8, u).cos() * wave(at / 8, v).cos() > 0.0;
+                    if positive { high } else { low }
+                }));
+            }
+        }
+    }
 
     #[test]
     fn agrees_with_the_definition() {

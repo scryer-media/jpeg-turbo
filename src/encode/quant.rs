@@ -54,11 +54,12 @@ pub(super) const MAX_COEFFICIENT: i32 = 1023;
 #[derive(Clone)]
 pub(super) struct Quantizer {
     pub(super) table: [u8; 64],
-    /// For each entry half the divisor, a factor and a shift. The divisor is
-    /// eight times the entry, as the transform's output is scaled by eight.
-    half: [u32; 64],
-    factor: [u32; 64],
-    shift: [u32; 64],
+    /// For each entry half the divisor and two factors, each of which is
+    /// followed by a shift of 16 bits. The divisor is eight times the entry, as
+    /// the transform's output is scaled by eight.
+    half: [u16; 64],
+    factor: [u16; 64],
+    scale: [u16; 64],
 }
 
 impl Quantizer {
@@ -84,31 +85,39 @@ impl Quantizer {
     fn of(table: [u8; 64]) -> Self {
         let divisor = table.map(|entry| u32::from(entry) * 8);
         // With n below 2^14, n * (factor * divisor - 2^shift) is below
-        // 2^shift, so the quotient is exact; and n * factor is below 2^30.
+        // 2^shift, so the quotient is exact. The divisor has 4 to 11 bits, so
+        // the factor is at most 2^15 + 1 and 2 to 9 bits are left to shift once
+        // 16 are gone.
         let shift = divisor.map(|divisor| 14 + (32 - divisor.leading_zeros()));
         Self {
             table,
-            half: divisor.map(|divisor| divisor / 2),
-            factor: std::array::from_fn(|at| (1 << shift[at]) / divisor[at] + 1),
-            shift,
+            half: divisor.map(|divisor| (divisor / 2) as u16),
+            factor: std::array::from_fn(|at| ((1 << shift[at]) / divisor[at] + 1) as u16),
+            scale: shift.map(|shift| 1 << (32 - shift)),
         }
     }
 
     /// Divides by the table and rounds to the nearest, halves away from zero.
+    /// The coefficients are below 2^14 - 2^10.
+    #[inline]
     pub(super) fn quantize(&self, coefficients: &Block) -> Block {
-        let level = |at: usize| {
-            let value = i32::from(coefficients[at]);
-            let level = (value.unsigned_abs() + self.half[at]) * self.factor[at] >> self.shift[at];
-            if value < 0 {
-                -(level as i32)
-            } else {
-                level as i32
-            }
-        };
-        let mut out =
-            std::array::from_fn(|at| level(at).clamp(-MAX_COEFFICIENT, MAX_COEFFICIENT) as i16);
+        const MAX: u16 = MAX_COEFFICIENT as u16;
+        let shifted = |value: u16, factor: u16| (u32::from(value) * u32::from(factor) >> 16) as u16;
+        let mut out = [0; 64];
+        for at in 0..64 {
+            let value = coefficients[at];
+            let sign = value >> 15;
+            let magnitude = value.unsigned_abs() + self.half[at];
+            let level = shifted(shifted(magnitude, self.factor[at]), self.scale[at]);
+            out[at] = (level.min(MAX) as i16 ^ sign) - sign;
+        }
         // The DC coefficient of a black block goes one further down.
-        out[0] = level(0).clamp(-MAX_COEFFICIENT - 1, MAX_COEFFICIENT) as i16;
+        let value = i32::from(coefficients[0]);
+        if value < 0 {
+            let divisor = 8 * i32::from(self.table[0]);
+            let level = (divisor / 2 - value) / divisor;
+            out[0] = (-level).max(-MAX_COEFFICIENT - 1) as i16;
+        }
         out
     }
 }

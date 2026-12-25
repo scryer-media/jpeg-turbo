@@ -20,6 +20,7 @@ mod entropy;
 mod error;
 mod fdct;
 mod huffman;
+mod kernels;
 mod markers;
 mod masks;
 mod picture;
