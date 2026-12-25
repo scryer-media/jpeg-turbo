@@ -78,7 +78,7 @@
 //! It is picked when the program runs, for the CPU it runs on: AVX2, SSE4.1 or
 //! SSE2 on x86, NEON on AArch64, and in the encoder AVX-512 on CPUs from Ice Lake
 //! and Zen 4 on. The pixels and the files are the same with each.
-//! [`uses_assembly`] tells whether there is any, and
+//! [`uses_assembly`] tells whether both sides have some, and
 //! [`DecoderOptions::set_use_unsafe`] turns it off for a [`JpegDecoder`].
 //!
 //! # The types of zune-jpeg

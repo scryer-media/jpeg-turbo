@@ -153,8 +153,8 @@ pub struct Still<'a> {
 }
 
 impl<'a> Still<'a> {
-    /// The most threads a decode may use. Decoding works on the thread it is
-    /// called on and no other, so any number gives the same as one.
+    /// The most threads a decode may use. **It has no effect yet**: a decode uses
+    /// only the thread it is called on, whatever is asked for here.
     #[must_use]
     pub fn with_threads(self, _threads: u16) -> Self {
         self

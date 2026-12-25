@@ -46,6 +46,7 @@ mod tables;
 mod tally;
 mod trellis;
 
+pub(crate) use self::kernels::HAS_KERNELS;
 use self::picture::{Picture, Pixels};
 pub use self::{
     error::{EncodeError, MetadataKind},

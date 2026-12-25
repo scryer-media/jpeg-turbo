@@ -20,6 +20,9 @@ pub(super) use {avx2::Avx2, avx512::Avx512};
 #[cfg(target_arch = "x86_64")]
 use crate::cpu;
 
+/// Whether there are any for this architecture.
+pub(crate) const HAS_KERNELS: bool = cfg!(any(target_arch = "aarch64", target_arch = "x86_64"));
+
 /// The levels of [`cpu::Level`](crate::cpu::Level) between which the encoder
 /// tells. Each has all that those before it have.
 #[cfg(target_arch = "x86_64")]

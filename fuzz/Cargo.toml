@@ -17,6 +17,12 @@ libfuzzer-sys = "0.4.13"
 # Builds `decode_vs_reference`, which opens a libjpeg-turbo when it runs.
 reference = ["dep:jpeg-oracle"]
 
+# As in the crate: no debug information and no incremental cache.
+[profile.dev]
+debug = false
+strip = "debuginfo"
+incremental = false
+
 # A workspace of its own: fuzzing needs a nightly compiler and its own lock
 # file.
 [workspace]

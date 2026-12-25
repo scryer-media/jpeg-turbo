@@ -148,25 +148,36 @@ impl fmt::Display for EncodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::Dimensions { width, height } => {
-                write!(f, "a JPEG picture cannot be {width}x{height}")
+                write!(f, "JPEG dimensions {width}x{height} are out of range")
             }
-            Self::Quality(quality) => write!(f, "the quality {quality} is not from 1 to 100"),
-            Self::Layout(layout) => write!(f, "the layout {layout:?} is not written"),
-            Self::BufferLength { expected, actual } => {
-                write!(f, "the picture needs {expected} bytes, not {actual}")
+            Self::Quality(quality) => write!(f, "JPEG quality {quality} is outside 1 to 100"),
+            Self::Layout(layout) => {
+                write!(f, "the JPEG encoder does not write the layout {layout:?}")
+            }
+            Self::BufferLength { expected, actual } => write!(
+                f,
+                "JPEG input buffer holds {actual} bytes, the picture needs {expected}"
+            ),
+            Self::Input(input) => {
+                let name = match input {
+                    EncodeInput::Rgb8 => "rows of RGB8",
+                    EncodeInput::Rgba8 => "rows of RGBA8",
+                    EncodeInput::Gray8 => "rows of grey",
+                    EncodeInput::Planes(_) => "rows of planes",
+                };
+                write!(f, "this JPEG encoder takes {name} and nothing else")
             }
             Self::RowLength { expected, actual } => {
                 write!(f, "{actual} bytes are not whole rows of {expected} bytes")
             }
             Self::RowCount { expected, actual } => {
-                write!(f, "the picture has {expected} rows, not {actual}")
+                write!(f, "{actual} rows for a JPEG picture of {expected} rows")
             }
-            Self::Input(input) => write!(f, "the encoder takes {input:?} and nothing else"),
             Self::PlaneCount { expected, actual } => {
-                write!(f, "the picture has {expected} planes, not {actual}")
+                write!(f, "picture has {actual} planes, its layout has {expected}")
             }
             Self::PlaneChannel { expected, actual } => {
-                write!(f, "the {expected:?} plane comes here, not {actual:?}")
+                write!(f, "{actual} plane in the place of the {expected} plane")
             }
             Self::PlaneWidth {
                 plane,
@@ -174,7 +185,7 @@ impl fmt::Display for EncodeError {
                 actual,
             } => write!(
                 f,
-                "the {plane:?} plane is {expected} samples wide, not {actual}"
+                "{plane} plane has rows of {actual} samples, expected {expected}"
             ),
             Self::PlaneStart {
                 plane,
@@ -182,7 +193,7 @@ impl fmt::Display for EncodeError {
                 actual,
             } => write!(
                 f,
-                "the next row of the {plane:?} plane is {expected}, not {actual}"
+                "{plane} plane goes on at row {actual}, expected row {expected}"
             ),
             Self::PlaneRowCount {
                 plane,
@@ -190,7 +201,7 @@ impl fmt::Display for EncodeError {
                 actual,
             } => write!(
                 f,
-                "{expected} rows of the {plane:?} plane belong here, not {actual}"
+                "{plane} plane has {actual} rows at once, expected {expected}"
             ),
             Self::PlaneStride {
                 plane,
@@ -198,7 +209,7 @@ impl fmt::Display for EncodeError {
                 stride,
             } => write!(
                 f,
-                "the {plane:?} plane is {width} samples wide, more than its stride of {stride}"
+                "{plane} plane has a stride of {stride} for rows of {width}"
             ),
             Self::PlaneLength {
                 plane,
@@ -206,7 +217,7 @@ impl fmt::Display for EncodeError {
                 actual,
             } => write!(
                 f,
-                "the {plane:?} plane needs {expected} samples, not {actual}"
+                "{plane} plane holds {actual} samples, expected {expected}"
             ),
             Self::MetadataLength {
                 metadata,
@@ -220,16 +231,55 @@ impl fmt::Display for EncodeError {
                 };
                 write!(
                     f,
-                    "the {name} is {actual} bytes; a file holds at most {limit}"
+                    "{name} of {actual} bytes exceeds the {limit} that a JPEG file can hold"
                 )
             }
             Self::TooMuchMemory { estimate, limit } => write!(
                 f,
                 "encoding the JPEG picture may take {estimate} bytes, over the limit of {limit}"
             ),
-            Self::OutOfMemory => f.write_str("there is not enough memory for the picture"),
+            Self::OutOfMemory => f.write_str("out of memory while encoding JPEG"),
         }
     }
 }
 
 impl Error for EncodeError {}
+
+#[test]
+fn messages_name_what_is_wrong() {
+    let plane = Channel::Luma;
+    for (error, text) in [
+        (
+            EncodeError::Dimensions {
+                width: 0,
+                height: 9,
+            },
+            "JPEG dimensions 0x9 are out of range",
+        ),
+        (
+            EncodeError::Layout(Layout::I440),
+            "the JPEG encoder does not write the layout I440",
+        ),
+        (
+            EncodeError::Input(EncodeInput::Planes(Layout::I420)),
+            "this JPEG encoder takes rows of planes and nothing else",
+        ),
+        (
+            EncodeError::PlaneStart {
+                plane,
+                expected: 16,
+                actual: 0,
+            },
+            "luma plane goes on at row 0, expected row 16",
+        ),
+        (
+            EncodeError::TooMuchMemory {
+                estimate: 9,
+                limit: 8,
+            },
+            "encoding the JPEG picture may take 9 bytes, over the limit of 8",
+        ),
+    ] {
+        assert_eq!(error.to_string(), text);
+    }
+}

@@ -1,6 +1,6 @@
 //! The components of a picture as the file stores them.
 
-use std::ops::Range;
+use std::{fmt, ops::Range};
 
 use super::{Color, Layout};
 use crate::sink::PlaneRows as ComponentRows;
@@ -48,6 +48,23 @@ impl Channel {
             Color::Cmyk => &[Self::Cyan, Self::Magenta, Self::Yellow, Self::Black],
             Color::Ycck => &[Self::Luma, Self::Cb, Self::Cr, Self::Black],
         }
+    }
+}
+
+impl fmt::Display for Channel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Luma => "luma",
+            Self::Cb => "Cb",
+            Self::Cr => "Cr",
+            Self::Red => "red",
+            Self::Green => "green",
+            Self::Blue => "blue",
+            Self::Cyan => "cyan",
+            Self::Magenta => "magenta",
+            Self::Yellow => "yellow",
+            Self::Black => "black",
+        })
     }
 }
 

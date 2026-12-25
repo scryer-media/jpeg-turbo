@@ -128,7 +128,7 @@ The first version of the fork.
   refuses a file in which it and the decoder find different headers.
 - `DecodeError` tells a file that is cut short, malformed, unsupported or over
   a limit apart.
-- `uses_assembly` tells whether vector kernels are used.
+- `uses_assembly` tells whether both decoding and encoding use vector kernels.
 - Writes progressive and baseline files in 4:4:4, 4:2:2 and 4:2:0 and in grey,
   with trellis quantization, a search for the best scans and Huffman tables made
   for the picture. All of these are on by default, as in mozjpeg.
