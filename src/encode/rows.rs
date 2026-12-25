@@ -67,7 +67,7 @@ impl<'a> RowEncoder<'a> {
         let subsampling = (pixels != Pixels::Gray).then(|| options.chosen_subsampling());
         let row = usize::from(w)
             .checked_mul(pixels.bytes())
-            .ok_or(EncodeError::TooLarge)?;
+            .ok_or(EncodeError::OutOfMemory)?;
         Ok(Self {
             picture: Picture::new(options, w, h, subsampling)?,
             pixels,

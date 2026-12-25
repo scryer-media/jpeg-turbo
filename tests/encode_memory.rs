@@ -91,7 +91,7 @@ fn each_mode(mut check: impl FnMut(&EncodeOptions<'_>, bool)) {
     // Each is with trellis, adaptive or neither.
     let quantizers = [(true, false), (false, true), (false, false)];
     for quality in [1, 80, 100] {
-        for subsampling in [Subsampling::S420, Subsampling::S444] {
+        for subsampling in [Subsampling::I420, Subsampling::I444] {
             for effort in [
                 Effort::Best,
                 Effort::Balanced,

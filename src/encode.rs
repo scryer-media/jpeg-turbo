@@ -43,31 +43,36 @@ mod trellis;
 
 use self::picture::{Picture, Pixels};
 pub use self::{
-    error::{EncodeError, Metadata},
+    error::{EncodeError, MetadataKind},
     rows::RowEncoder,
 };
+use crate::Channel;
+
+/// The planes of [`InputPlanes`], in their order.
+const CHANNELS: [Channel; 3] = [Channel::Luma, Channel::Cb, Channel::Cr];
 
 /// The coefficients of a block, in zigzag order.
 type Block = [i16; 64];
 
-/// How many chroma samples a picture in colour has.
+/// How many chroma samples a picture in colour has. Each has the name of the
+/// [`Layout`](crate::Layout) that it is read back with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Subsampling {
     /// 4:4:4, as many as there are pixels.
-    S444,
+    I444,
     /// 4:2:2, half the width.
-    S422,
+    I422,
     /// 4:2:0, half the width and half the height.
-    S420,
+    I420,
 }
 
 impl Subsampling {
     /// Luma samples to a chroma sample, across and down.
     const fn factors(self) -> (usize, usize) {
         match self {
-            Self::S444 => (1, 1),
-            Self::S422 => (2, 1),
-            Self::S420 => (2, 2),
+            Self::I444 => (1, 1),
+            Self::I422 => (2, 1),
+            Self::I420 => (2, 2),
         }
     }
 }
@@ -150,7 +155,7 @@ impl Effort {
 /// use jpeg_turbo::{EncodeOptions, Subsampling};
 ///
 /// let options = EncodeOptions::new(85)
-///     .with_subsampling(Subsampling::S444)
+///     .with_subsampling(Subsampling::I444)
 ///     .with_progressive(false);
 /// ```
 #[derive(Clone, Copy, Debug)]
@@ -365,8 +370,8 @@ impl<'a> EncodeOptions<'a> {
 
     fn chosen_subsampling(&self) -> Subsampling {
         self.subsampling.unwrap_or(match self.quality {
-            80.. => Subsampling::S444,
-            _ => Subsampling::S420,
+            80.. => Subsampling::I444,
+            _ => Subsampling::I420,
         })
     }
 
@@ -444,7 +449,7 @@ fn encode(
     let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|count| count.checked_mul(kind.bytes()))
-        .ok_or(EncodeError::TooLarge)?;
+        .ok_or(EncodeError::OutOfMemory)?;
     if pixels.len() != expected {
         return Err(EncodeError::BufferLength {
             expected,
@@ -503,13 +508,16 @@ pub fn encode_ycbcr8_planes(
 ) -> Result<Vec<u8>, EncodeError> {
     let (w, h) = options.check(width, height)?;
     let (across, down) = planes.subsampling.factors();
-    for (number, plane) in planes.planes.iter().enumerate() {
-        let (across, down) = if number == 0 { (1, 1) } else { (across, down) };
+    for (channel, plane) in CHANNELS.into_iter().zip(&planes.planes) {
+        let (across, down) = match channel {
+            Channel::Luma => (1, 1),
+            _ => (across, down),
+        };
         let width = usize::from(w).div_ceil(across);
         let height = usize::from(h).div_ceil(down);
         if plane.stride < width {
             return Err(EncodeError::PlaneStride {
-                plane: number,
+                plane: channel,
                 width,
                 stride: plane.stride,
             });
@@ -518,10 +526,10 @@ pub fn encode_ycbcr8_planes(
             .stride
             .checked_mul(height - 1)
             .and_then(|before| before.checked_add(width))
-            .ok_or(EncodeError::TooLarge)?;
+            .ok_or(EncodeError::OutOfMemory)?;
         if plane.samples.len() < expected {
             return Err(EncodeError::PlaneLength {
-                plane: number,
+                plane: channel,
                 expected,
                 actual: plane.samples.len(),
             });

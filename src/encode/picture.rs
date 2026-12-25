@@ -636,7 +636,7 @@ fn zeroed(length: usize) -> Result<Vec<u8>, EncodeError> {
     let mut samples = Vec::new();
     samples
         .try_reserve_exact(length)
-        .map_err(|_| EncodeError::TooLarge)?;
+        .map_err(|_| EncodeError::OutOfMemory)?;
     samples.resize(length, 0);
     Ok(samples)
 }
@@ -659,7 +659,7 @@ pub(super) fn quantizers(
         QuantTables::AnnexK => [&ANNEX_K_LUMA, &ANNEX_K_CHROMA],
         QuantTables::ImageMagick => [&IMAGE_MAGICK; 2],
         QuantTables::Jpegli => {
-            let halved = subsampling == Some(Subsampling::S420);
+            let halved = subsampling == Some(Subsampling::I420);
             let tables = jpegli::tables(count, quality, halved);
             return tables.map(Quantizer::of).collect();
         }
@@ -750,7 +750,7 @@ impl<'a> Picture<'a> {
 
         let (width, height) = (usize::from(width), usize::from(height));
         if memory(options, width, height, subsampling).is_none() {
-            return Err(EncodeError::TooLarge);
+            return Err(EncodeError::OutOfMemory);
         }
         let zones = options.is_adaptive().then(|| {
             let tables: Vec<_> = quantizers.iter().map(|quantizer| quantizer.table).collect();
@@ -782,7 +782,7 @@ impl<'a> Picture<'a> {
             let mut blocks = Vec::new();
             blocks
                 .try_reserve_exact(stride * vertical * kept)
-                .map_err(|_| EncodeError::TooLarge)?;
+                .map_err(|_| EncodeError::OutOfMemory)?;
             components.push(Component {
                 horizontal,
                 vertical,
@@ -803,7 +803,7 @@ impl<'a> Picture<'a> {
             width,
             height,
             rows: 0,
-            subsampling: subsampling.unwrap_or(Subsampling::S444),
+            subsampling: subsampling.unwrap_or(Subsampling::I444),
             components,
             levels,
             field,
@@ -843,20 +843,20 @@ impl<'a> Picture<'a> {
         let last = self.rows + 1 == self.height;
         let [cb0, cr0, cb1, cr1] = &mut self.wide;
         match self.subsampling {
-            Subsampling::S444 => {
+            Subsampling::I444 => {
                 let (cb, cr) = (cb.next_row(), cr.next_row());
                 convert(row, luma, cb, cr);
                 fill_right(cb, width);
                 fill_right(cr, width);
             }
-            Subsampling::S422 => {
+            Subsampling::I422 => {
                 convert(row, luma, cb0, cr0);
                 fill_right(cb0, width);
                 fill_right(cr0, width);
                 samples::halve_width(cb0, cb.next_row());
                 samples::halve_width(cr0, cr.next_row());
             }
-            Subsampling::S420 => {
+            Subsampling::I420 => {
                 let (wide_cb, wide_cr) = if odd {
                     (&mut *cb1, &mut *cr1)
                 } else {

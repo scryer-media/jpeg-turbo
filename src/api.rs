@@ -26,10 +26,11 @@ pub const MAX_DIMENSION: u32 = 65_535;
 /// The most pixels a picture may have under the default [`DecodeLimits`].
 pub const MAX_PIXELS: u64 = 100_000_000;
 
-/// Whether decoding uses vector kernels on this processor.
+/// Whether decoding and encoding use vector kernels on this processor.
 ///
-/// They are for AVX2, SSE4.1 and SSE2 on x86 and for NEON on AArch64. The
-/// pixels are the same with and without them; only the time differs.
+/// They are for AVX2, SSE4.1 and SSE2 on x86 and for NEON on AArch64, and in the
+/// encoder for AVX-512 too. On 32-bit x86 only decoding has any. The pixels and
+/// the files are the same with and without them; only the time differs.
 #[must_use]
 pub fn uses_assembly() -> bool {
     adapter::uses_kernels()

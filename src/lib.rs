@@ -114,8 +114,8 @@ pub use decoder::{
     RawImcuRowStatus, ScanlineDecodeSession, ScanlineReadStatus, ScanlineStatus,
 };
 pub use encode::{
-    Effort, EncodeError, EncodeOptions, InputPlane, InputPlanes, Metadata, QuantTables, RowEncoder,
-    Scans, Subsampling, encode_gray8, encode_rgb8, encode_rgba8, encode_ycbcr8_planes,
+    Effort, EncodeError, EncodeOptions, InputPlane, InputPlanes, MetadataKind, QuantTables,
+    RowEncoder, Scans, Subsampling, encode_gray8, encode_rgb8, encode_rgba8, encode_ycbcr8_planes,
 };
 pub use errors::{DecodeErrors, UnsupportedSchemes};
 pub use marker::Marker;

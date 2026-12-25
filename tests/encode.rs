@@ -1,12 +1,12 @@
 //! What the encoder writes, read back by the decoder of this crate.
 
 use jpeg_turbo::{
-    ColorSpace, DecoderOptions, Effort, EncodeError, EncodeOptions, InputPlane, InputPlanes,
-    JpegDecoder, Metadata, QuantTables, RowEncoder, Scans, Subsampling, ZCursor, encode_gray8,
-    encode_rgb8, encode_rgba8, encode_ycbcr8_planes,
+    Channel, ColorSpace, DecoderOptions, Effort, EncodeError, EncodeOptions, InputPlane,
+    InputPlanes, JpegDecoder, MetadataKind, QuantTables, RowEncoder, Scans, Subsampling, ZCursor,
+    encode_gray8, encode_rgb8, encode_rgba8, encode_ycbcr8_planes,
 };
 
-const SUBSAMPLINGS: [Subsampling; 3] = [Subsampling::S444, Subsampling::S422, Subsampling::S420];
+const SUBSAMPLINGS: [Subsampling; 3] = [Subsampling::I444, Subsampling::I422, Subsampling::I420];
 
 struct Image {
     name: String,
@@ -154,9 +154,9 @@ fn encode(image: &Image, options: &EncodeOptions<'_>) -> Vec<u8> {
 /// Planes of a smooth picture, with rows further apart than they are long.
 fn planes(subsampling: Subsampling, width: usize, height: usize) -> [(Vec<u8>, usize, usize); 3] {
     let (across, down) = match subsampling {
-        Subsampling::S444 => (1, 1),
-        Subsampling::S422 => (2, 1),
-        Subsampling::S420 => (2, 2),
+        Subsampling::I444 => (1, 1),
+        Subsampling::I422 => (2, 1),
+        Subsampling::I420 => (2, 2),
     };
     [(1, 1, 50), (across, down, 90), (across, down, 140)].map(|(across, down, base)| {
         let (width, height) = (width.div_ceil(across), height.div_ceil(down));
@@ -221,7 +221,7 @@ fn every_mode_size_and_input_is_read_back() {
                     let luma: Vec<u8> = found.iter().step_by(3).copied().collect();
                     let score = psnr(&expected, &luma);
                     assert!(score > floor, "planes, {context}: {score}");
-                    if subsampling == Subsampling::S444 {
+                    if subsampling == Subsampling::I444 {
                         for plane in [1, 2] {
                             let expected: Vec<u8> = own[plane]
                                 .0
@@ -307,13 +307,13 @@ fn metadata_that_is_too_long_is_refused() {
     let data = vec![1; 65_519 * 255 + 1];
     let error = |options: &EncodeOptions<'_>| encode_rgb8(&image.pixels, 8, 8, options).err();
     for (metadata, limit) in [
-        (Metadata::Exif, 65_527),
-        (Metadata::Xmp, 65_504),
-        (Metadata::IccProfile, 65_519 * 255),
+        (MetadataKind::Exif, 65_527),
+        (MetadataKind::Xmp, 65_504),
+        (MetadataKind::IccProfile, 65_519 * 255),
     ] {
         let with = |length| match metadata {
-            Metadata::Exif => options.with_exif(&data[..length]),
-            Metadata::Xmp => options.with_xmp(&data[..length]),
+            MetadataKind::Exif => options.with_exif(&data[..length]),
+            MetadataKind::Xmp => options.with_xmp(&data[..length]),
             _ => options.with_icc_profile(&data[..length]),
         };
         assert_eq!(error(&with(limit)), None);
@@ -338,7 +338,7 @@ fn more_quality_is_never_worse() {
         let mut before = vec![0.0; images.len() + 1];
         for quality in [10, 25, 40, 55, 70, 85, 95, 100] {
             let options = EncodeOptions::new(quality)
-                .with_subsampling(Subsampling::S444)
+                .with_subsampling(Subsampling::I444)
                 .with_trellis(trellis);
             let (mut all, mut all_found) = (Vec::new(), Vec::new());
             let mut scores = Vec::new();
@@ -457,7 +457,7 @@ fn an_effort_stands_for_four_options() {
 #[test]
 fn quality_decides_the_subsampling() {
     let image = smooth(32, 32);
-    for (quality, subsampling) in [(79, Subsampling::S420), (80, Subsampling::S444)] {
+    for (quality, subsampling) in [(79, Subsampling::I420), (80, Subsampling::I444)] {
         let options = EncodeOptions::new(quality);
         assert!(encode(&image, &options) == encode(&image, &options.with_subsampling(subsampling)));
     }
@@ -594,7 +594,7 @@ fn wrong_input_is_an_error() {
     let samples = [0; 16];
     let plane = |length, stride| InputPlane::new(&samples[..length], stride);
     let encode = |planes| {
-        let planes = InputPlanes::new(Subsampling::S420, planes);
+        let planes = InputPlanes::new(Subsampling::I420, planes);
         encode_ycbcr8_planes(&planes, 3, 3, &options).err()
     };
     let chroma = plane(4, 2);
@@ -603,7 +603,7 @@ fn wrong_input_is_an_error() {
     assert_eq!(
         encode([plane(9, 3), plane(4, 1), chroma]),
         Some(EncodeError::PlaneStride {
-            plane: 1,
+            plane: Channel::Cb,
             width: 2,
             stride: 1
         })
@@ -611,7 +611,7 @@ fn wrong_input_is_an_error() {
     assert_eq!(
         encode([plane(9, 3), chroma, plane(3, 2)]),
         Some(EncodeError::PlaneLength {
-            plane: 2,
+            plane: Channel::Cr,
             expected: 4,
             actual: 3
         })

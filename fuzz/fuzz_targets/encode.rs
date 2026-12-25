@@ -125,9 +125,9 @@ fn options<'a>(input: &Input<'a>) -> EncodeOptions<'a> {
     };
     match input.subsampling.map(|number| number % 3) {
         None => options,
-        Some(0) => options.with_subsampling(Subsampling::S420),
-        Some(1) => options.with_subsampling(Subsampling::S422),
-        Some(_) => options.with_subsampling(Subsampling::S444),
+        Some(0) => options.with_subsampling(Subsampling::I420),
+        Some(1) => options.with_subsampling(Subsampling::I422),
+        Some(_) => options.with_subsampling(Subsampling::I444),
     }
 }
 

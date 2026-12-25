@@ -124,7 +124,7 @@ fn hash(image: &Image, options: EncodeOptions<'_>, trellis: &[bool]) -> u64 {
 fn add_files(hash: &mut Hash, image: &Image, options: EncodeOptions<'_>) {
     let gray: Vec<u8> = image.pixels.iter().step_by(3).copied().collect();
     let (width, height) = (image.width, image.height);
-    for subsampling in [Subsampling::S444, Subsampling::S422, Subsampling::S420] {
+    for subsampling in [Subsampling::I444, Subsampling::I422, Subsampling::I420] {
         let options = options.with_subsampling(subsampling);
         hash.add_file(&encode_rgb8(&image.pixels, width, height, &options).unwrap());
     }
@@ -373,7 +373,7 @@ fn a_large_picture_is_the_recorded_one() {
         }
         hash.0
     };
-    let options = EncodeOptions::new(70).with_subsampling(Subsampling::S420);
+    let options = EncodeOptions::new(70).with_subsampling(Subsampling::I420);
     let found = hash(options.with_quant_tables(QuantTables::ImageMagick));
     assert_eq!(found, LARGE, "{found:#018X}");
     let options = options.with_quant_tables(QuantTables::Jpegli);

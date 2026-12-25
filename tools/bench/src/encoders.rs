@@ -119,7 +119,7 @@ fn here(threads: u16) -> Vec<Box<dyn Encoder>> {
     ];
     let mut encoders: Vec<Box<dyn Encoder>> = Vec::new();
     for (setting, set) in settings {
-        for (name, subsampling) in [("4:2:0", Subsampling::S420), ("4:4:4", Subsampling::S444)] {
+        for (name, subsampling) in [("4:2:0", Subsampling::I420), ("4:4:4", Subsampling::I444)] {
             encoders.push(Box::new(Here {
                 name: format!("jpeg-turbo {setting} {name}"),
                 subsampling,

@@ -115,7 +115,7 @@ mod tests {
             Effort::Fastest,
         ] {
             for quality in [30, 75, 95] {
-                for subsampling in [Subsampling::S420, Subsampling::S444] {
+                for subsampling in [Subsampling::I420, Subsampling::I444] {
                     let options = EncodeOptions::new(quality)
                         .with_effort(effort)
                         .with_subsampling(subsampling);

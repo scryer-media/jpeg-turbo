@@ -1,53 +1,87 @@
-//! What can go wrong.
+//! Why a picture was not encoded.
 
 use std::{error::Error, fmt};
 
-/// Metadata that a file can hold.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+use crate::Channel;
+
+/// A kind of metadata that a file can hold, for [`EncodeError::MetadataLength`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
-pub enum Metadata {
+pub enum MetadataKind {
+    /// An ICC profile.
     IccProfile,
+    /// Exif data.
     Exif,
+    /// An XMP packet.
     Xmp,
 }
 
 /// Why a picture was not encoded.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum EncodeError {
-    /// The width and the height must be from 1 to 65535.
-    Dimensions { width: u32, height: u32 },
-    /// The quality must be from 1 to 100.
+    /// The width or the height is zero or over
+    /// [`MAX_DIMENSION`](crate::MAX_DIMENSION).
+    Dimensions {
+        /// The width asked for.
+        width: u32,
+        /// The height asked for.
+        height: u32,
+    },
+    /// The quality is not from 1 to 100.
     Quality(u8),
-    /// The pixels are not as many bytes as the size of the picture needs.
-    BufferLength { expected: usize, actual: usize },
-    /// The bytes pushed are not whole rows. `expected` is the length of one
-    /// row.
-    RowLength { expected: usize, actual: usize },
-    /// More rows were pushed than the picture has, or too few when it was
-    /// finished.
-    RowCount { expected: u32, actual: u64 },
-    /// The rows of a plane are longer than its stride. The planes are numbered
-    /// from 0.
+    /// The buffer of the pixels has the wrong size.
+    BufferLength {
+        /// The bytes the picture needs.
+        expected: usize,
+        /// The bytes the buffer holds.
+        actual: usize,
+    },
+    /// What was pushed to a [`RowEncoder`](crate::RowEncoder) is not whole rows.
+    RowLength {
+        /// The bytes of one row.
+        expected: usize,
+        /// The bytes pushed.
+        actual: usize,
+    },
+    /// A [`RowEncoder`](crate::RowEncoder) was pushed more rows than its picture
+    /// has, or was finished before it had them all.
+    RowCount {
+        /// The rows of the picture.
+        expected: u32,
+        /// The rows there would have been after the push, or those that had
+        /// come when it was finished.
+        actual: u64,
+    },
+    /// The rows of a plane are closer together than they are long.
     PlaneStride {
-        plane: usize,
+        /// The plane.
+        plane: Channel,
+        /// The samples in a row.
         width: usize,
+        /// The stride given.
         stride: usize,
     },
-    /// A plane has too few samples.
+    /// A plane ends before its last row does.
     PlaneLength {
-        plane: usize,
+        /// The plane.
+        plane: Channel,
+        /// The samples its size and stride call for, at least.
         expected: usize,
+        /// The samples it holds.
         actual: usize,
     },
     /// Metadata is longer than a JPEG file can hold.
     MetadataLength {
-        metadata: Metadata,
+        /// Which it is.
+        metadata: MetadataKind,
+        /// The most bytes a file can hold of it.
         limit: usize,
+        /// The bytes given.
         actual: usize,
     },
-    /// There is not enough memory for the picture.
-    TooLarge,
+    /// There is no memory for the picture.
+    OutOfMemory,
 }
 
 impl fmt::Display for EncodeError {
@@ -72,29 +106,32 @@ impl fmt::Display for EncodeError {
                 stride,
             } => write!(
                 f,
-                "plane {plane} is {width} samples wide, more than its stride of {stride}"
+                "the {plane:?} plane is {width} samples wide, more than its stride of {stride}"
             ),
             Self::PlaneLength {
                 plane,
                 expected,
                 actual,
-            } => write!(f, "plane {plane} needs {expected} samples, not {actual}"),
+            } => write!(
+                f,
+                "the {plane:?} plane needs {expected} samples, not {actual}"
+            ),
             Self::MetadataLength {
                 metadata,
                 limit,
                 actual,
             } => {
                 let name = match metadata {
-                    Metadata::IccProfile => "ICC profile",
-                    Metadata::Exif => "Exif data",
-                    Metadata::Xmp => "XMP packet",
+                    MetadataKind::IccProfile => "ICC profile",
+                    MetadataKind::Exif => "Exif data",
+                    MetadataKind::Xmp => "XMP packet",
                 };
                 write!(
                     f,
                     "the {name} is {actual} bytes; a file holds at most {limit}"
                 )
             }
-            Self::TooLarge => f.write_str("there is not enough memory for the picture"),
+            Self::OutOfMemory => f.write_str("there is not enough memory for the picture"),
         }
     }
 }

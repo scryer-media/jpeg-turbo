@@ -85,7 +85,7 @@ fn picture(width: usize, height: usize, detail: f32) -> Vec<u8> {
 /// The picture before its coefficients are coded.
 fn transformed<'a>(options: &EncodeOptions<'a>, pixels: &[u8], width: usize) -> Picture<'a> {
     let height = pixels.len() / width / 3;
-    let subsampling = Some(Subsampling::S444);
+    let subsampling = Some(Subsampling::I444);
     let size = [width, height].map(|side| u16::try_from(side).expect("a small picture"));
     let mut picture = Picture::new(options, size[0], size[1], subsampling).expect("it fits");
     for row in pixels.chunks_exact(width * 3) {
@@ -474,7 +474,7 @@ fn speed_of_pictures() {
     for (width, height, rounds) in [(500, 750, 25), (1280, 720, 15), (3840, 2160, 7)] {
         for (kind, detail) in [("smooth", 0.0), ("detailed", 0.9)] {
             let pixels = picture(width, height, detail);
-            for subsampling in [Subsampling::S420, Subsampling::S444] {
+            for subsampling in [Subsampling::I420, Subsampling::I444] {
                 for effort in [
                     Effort::Best,
                     Effort::Balanced,

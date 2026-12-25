@@ -3,7 +3,7 @@
 //! specification, part 3.
 
 use super::{
-    EncodeError, EncodeOptions, Metadata,
+    EncodeError, EncodeOptions, MetadataKind,
     bits::{AC, TABLES},
     entropy::Scan,
     huffman::Table,
@@ -52,9 +52,13 @@ pub(super) fn check(options: &EncodeOptions<'_>) -> Result<(), EncodeError> {
         _ => Ok(()),
     };
     let exif = options.exif.map(exif_body);
-    check(Metadata::Exif, exif, SEGMENT - EXIF.len())?;
-    check(Metadata::Xmp, options.xmp, SEGMENT - XMP.len())?;
-    check(Metadata::IccProfile, options.icc_profile, ICC_CHUNK * 255)
+    check(MetadataKind::Exif, exif, SEGMENT - EXIF.len())?;
+    check(MetadataKind::Xmp, options.xmp, SEGMENT - XMP.len())?;
+    check(
+        MetadataKind::IccProfile,
+        options.icc_profile,
+        ICC_CHUNK * 255,
+    )
 }
 
 /// Appends a segment. The parts together are no longer than [`SEGMENT`].
