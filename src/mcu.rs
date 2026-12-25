@@ -18,6 +18,7 @@ use crate::bitstream::BitStream;
 use crate::components::SampleRatios;
 use crate::decoder::{HeaderAppendStateSnapshot, MAX_COMPONENTS, McuDecodeOutput};
 use crate::errors::DecodeErrors;
+use crate::huffman::HuffmanTable;
 use crate::marker::Marker;
 use crate::mcu_prog::get_marker;
 use crate::misc::{calculate_padded_width, setup_component_params};
@@ -135,7 +136,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 )));
             };
             let _ = BitStream::get_dc_ac_tables(
-                &mut self.entropy_tables,
+                &self.entropy_tables,
                 component.dc_huff_table,
                 component.ac_huff_table,
             )?;
@@ -1454,52 +1455,44 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             && z_scans.iter().all(|&k| self.components[k].needed)
         {
             #[derive(Clone, Copy)]
-            struct FastBlockDesc {
+            struct FastBlockDesc<'a> {
                 comp_idx: usize,
                 row_base: usize,
                 col_base: usize,
                 col_step: usize,
                 stride: usize,
-                dc_idx: usize,
-                ac_idx: usize,
+                dc_table: &'a HuffmanTable,
+                ac_table: &'a HuffmanTable,
             }
 
-            let mut fast_blocks = [FastBlockDesc {
-                comp_idx: 0,
-                row_base: 0,
-                col_base: 0,
-                col_step: 8,
-                stride: 8,
-                dc_idx: 0,
-                ac_idx: 0,
-            }; 10];
+            let mut fast_blocks = [None; 10];
             let mut n_blocks = 0usize;
             for &k in z_scans {
                 let comp = &self.components[k];
                 let stride = comp.width_stride;
                 let dc_idx = comp.dc_huff_table % MAX_COMPONENTS;
                 let ac_idx = comp.ac_huff_table % MAX_COMPONENTS;
-                let _ = BitStream::get_dc_ac_tables(&mut self.entropy_tables, dc_idx, ac_idx)?;
+                let (dc_table, ac_table) =
+                    BitStream::get_dc_ac_tables(&self.entropy_tables, dc_idx, ac_idx)?;
                 let v_cnt = if SAMPLED { comp.vertical_sample } else { 1 };
                 let h_cnt = if SAMPLED { comp.horizontal_sample } else { 1 };
                 let col_step = h_cnt * 8;
                 for v_samp in 0..v_cnt {
                     let row_base = if SAMPLED { stride * (v_samp * 8) } else { 0 };
                     for h_samp in 0..h_cnt {
-                        fast_blocks[n_blocks] = FastBlockDesc {
+                        fast_blocks[n_blocks] = Some(FastBlockDesc {
                             comp_idx: k,
                             row_base,
                             col_base: if SAMPLED { h_samp * 8 } else { 0 },
                             col_step,
                             stride,
-                            dc_idx,
-                            ac_idx,
-                        };
+                            dc_table,
+                            ac_table,
+                        });
                         n_blocks += 1;
                     }
                 }
             }
-            let fast_blocks = &fast_blocks[..n_blocks];
 
             for j in start_col..scan_du_width {
                 stream.begin_mcu();
@@ -1518,7 +1511,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     }
                     break;
                 }
-                for blk in fast_blocks {
+                for blk in fast_blocks.iter().flatten() {
                     if prev_len <= 1 {
                         tmp[0] = 0;
                     } else if prev_len <= 10 {
@@ -1528,14 +1521,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     }
 
                     let component = &mut self.components[blk.comp_idx];
-                    let (dc_table, ac_table) = BitStream::get_dc_ac_tables(
-                        &mut self.entropy_tables,
-                        blk.dc_idx,
-                        blk.ac_idx,
-                    )?;
+                    let (dc_table, ac_table) = (blk.dc_table, blk.ac_table);
                     let qt_table = &component.quantization_table;
 
-                    let fast_len = stream.decode_mcu_block_fast(
+                    let fast_len = stream.decode_mcu_block_fast::<false, _>(
                         &mut self.stream,
                         dc_table,
                         ac_table,
@@ -1694,7 +1683,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 let component = &mut self.components[k];
 
                 let (dc_table, ac_table) = BitStream::get_dc_ac_tables(
-                    &mut self.entropy_tables,
+                    &self.entropy_tables,
                     component.dc_huff_table % MAX_COMPONENTS,
                     component.ac_huff_table % MAX_COMPONENTS,
                 )?;
@@ -1990,54 +1979,46 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
         Some((|| {
             #[derive(Clone, Copy)]
-            struct ScaledFastBlockDesc {
+            struct ScaledFastBlockDesc<'a> {
                 comp_idx: usize,
-                dc_idx: usize,
-                ac_idx: usize,
+                dc_table: &'a HuffmanTable,
+                ac_table: &'a HuffmanTable,
                 h_cnt: usize,
                 h_samp: usize,
                 v_cnt: usize,
                 v_samp: usize,
             }
 
-            let mut fast_blocks = [ScaledFastBlockDesc {
-                comp_idx: 0,
-                dc_idx: 0,
-                ac_idx: 0,
-                h_cnt: 1,
-                h_samp: 0,
-                v_cnt: 1,
-                v_samp: 0,
-            }; 10];
+            let mut fast_blocks = [None; 10];
             let mut n_blocks = 0usize;
             for &k in z_scans {
                 let comp = &self.components[k];
                 let dc_idx = comp.dc_huff_table % MAX_COMPONENTS;
                 let ac_idx = comp.ac_huff_table % MAX_COMPONENTS;
-                let _ = BitStream::get_dc_ac_tables(&mut self.entropy_tables, dc_idx, ac_idx)?;
+                let (dc_table, ac_table) =
+                    BitStream::get_dc_ac_tables(&self.entropy_tables, dc_idx, ac_idx)?;
                 let v_cnt = if sampled { comp.vertical_sample } else { 1 };
                 let h_cnt = if sampled { comp.horizontal_sample } else { 1 };
                 for v_samp in 0..v_cnt {
                     for h_samp in 0..h_cnt {
-                        fast_blocks[n_blocks] = ScaledFastBlockDesc {
+                        fast_blocks[n_blocks] = Some(ScaledFastBlockDesc {
                             comp_idx: k,
-                            dc_idx,
-                            ac_idx,
+                            dc_table,
+                            ac_table,
                             h_cnt,
                             h_samp,
                             v_cnt,
                             v_samp,
-                        };
+                        });
                         n_blocks += 1;
                     }
                 }
             }
-            let fast_blocks = &fast_blocks[..n_blocks];
             let mut prev_len: u16 = 64;
 
             for j in start_col..scan_du_width {
                 stream.begin_mcu();
-                for blk in fast_blocks {
+                for blk in fast_blocks.iter().flatten() {
                     if prev_len <= 1 {
                         tmp[0] = 0;
                     } else if prev_len <= 10 {
@@ -2047,14 +2028,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     }
 
                     let component = &mut self.components[blk.comp_idx];
-                    let (dc_table, ac_table) = BitStream::get_dc_ac_tables(
-                        &mut self.entropy_tables,
-                        blk.dc_idx,
-                        blk.ac_idx,
-                    )?;
+                    let (dc_table, ac_table) = (blk.dc_table, blk.ac_table);
                     let qt_table = &component.quantization_table;
 
-                    let fast_len = stream.decode_mcu_block_fast(
+                    let fast_len = stream.decode_mcu_block_fast::<false, _>(
                         &mut self.stream,
                         dc_table,
                         ac_table,

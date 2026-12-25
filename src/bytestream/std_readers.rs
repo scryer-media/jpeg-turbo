@@ -75,6 +75,13 @@ impl<T: io::BufRead + io::Seek> ZByteReaderTrait for T {
     fn peek_window(&mut self) -> &[u8] {
         self.fill_buf().unwrap_or(&[])
     }
+
+    // Seeking may throw the buffer away.
+    #[inline(always)]
+    fn take_window(&mut self, count: usize) -> Result<(), ZByteIoError> {
+        self.consume(count);
+        Ok(())
+    }
 }
 
 impl<T: AsRef<[u8]>> std::io::Read for ZCursor<T> {

@@ -133,6 +133,12 @@ impl<T: ZByteReaderTrait> ZReader<T> {
     pub fn window(&mut self) -> &[u8] {
         self.inner.peek_window()
     }
+
+    /// Moves past the first `count` bytes of [`window`](Self::window).
+    #[inline(always)]
+    pub(crate) fn take_window(&mut self, count: usize) -> Result<(), ZByteIoError> {
+        self.inner.take_window(count)
+    }
     /// Skip ahead ignoring `num` bytes
     ///
     /// For more advanced seek methods see [Self::seek] that allows

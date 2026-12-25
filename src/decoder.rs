@@ -308,6 +308,17 @@ pub(crate) struct EntropyTables {
     pub(crate) ac_huffman: [Option<Arc<HuffmanTable>>; MAX_COMPONENTS],
 }
 
+impl EntropyTables {
+    /// Frees what only baseline scans use.
+    fn drop_steps(&mut self) {
+        for table in self.dc_huffman.iter_mut().chain(&mut self.ac_huffman) {
+            if let Some(table) = table {
+                Arc::make_mut(table).steps = None;
+            }
+        }
+    }
+}
+
 /// A JPEG Decoder Instance.
 #[allow(clippy::upper_case_acronyms, clippy::struct_excessive_bools)]
 pub struct JpegDecoder<T> {
@@ -556,6 +567,24 @@ impl ProgressiveCoefficients {
         let start = index * DCT_BLOCK;
         let values = self.values.get_mut(start..start + DCT_BLOCK)?;
         Some((values.try_into().ok()?, nonzero))
+    }
+
+    /// The `count` blocks of the image from `first` on, without their
+    /// coefficients if those are not kept, and their masks.
+    #[inline(always)]
+    pub(crate) fn blocks(
+        &mut self,
+        first: usize,
+        count: usize,
+    ) -> Option<(Option<&mut [[i16; DCT_BLOCK]]>, &mut [u64])> {
+        let first = first.checked_sub(self.first)?;
+        let end = first.checked_add(count)?;
+        let nonzero = self.nonzero.get_mut(first..end)?;
+        if self.map_only {
+            return Some((None, nonzero));
+        }
+        let (blocks, _) = self.values.as_chunks_mut();
+        Some((Some(blocks.get_mut(first..end)?), nonzero))
     }
 
     /// The DC coefficient of block `index` of the image.
@@ -3244,6 +3273,9 @@ where
                 // get components
                 parse_start_of_frame(marker, self)?;
                 self.is_progressive = is_progressive;
+                if is_progressive {
+                    self.entropy_tables.drop_steps();
+                }
             }
             // Start of Frame Segments not supported
             Marker::SOF(v) => {

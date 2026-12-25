@@ -92,6 +92,7 @@ pub use plan::RowsPlan;
 pub use sink::PlaneRows;
 
 mod alloc_util;
+mod bit_window;
 mod bitstream;
 mod bytestream;
 mod cancel;

@@ -960,7 +960,18 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             if cancel.is_cancelled() {
                 return Err(DecodeErrors::Cancelled);
             }
-            for j in 0..mcu_width {
+            let mut j = 0;
+            while j < mcu_width {
+                j += self.decode_ac_blocks::<false>(
+                    stream,
+                    coefficients,
+                    ac_pos,
+                    i * width_stride + j,
+                    mcu_width - j,
+                )?;
+                if j == mcu_width {
+                    break;
+                }
                 if *stream.eob_run() > 0 {
                     // handle EOB runs here.
                     *stream.eob_run() -= 1;
@@ -976,6 +987,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
                 self.todo -= 1;
                 self.handle_rst_main(stream)?;
+                j += 1;
             }
         }
         Ok(())
@@ -1001,7 +1013,18 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             if cancel.is_cancelled() {
                 return Err(DecodeErrors::Cancelled);
             }
-            for j in 0..mcu_width {
+            let mut j = 0;
+            while j < mcu_width {
+                j += self.decode_ac_blocks::<true>(
+                    stream,
+                    coefficients,
+                    ac_pos,
+                    i * width_stride + j,
+                    mcu_width - j,
+                )?;
+                if j == mcu_width {
+                    break;
+                }
                 let index = j + i * width_stride;
                 let (data, nonzero) = coefficients
                     .block(index)
@@ -1012,9 +1035,32 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
                 self.todo -= 1;
                 self.handle_rst_main(stream)?;
+                j += 1;
             }
         }
         Ok(())
+    }
+
+    /// Decodes up to `count` blocks of an AC scan, from `first` on, for as long
+    /// as neither a marker nor a restart is near. Returns how many.
+    fn decode_ac_blocks<const REFINE: bool>(
+        &mut self,
+        stream: &mut BitStream,
+        coefficients: &mut ProgressiveCoefficients,
+        ac_pos: usize,
+        first: usize,
+        count: usize,
+    ) -> Result<usize, DecodeErrors> {
+        // The block that a restart comes after is left out.
+        let count = count.min(self.todo.saturating_sub(1));
+        let Some((blocks, nonzero)) = coefficients.blocks(first, count) else {
+            return Ok(0);
+        };
+        let table = BitStream::get_ac_table(&mut self.entropy_tables, ac_pos)?;
+        let done =
+            stream.decode_ac_blocks::<REFINE, _>(&mut self.stream, table, blocks, nonzero)?;
+        self.todo -= done;
+        Ok(done)
     }
 
     pub(crate) fn parse_dc_first_interleaved(
@@ -1158,7 +1204,16 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         self.handle_rst_main_inner(stream).map(|_| ())
     }
 
+    #[inline(always)]
     fn handle_rst_main_inner(&mut self, stream: &mut BitStream) -> Result<bool, DecodeErrors> {
+        if self.todo == 0 {
+            self.handle_due_rst(stream)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn handle_due_rst(&mut self, stream: &mut BitStream) -> Result<bool, DecodeErrors> {
         if self.todo == 0 {
             stream.refill(&mut self.stream)?;
         }

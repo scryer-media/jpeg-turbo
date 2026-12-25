@@ -77,4 +77,11 @@ pub trait ZByteReaderTrait {
     fn peek_window(&mut self) -> &[u8] {
         &[]
     }
+
+    /// Moves past the first `count` bytes of what
+    /// [`peek_window`](Self::peek_window) gave.
+    #[inline(always)]
+    fn take_window(&mut self, count: usize) -> Result<(), ZByteIoError> {
+        self.z_seek(ZSeekFrom::Current(count as i64)).map(|_| ())
+    }
 }

@@ -47,6 +47,10 @@ Decoding:
   damage does.
 - Kernels for SSE2 and SSE4.1 in every stage that has one for AVX2, for x86
   CPUs without AVX2. zune-jpeg has none.
+- The Huffman codes of an image that is in memory are read from a window of
+  several bytes, up to two coefficients at a time in baseline images.
+  `ZByteReaderTrait::take_window` hands the window out; a reader without one
+  is read as before.
 
 From the later work of zune-image:
 
