@@ -229,6 +229,10 @@ impl HuffmanTable {
     pub(crate) const PROGRESSIVE_BYTES: usize =
         size_of::<Self>() + size_of::<[i16; 1 << HUFF_LOOKAHEAD]>();
 
+    /// The most a table of any image takes.
+    pub(crate) const MOST_BYTES: usize =
+        Self::PROGRESSIVE_BYTES + size_of::<[Steps; 1 << STEP_LOOKAHEAD]>();
+
     pub fn new(
         codes: &[u8; 17],
         values: [u8; 256],

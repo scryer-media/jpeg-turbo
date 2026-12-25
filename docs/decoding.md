@@ -79,6 +79,10 @@ without the detail that does not fit. The transform reduces a subsampled
 component by less, so at a half the chroma of a 4:2:0 file has the size of the
 luma and nothing is left to upsample.
 
+Rows are made of a row of blocks at a time, as at the full size. The memory of a
+decode by rows gets smaller with the picture, down to that of the coefficients of
+a progressive file.
+
 For a resize, `scale_for(width, height, keep_at_least)` picks the smallest size
 that is still `keep_at_least` times the target on both sides. With 1 the resize
 never has to enlarge. A larger number leaves more of the reduction to the filter
@@ -92,6 +96,8 @@ or YCCK, before a smaller component is brought to the size of the picture and
 before colours are converted. Each call has the same part of the picture in every
 component, as `CodedRows::planes`.
 
+- The rows of a component are `PlaneRows::stride` bytes apart, which may be more
+  than its width.
 - The samples have 8 bits and the full range, and 128 is no colour in Cb and Cr.
 - The width and the height of a component are those of the picture times its
   sampling factor over the largest one, rounded up. `CodedRows::layout` names
@@ -106,9 +112,9 @@ component, as `CodedRows::planes`.
 ## Memory
 
 `Still::memory_estimate` gives the most bytes a `DecodeOutput` may have
-allocated at one time, from the headers alone. With `with_max_memory`, `read`
-refuses a file that no output is within the limit for, and each decode is
-refused before it starts when its own estimate is over it.
+allocated at one time, from the segments that `read` went over. With
+`with_max_memory`, `read` refuses a file that no output is within the limit for,
+and each decode is refused before it starts when its own estimate is over it.
 
 The estimate counts what the crate allocates and what it returns. It leaves out
 the caller's buffers, the bytes of the file, what the `Still` holds and the
@@ -117,25 +123,23 @@ stack. It has these parts:
 | Part | When |
 | --- | --- |
 | the pixels: 4, 3 or 1 bytes each | `to_rgba8`, `to_rgb8`, `to_gray8` |
-| a few rows of pixels, twice under `Truncated::Refuse` | `decode_pixel_rows`, `decode_rgb_rows` |
-| a few rows of each component | `decode_coded_rows` |
-| all components at the reduced size, 2 bytes for each sample | a decode at a reduced size, in every form |
-| a few rows of RGB | a file whose colours are not grey or YCbCr |
-| the samples of a row of blocks, and what brings them to one size | always |
-| the coefficients of the whole picture, 2 bytes for each stored sample and 8 for each block of 64 | a progressive file |
+| up to three rows of pixels | `decode_pixel_rows`, `decode_rgb_rows` |
+| a row of RGB | a file whose colours are not YCbCr |
+| a row of blocks of every component, 1 byte for each sample at the size decoded to | always |
+| another one that waits for the next | rows of pixels under `Truncated::Refuse`, and all but the last component in `decode_coded_rows` |
+| a few rows of 2 bytes for each sample, which bring the components to one size | every form but `decode_coded_rows` |
+| the coefficients of the whole picture, 2 bytes for each stored sample and 1 for each block of 64 | a progressive file |
 | the same at 4 bytes for each stored sample | a baseline file whose first scan does not have every component |
-| the metadata, about twice, and 128 KiB for tables | always |
+| the metadata, about twice, the longest segment, the Huffman tables, and 20 KiB | always |
 
 `write_rgba8`, `write_rgb8` and `write_gray8` put the pixels in the caller's
 buffer.
 
 A large progressive file that is taken in rows is decoded in bands when that
 takes less than its coefficients would. The scans are then gone over twice, for
-a map of 10 bytes for each block of 64 samples and then for a row of blocks at a
-time.
-This needs `Truncated::Refuse` and the full size, and
-`with_progressive_bands(false)` turns it off.
-The estimate is for the way that is taken.
+a map of 8 bytes for each block of 64 samples and then for a row of blocks at a
+time. This goes for every size, needs `Truncated::Refuse`, and is turned off by
+`with_progressive_bands(false)`. The estimate is for the way that is taken.
 
 ## Files that are cut short
 

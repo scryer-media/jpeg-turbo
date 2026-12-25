@@ -20,7 +20,7 @@ use crate::idct::scalar::{
     idct_scaled_4x4_sparse, idct_scaled_5x5, idct_scaled_6x6, idct_scaled_7x7, idct_scaled_10x10,
     idct_scaled_12x12, idct_scaled_14x14, idct_scaled_dc,
 };
-use crate::plan::PlanFrame;
+use crate::plan::{Emit, PlanFrame};
 use crate::sink::{PlaneFn, PlaneRows, RowFn, flow};
 use crate::worker::color_convert;
 
@@ -220,18 +220,18 @@ pub(crate) const fn scaled_block_size(
 }
 
 /// The bytes that a decode at a reduced size holds of samples, and of rows
-/// being made: by rows to `output`, or by the rows of every component for
-/// `None`. `waiting` as in [`Held::Rows`].
+/// being made.
 pub(crate) fn scaled_bytes(
     frame: &PlanFrame,
-    output: Option<ColorSpace>,
+    emit: Emit,
     scale: JpegScale,
-    waiting: bool,
 ) -> Option<(usize, usize)> {
+    let output = emit.colorspace();
     let shape = ScaledShape::new(frame, output.unwrap_or(ColorSpace::RGB), scale)?;
-    let held = match output {
-        Some(_) => Held::Rows { waiting },
-        None => Held::Planes,
+    let held = match emit {
+        Emit::Buffer(_) => Held::Rows { waiting: false },
+        Emit::Rows { waiting, .. } => Held::Rows { waiting },
+        Emit::Planes => Held::Planes,
     };
     let mut samples = 0_usize;
     let mut wide = 0_usize;

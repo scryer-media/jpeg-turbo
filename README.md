@@ -69,10 +69,10 @@ fn each_row(file: &[u8], mut take: impl FnMut(&[u8])) -> Result<(), DecodeError>
 | any of these at 1/2, 1/4 or 1/8 of the size | `Still::with_scale` before it |
 | in one call | `decode` |
 
-Rows take the least memory. A large progressive picture is then decoded in
-bands, which takes more time; `Still::with_progressive_bands(false)` turns that
-off. `Still::memory_estimate` gives the most memory each form of output may
-take.
+Rows take the least memory, at every size. A large progressive picture is then
+decoded in bands, which takes more time; `Still::with_progressive_bands(false)`
+turns that off. `Still::memory_estimate` gives the most memory each form of
+output may take.
 
 A resize to a much smaller picture can start from a reduced one.
 `Still::scale_for` picks the size, here one with at least twice the pixels the

@@ -58,8 +58,10 @@ unsafe impl GlobalAlloc for Counted {
 #[global_allocator]
 static ALLOCATOR: Counted = Counted;
 
-/// What an estimate may be over twice what was measured.
-const SLACK: u64 = 512 << 10;
+/// What an estimate may be over half more than what was measured.
+const SLACK: u64 = 160 << 10;
+/// And for each scan of a progressive file, whose tables are not known.
+const SCAN: u64 = 16 << 10;
 
 const OUTPUTS: [DecodeOutput; 9] = [
     DecodeOutput::WriteRgba8,
@@ -100,8 +102,9 @@ fn measure(still: &Still<'_>, output: DecodeOutput) -> (Result<(), DecodeError>,
 }
 
 /// Holds the estimate for every form of output, at every size, to what it
-/// takes.
-fn check(name: &str, still: &Still<'_>) {
+/// takes. `extra` is what it may be over that because of the scans or the
+/// metadata.
+fn check(name: &str, still: &Still<'_>, extra: u64) {
     for (scale, output) in SCALES
         .into_iter()
         .flat_map(|scale| OUTPUTS.map(|output| (scale, output)))
@@ -116,7 +119,7 @@ fn check(name: &str, still: &Still<'_>) {
             "{name}, {output:?}: took {taken}, estimated {estimate}"
         );
         assert!(
-            estimate <= 2 * taken + SLACK,
+            estimate <= taken + taken / 2 + SLACK + extra,
             "{name}, {output:?}: took {taken}, estimated {estimate}"
         );
     }
@@ -132,6 +135,16 @@ enum Scans {
     /// Progressive: one for DC, and one of these many for the AC of each
     /// component.
     Progressive(u8),
+}
+
+impl Scans {
+    /// What an estimate may be over for a file of this many components.
+    fn extra(self, components: usize) -> u64 {
+        match self {
+            Self::One | Self::Each => 0,
+            Self::Progressive(passes) => SCAN * (1 + u64::from(passes) * components as u64),
+        }
+    }
 }
 
 /// A grey picture of components with these sampling factors, whose every
@@ -219,13 +232,14 @@ fn picture(width: usize, height: usize, factors: &[u8], scans: Scans) -> Vec<u8>
 
 /// `file` with segments after its start marker.
 fn with_segments(file: &[u8], segments: &[(u8, Vec<u8>)]) -> Vec<u8> {
-    let mut out = file[..2].to_vec();
+    let start = file.len().min(2);
+    let mut out = file[..start].to_vec();
     for (marker, data) in segments {
         out.extend([0xFF, *marker]);
         out.extend(u16::try_from(data.len() + 2).unwrap().to_be_bytes());
         out.extend(data);
     }
-    out.extend(&file[2..]);
+    out.extend(&file[start..]);
     out
 }
 
@@ -257,8 +271,8 @@ fn baseline_pictures_take_no_more_than_estimated() {
                 let file = picture(width, height, factors, scans);
                 let still = read(&file, u64::MAX).unwrap();
                 let name = format!("{width}x{height}, {factors:x?}, {scans:?}");
-                check(&name, &still);
-                check(&name, &still.with_truncated(Truncated::Fill));
+                check(&name, &still, 0);
+                check(&name, &still.with_truncated(Truncated::Fill), 0);
             }
         }
     }
@@ -285,13 +299,15 @@ fn every_sampling_takes_no_more_than_estimated() {
                     check(
                         &format!("{width}x{height}, {factors:x?}, {scans:?}"),
                         &still,
+                        scans.extra(3),
                     );
                 }
                 Err(error) => assert_eq!(error, Unsupported::Sampling.into(), "{factors:x?}"),
             }
         }
     }
-    assert!(accepted > 1000, "{accepted}");
+    // 34 of the 64 mixes in each direction, for each of the four files.
+    assert_eq!(accepted, 4 * 34 * 34);
 }
 
 #[test]
@@ -300,12 +316,14 @@ fn progressive_pictures_take_no_more_than_estimated() {
     for factors in [GRAY, I444, I422, I440, I420, I411] {
         for passes in [1, 3] {
             for (width, height) in [(1999, 1333), (300, 200), (4001, 65)] {
-                let file = picture(width, height, factors, Scans::Progressive(passes));
+                let scans = Scans::Progressive(passes);
+                let extra = scans.extra(factors.len());
+                let file = picture(width, height, factors, scans);
                 let still = read(&file, u64::MAX).unwrap();
                 let name = format!("{width}x{height}, {factors:x?}, {passes} passes");
-                check(&name, &still);
-                check(&name, &still.clone().with_progressive_bands(false));
-                check(&name, &still.with_truncated(Truncated::Fill));
+                check(&name, &still, extra);
+                check(&name, &still.clone().with_progressive_bands(false), 0);
+                check(&name, &still.with_truncated(Truncated::Fill), 0);
             }
         }
     }
@@ -330,7 +348,7 @@ fn many_scans_take_no_more_than_estimated() {
     }
     file.extend([0xFF, 0xD9]);
     let still = read(&file, u64::MAX).unwrap();
-    check("many scans", &still);
+    check("many scans", &still, 100 * SCAN);
 }
 
 #[test]
@@ -350,7 +368,8 @@ fn other_colors_take_no_more_than_estimated() {
             let file = with_segments(&file, &[adobe(transform)]);
             let still = read(&file, u64::MAX).unwrap();
             assert_eq!(still.color(), color);
-            check(&format!("{color:?}, {factors:x?}, {scans:?}"), &still);
+            let name = format!("{color:?}, {factors:x?}, {scans:?}");
+            check(&name, &still, scans.extra(factors.len()));
         }
     }
 }
@@ -374,22 +393,121 @@ fn metadata_takes_no_more_than_estimated() {
     let file = with_segments(&picture(64, 64, I420, Scans::One), &segments);
     let still = read(&file, u64::MAX).unwrap();
     assert!(still.icc_profile().is_some());
-    check("metadata", &still);
+    let bytes = segments.iter().map(|segment| segment.1.len() as u64);
+    check("metadata", &still, bytes.sum());
+}
+
+/// Segments may fill the decoder's eight slots of Huffman tables, before each
+/// scan and more than once, and be as long as the format has them.
+#[test]
+fn tables_take_no_more_than_estimated() {
+    let _alone = alone();
+    let tables = |times: usize| {
+        let slots = [0, 1, 2, 3, 0x10, 0x11, 0x12, 0x13].into_iter();
+        let one = slots.flat_map(|slot| {
+            let mut table = vec![slot, 1];
+            table.extend([0; 16]);
+            table
+        });
+        let one: Vec<u8> = one.collect();
+        (0xC4, one.repeat(times))
+    };
+    let mut quantization = vec![0];
+    quantization.extend([8; 64]);
+    let long = (0xDB, quantization.repeat(1000));
+    for scans in [Scans::One, Scans::Each, Scans::Progressive(3)] {
+        let file = picture(400, 400, I420, scans);
+        for segments in [
+            vec![tables(1)],
+            vec![tables(1), tables(1)],
+            vec![tables(450)],
+            vec![tables(450), tables(450)],
+            vec![long.clone()],
+        ] {
+            let ahead = with_segments(&file, &segments);
+            // The same before every scan.
+            let mut before_each = file[..2].to_vec();
+            let scan = [0xFF, 0xDA];
+            for (i, part) in split(&file[2..], &scan).into_iter().enumerate() {
+                if i > 0 {
+                    let with = with_segments(&[], &segments);
+                    before_each.extend(with);
+                    before_each.extend(scan);
+                }
+                before_each.extend(part);
+            }
+            for file in [&ahead, &before_each] {
+                let still = read(file, u64::MAX).unwrap();
+                for output in OUTPUTS {
+                    let estimate = still.memory_estimate(output).unwrap();
+                    let (result, taken) = measure(&still, output);
+                    assert_eq!(result, Ok(()), "{scans:?}, {output:?}");
+                    assert!(
+                        taken <= estimate,
+                        "{scans:?}, {output:?}: took {taken}, estimated {estimate}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The parts of `file` that `between` is between.
+fn split<'a>(mut file: &'a [u8], between: &[u8; 2]) -> Vec<&'a [u8]> {
+    let mut parts = Vec::new();
+    while let Some(at) = file.windows(2).position(|two| two == between) {
+        parts.push(&file[..at]);
+        file = &file[at + 2..];
+    }
+    parts.push(file);
+    parts
 }
 
 #[test]
 fn rows_of_a_progressive_picture_take_less_in_bands() {
     let _alone = alone();
     let file = picture(3000, 2000, I420, Scans::Progressive(1));
-    let still = read(&file, u64::MAX).unwrap();
-    let whole = still.clone().with_progressive_bands(false);
-    let (result, in_bands) = measure(&still, DecodeOutput::PixelRows);
-    result.unwrap();
-    let (result, held_whole) = measure(&whole, DecodeOutput::PixelRows);
-    result.unwrap();
-    assert!(in_bands < held_whole / 2, "{in_bands}, {held_whole}");
-    let estimate = |still: &Still<'_>| still.memory_estimate(DecodeOutput::PixelRows).unwrap();
-    assert!(estimate(&still) < estimate(&whole) / 2);
+    for scale in SCALES {
+        let still = read(&file, u64::MAX).unwrap().with_scale(scale);
+        let whole = still.clone().with_progressive_bands(false);
+        for output in [
+            DecodeOutput::PixelRows,
+            DecodeOutput::RgbRows,
+            DecodeOutput::CodedRows,
+        ] {
+            let (result, in_bands) = measure(&still, output);
+            result.unwrap();
+            let (result, held_whole) = measure(&whole, output);
+            result.unwrap();
+            assert!(in_bands < held_whole / 8, "{in_bands}, {held_whole}");
+            let estimate = |still: &Still<'_>| still.memory_estimate(output).unwrap();
+            assert!(estimate(&still) < estimate(&whole) / 8);
+        }
+    }
+}
+
+/// Rows of a baseline picture take less at a smaller size, and no more for a
+/// higher picture.
+#[test]
+fn rows_at_a_reduced_size_do_not_hold_the_picture() {
+    let _alone = alone();
+    for output in [
+        DecodeOutput::PixelRows,
+        DecodeOutput::RgbRows,
+        DecodeOutput::CodedRows,
+    ] {
+        let taken = SCALES.map(|scale| {
+            [400, 4000].map(|height| {
+                let file = picture(3000, height, I420, Scans::One);
+                let still = read(&file, u64::MAX).unwrap().with_scale(scale);
+                let (result, taken) = measure(&still, output);
+                result.unwrap();
+                taken
+            })
+        });
+        assert!(taken.iter().all(|[low, high]| low == high), "{taken:?}");
+        assert!(taken.is_sorted_by(|a, b| a[0] > b[0]), "{taken:?}");
+    }
 }
 
 #[test]

@@ -38,6 +38,31 @@ impl RowsPlan {
     }
 }
 
+/// Where the output of a decode goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Emit {
+    /// Into the caller's buffer.
+    Buffer(ColorSpace),
+    /// Handed out in rows. An MCU row waits for the next one when truncated
+    /// files are refused.
+    Rows { output: ColorSpace, waiting: bool },
+    /// Handed out as rows of every component as they are stored.
+    Planes,
+}
+
+impl Emit {
+    pub(crate) const fn colorspace(self) -> Option<ColorSpace> {
+        match self {
+            Self::Buffer(output) | Self::Rows { output, .. } => Some(output),
+            Self::Planes => None,
+        }
+    }
+
+    const fn waits(self) -> bool {
+        matches!(self, Self::Rows { waiting: true, .. })
+    }
+}
+
 /// What the memory of a decode follows from: a frame and the first scan.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PlanFrame {
@@ -134,40 +159,59 @@ impl PlanFrame {
             && (self.factors[0] != self.largest() || !matches!(self.colorspace, ColorSpace::YCbCr))
     }
 
-    /// The samples of a decode to `output`, or of every component as they are
-    /// stored for `None`: one MCU row of every component that is needed,
-    /// another one if it is `waiting` for the next, and what upsampling takes.
+    /// The samples of a decode: one MCU row of every component that is needed,
+    /// another one if it waits for the next, and what upsampling takes.
     /// `None` when a size overflows.
-    fn samples(&self, output: Option<ColorSpace>, waiting: bool) -> Option<usize> {
+    fn samples(&self, emit: Emit) -> Option<usize> {
         let (h_max, v_max) = self.largest();
         let (across, _) = self.mcus();
-        let held = 1 + usize::from(waiting);
+        let output = emit.colorspace();
+        let held = 1 + usize::from(emit.waits());
+        let luma_alone = output == Some(ColorSpace::Luma) && !self.luma_from_all(ColorSpace::Luma);
+        // Each row of samples gives one of output, as it is.
+        let same_size = h_max * v_max == 1 || luma_alone;
         // Vertical interpolation, by a factor of two, reads the rows around.
         let down = self.factors().iter().any(|&(_, v)| v * 2 == v_max);
         let mut samples = 0_usize;
+        // The sums of two rows, for interpolation both ways.
+        let mut sums = 0_usize;
         for (index, &(h, v)) in self.factors().iter().enumerate() {
+            let stride = across.checked_mul(8 * h)?;
             let needed = output.is_none_or(|output| {
                 index < output.num_components()
                     || self.components == 4
                     || self.luma_from_all(output)
             });
-            if !needed {
+            if needed {
+                samples = samples.checked_add(stride.checked_mul(8 * v * held)?)?;
+            }
+            if output.is_none() {
                 continue;
             }
-            let row = across.checked_mul(h * v)?.checked_mul(DCT_BLOCK)?;
-            samples = samples.checked_add(row.checked_mul(held)?)?;
-            let mut rows = size_of::<i16>();
-            if h_max * v_max > 1 {
-                let (across, below) = (h_max.div_ceil(h), v_max.div_ceil(v));
-                // The rows kept for the next MCU row, of a byte a sample.
-                let kept = if down { v + 1 } else { 0 };
-                // Upsampling reads up to three rows and makes the others; both
-                // ways it sums two more between.
-                rows = kept + size_of::<i16>() * (3 + across * below + 2);
+            if same_size {
+                if needed {
+                    samples = samples.checked_add(stride.checked_mul(size_of::<i16>())?)?;
+                }
+                continue;
             }
-            samples = samples.checked_add(across.checked_mul(8 * h)?.checked_mul(rows)?)?;
+            let (right, below) = (h_max.div_ceil(h), v_max.div_ceil(v));
+            if down && needed {
+                // The rows kept for the next MCU row, of a byte a sample.
+                let kept = v + usize::from(below == 2);
+                samples = samples.checked_add(stride.checked_mul(kept)?)?;
+            }
+            // The rows that are read, and those that are made of them.
+            let rows = match (right, below) {
+                (1 | 2, 2) => 3 + right * below,
+                (1, _) => 2,
+                _ => 1 + right,
+            };
+            samples = samples.checked_add(stride.checked_mul(rows * size_of::<i16>())?)?;
+            if (right, below) == (2, 2) {
+                sums = sums.max(stride.checked_mul(2 * size_of::<i16>())?);
+            }
         }
-        Some(samples)
+        samples.checked_add(sums)
     }
 
     /// The samples across and down that the transform makes of a block of each
@@ -195,16 +239,12 @@ impl PlanFrame {
         })
     }
 
-    /// What a decode holds to `output`, or of every component as they are
-    /// stored for `None`. `waiting` tells that an MCU row waits for the next
-    /// one, as it does in a decode by rows with truncated files refused.
-    /// `bands` is what a decode in bands holds of the coefficients, when it is
-    /// done that way.
+    /// What a decode holds. `bands` is what a decode in bands holds of the
+    /// coefficients, when it is done that way.
     pub(crate) fn plan(
         &self,
-        output: Option<ColorSpace>,
+        emit: Emit,
         scale: Option<JpegScale>,
-        waiting: bool,
         bands: Option<usize>,
     ) -> Option<RowsPlan> {
         let coefficients = match bands {
@@ -212,23 +252,19 @@ impl PlanFrame {
             None => self.coefficients()?,
         };
         let (samples, output) = if let Some(scale) = scale {
-            scaled_bytes(self, output, scale, waiting)?
+            scaled_bytes(self, emit, scale)?
         } else {
-            let samples = self.samples(output, waiting)?;
-            let output = match output {
-                None => 0,
-                Some(output) => {
-                    // Two rows being converted, or one of a colour that
-                    // repeats. Some conversions go through RGB.
-                    let rgb = if self.colorspace == ColorSpace::YCbCr {
-                        0
-                    } else {
-                        3
-                    };
-                    self.width.checked_mul(output.num_components() * 3 + rgb)?
-                }
+            let output = match emit {
+                Emit::Buffer(_) | Emit::Planes => 0,
+                // Two rows being converted, or one of a colour that repeats.
+                Emit::Rows { output, .. } => self.width.checked_mul(output.num_components() * 3)?,
             };
-            (samples, output)
+            // Some conversions go through RGB.
+            let rgb = match emit.colorspace() {
+                Some(_) if self.colorspace != ColorSpace::YCbCr => self.width.checked_mul(3)?,
+                _ => 0,
+            };
+            (self.samples(emit)?, output.checked_add(rgb)?)
         };
         Some(RowsPlan {
             bands: bands.is_some(),
@@ -286,9 +322,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             None
         };
         frame.plan(
-            Some(self.options.jpeg_get_out_colorspace()),
+            Emit::Rows {
+                output: self.options.jpeg_get_out_colorspace(),
+                waiting: self.refuse_truncated(),
+            },
             self.options.jpeg_get_scale(),
-            self.refuse_truncated(),
             bands,
         )
     }

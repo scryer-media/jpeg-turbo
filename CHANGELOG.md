@@ -109,9 +109,11 @@ The first version of the fork.
   (`decode_pixel_rows`, `decode_rgb_rows`). `decode` does both in one call.
 - `DecodeLimits` bounds the pixels, width, height, scans and metadata of a
   file, and the memory of a decode. `Still::memory_estimate` gives the most
-  memory a form of output may take.
+  memory a form of output may take, with the Huffman tables and the segments
+  the file has.
 - `Still::with_scale` decodes at 1/2, 1/4 or 1/8 of the size, in every form of
-  output, and `Still::scale_for` picks the size for a resize.
+  output, and `Still::scale_for` picks the size for a resize. Rows are handed
+  out as they are decoded there too.
 - `Still::decode_coded_rows` hands out the components as the file stores them, a
   few rows at a time, before upsampling and colour conversion.
 - `Still` decodes no more of a file than `read` held to the limits, and `read`

@@ -190,12 +190,11 @@ impl<'a> Still<'a> {
     /// A smaller one is not a resize of the pixels. Each block of 8 by 8
     /// samples is transformed to one of 4 by 4, 2 by 2 or 1, which leaves out
     /// the detail that does not fit. It holds for every form of output, and all
-    /// sizes given for those are for the reduced picture. [`Self::width`] and [`Self::height`] stay
-    /// those of the file.
+    /// sizes given for those are for the reduced picture. [`Self::width`] and
+    /// [`Self::height`] stay those of the file.
     ///
-    /// The samples of the whole reduced picture are held in memory, also when
-    /// it is handed out in rows, and so are the coefficients of a progressive
-    /// one.
+    /// A picture that is handed out in rows is not held whole at a reduced
+    /// size either, and [`Self::with_progressive_bands`] goes for all sizes.
     #[must_use]
     pub fn with_scale(mut self, scale: Scale) -> Self {
         self.mode.scale = scale;
@@ -338,12 +337,15 @@ impl<'a> Still<'a> {
     }
 
     /// The most bytes that a decode to `output` may have allocated at one
-    /// time, worked out from the headers.
+    /// time, worked out from the segments of the file.
     ///
     /// It counts what this crate allocates, and with that the pixels that are
     /// returned. It leaves out the caller's own buffers, the bytes of the
-    /// file, what this [`Still`] holds, and the stack. It is at most twice
-    /// what the decode takes, and 1 MiB.
+    /// file, what this [`Still`] holds, and the stack.
+    ///
+    /// A decode takes no more than that. For files with the usual tables and
+    /// little metadata it takes at least two thirds of it, less about 160 KiB
+    /// and, in bands, 16 KiB for each scan.
     ///
     /// # Errors
     ///

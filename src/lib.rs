@@ -31,9 +31,8 @@
 //!   buffer, and [`Still::write_rgba8`], [`Still::write_rgb8`] and
 //!   [`Still::write_gray8`] into the caller's.
 //! - [`Still::decode_pixel_rows`] and [`Still::decode_rgb_rows`] hand out the
-//!   same pixels as RGBA8 and RGB8 a few rows at a time. At full size the
-//!   picture is not held whole, and neither are the coefficients of a large
-//!   progressive one.
+//!   same pixels as RGBA8 and RGB8 a few rows at a time. The picture is not
+//!   held whole, and neither are the coefficients of a large progressive one.
 //! - [`Still::decode_coded_rows`] hands out the components as they are stored,
 //!   before they are brought to one size and converted.
 //! - [`decode`] is [`read`] and [`Still::to_rgba8`] in one.
@@ -57,10 +56,9 @@
 //!
 //! # Vector code
 //!
-//! It is picked when the program runs, for the CPU it runs on: AVX2,
-//! SSE4.1 or SSE2 on x86, NEON on AArch64. [`uses_assembly`] tells whether
-//! there is any, and
-//! [`DecoderOptions::set_use_unsafe`] turns it off for a [`JpegDecoder`].
+//! It is picked when the program runs, for the CPU it runs on: AVX2, SSE4.1 or
+//! SSE2 on x86, NEON on AArch64. [`uses_assembly`] tells whether there is any,
+//! and [`DecoderOptions::set_use_unsafe`] turns it off for a [`JpegDecoder`].
 //!
 //! # The types of zune-jpeg
 //!

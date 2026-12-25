@@ -36,6 +36,12 @@ pub(super) struct Frame {
     /// The application and comment segments: their bytes and their number.
     pub(super) metadata_bytes: u64,
     pub(super) metadata_segments: u64,
+    /// The bytes of the longest segment of any kind.
+    pub(super) longest_segment: u64,
+    /// The Huffman tables that all segments define, and the slots, of the
+    /// eight there are, that they are for.
+    pub(super) huffman_tables: u64,
+    pub(super) huffman_slots: u32,
 }
 
 impl Frame {
@@ -76,6 +82,9 @@ pub(super) fn walk<'a>(
         icc: Vec::new(),
         bytes: 0,
         segments: 0,
+        longest: 0,
+        tables: 0,
+        slots: 0,
         restart_interval: 0,
     };
     let first_scan = walk.headers()?;
@@ -85,6 +94,9 @@ pub(super) fn walk<'a>(
     walk.scans(&mut frame)?;
     frame.metadata_bytes = walk.bytes;
     frame.metadata_segments = walk.segments;
+    frame.longest_segment = walk.longest;
+    frame.huffman_tables = walk.tables;
+    frame.huffman_slots = walk.slots.count_ones();
     // The metadata is copied from here on: a profile in parts by this walk,
     // and all of it by the decoder.
     limits.check_memory(header_bytes(&frame))?;
@@ -113,6 +125,10 @@ struct Walk<'a, 'l> {
     icc: Vec<Chunk<'a>>,
     bytes: u64,
     segments: u64,
+    longest: u64,
+    /// The Huffman tables so far, and a bit for each slot that has one.
+    tables: u64,
+    slots: u8,
     /// The MCUs between two restart markers, or 0 without any.
     restart_interval: u16,
 }
@@ -134,6 +150,7 @@ impl<'a> Walk<'a, '_> {
         if length < 2 {
             return Err(Malformed::Segment.into());
         }
+        self.longest = self.longest.max(length as u64);
         let contents = rest.get(2..length).ok_or(DecodeError::Truncated)?;
         self.at += length;
         Ok(contents)
@@ -166,6 +183,7 @@ impl<'a> Walk<'a, '_> {
                         self.keep(byte, contents);
                     }
                     0xDD => self.restart_segment()?,
+                    0xC4 => self.huffman_segment()?,
                     _ => _ = self.segment()?,
                 }
             }
@@ -224,6 +242,9 @@ impl<'a> Walk<'a, '_> {
             end: 0,
             metadata_bytes: 0,
             metadata_segments: 0,
+            longest_segment: 0,
+            huffman_tables: 0,
+            huffman_slots: 0,
         });
         Ok(())
     }
@@ -241,6 +262,22 @@ impl<'a> Walk<'a, '_> {
     fn restart_segment(&mut self) -> Result<(), DecodeError> {
         if let &[high, low] = self.segment()? {
             self.restart_interval = u16::from_be_bytes([high, low]);
+        }
+        Ok(())
+    }
+
+    /// Goes past a segment of Huffman tables and counts them, up to one that
+    /// is not whole. The decoder stops there.
+    fn huffman_segment(&mut self) -> Result<(), DecodeError> {
+        let mut rest = self.segment()?;
+        while let Some((&[slot, ref counts @ ..], symbols)) = rest.split_first_chunk::<17>() {
+            let symbols_len = counts.iter().map(|count| usize::from(*count)).sum();
+            let Some(after) = symbols.get(symbols_len..) else {
+                break;
+            };
+            self.tables += 1;
+            self.slots |= 1 << ((slot >> 4 & 1) * 4 + (slot & 3));
+            rest = after;
         }
         Ok(())
     }
@@ -327,6 +364,7 @@ impl<'a> Walk<'a, '_> {
                     between = true;
                     match marker {
                         0xDD => self.restart_segment(),
+                        0xC4 => self.huffman_segment(),
                         0xE0.. => self.metadata_segment().map(drop),
                         _ => self.segment().map(drop),
                     }
