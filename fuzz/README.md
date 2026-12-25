@@ -16,6 +16,16 @@ out. It fails on a panic, on a read out of bounds, and when `decode_rows` and
 `decode_into`, or the two ways of decoding a progressive file, do not give the
 same bytes.
 
+`encode` makes a small picture and options for it from any bytes. It fails on a
+panic, when the file does not decode to the size of the picture, and when
+`RowEncoder` writes another file for some groups of rows or some number of
+threads. It has no seeds:
+
+```sh
+mkdir -p corpus/encode
+cargo fuzz run encode corpus/encode -- -max_total_time=60
+```
+
 ## Against libjpeg-turbo
 
 `decode_vs_reference` decodes each input with libjpeg-turbo too, and fails when
