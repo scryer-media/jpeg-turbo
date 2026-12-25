@@ -14,8 +14,9 @@ every architecture included. "Blocks" are `unsafe {` and "functions" are
 | AArch64 kernels (`idct/neon.rs`, `color_convert/neon64.rs`, `upsampler/neon.rs`, `unsafe_utils_neon.rs`) | 33 | 21 |
 | Loads and stores of samples (`sample.rs`) | 8 | 12 |
 | Choice of a kernel (`idct.rs`, `upsampler.rs`) | 21 | 1 |
+| Adaptive quantization (`encode/adaptive.rs`) | 3 | 0 |
 | Entropy decoding (`bitstream.rs`, `mcu.rs`, `mcu_prog.rs`) | 8 | 0 |
-| **All** | **105** | **78** |
+| **All** | **108** | **78** |
 
 ## What kinds, and what checks each
 
@@ -29,6 +30,13 @@ which every such CPU has.
 - `tests/pixels.rs` decodes every test image with and without vector code and
   compares both with recorded values.
 - AddressSanitizer sees every load and store.
+
+**Portable code compiled for AVX2.** `encode/adaptive.rs` compiles three of its
+functions a second time with the feature. The only `unsafe` is the call, which
+needs a CPU that has AVX2. They hold no intrinsics and no pointers.
+
+- `Kernels::best` asks the CPU before it hands them out.
+- A test gives both versions the same rows and compares every bit.
 
 **Direct reads of the input.** `bitstream.rs` takes the bytes of the input that
 are in memory as a slice, by its pointer and length, while the reader is not

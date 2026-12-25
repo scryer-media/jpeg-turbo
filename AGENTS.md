@@ -19,7 +19,7 @@ and the code diverges for good. The history is kept, so `git log --follow` and
 
 The project is not related to
 [libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo), but parts
-of the encoder are ported from it and from mozjpeg.
+of the encoder are ported from it, from mozjpeg and from jpegli.
 
 ## Layout
 
@@ -68,6 +68,11 @@ so is what is written here.
   it comes from, keeps their copyright lines, and lists what was changed. Code
   written here for other purposes does not go into them, and theirs does not
   leave them. Do not edit `README.ijg`.
+- **Code from jpegli.** In `src/encode/`, `adaptive.rs` and `jpegli.rs` are
+  ported from [jpegli](https://github.com/google/jpegli) at `c7d342c25d35`,
+  under the 3-clause BSD licence in `LICENSE-BSD-3-Clause`. The same rules hold
+  for them, and no code under the IJG licence goes into them.
+  `LICENSE-BSD-3-Clause` is jpegli's own file; do not edit it.
 - **Another source is a decision about the licence.** Other code
   from libjpeg-turbo, mozjpeg or libjpeg is under other terms than this crate. It is not
   added without the maintainer's decision, a licence file and a header that

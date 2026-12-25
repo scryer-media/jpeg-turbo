@@ -2,7 +2,7 @@
 name = "jpeg-turbo"
 version = "0.1.0"
 edition = "2024"
-license = "(MIT OR Apache-2.0 OR Zlib) AND IJG"
+license = "(MIT OR Apache-2.0 OR Zlib) AND IJG AND BSD-3-Clause"
 rust-version = "1.94"
 
 description = "JPEG decoding and encoding in Rust, whole or a few rows at a time; a fork of zune-jpeg"
@@ -17,6 +17,7 @@ include = [
     "/LICENSE-MIT",
     "/LICENSE-ZLIB",
     "/README.ijg",
+    "/LICENSE-BSD-3-Clause",
     "/README.md",
     "/CHANGELOG.md",
     "/CONTRIBUTORS.md",

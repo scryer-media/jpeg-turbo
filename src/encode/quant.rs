@@ -28,15 +28,12 @@
 // Changed here: written in Rust. Tables are in zigzag order, entries are always
 // limited to 255, and the division by a table entry has its own multiplier.
 
-use super::{
-    Block, QuantTables,
-    tables::{ANNEX_K_CHROMA, ANNEX_K_LUMA, ZIGZAG},
-};
+use super::{Block, tables::ZIGZAG};
 
 /// mozjpeg's table 3, its default, which it has from ImageMagick; for luma and
 /// for chroma.
 #[rustfmt::skip]
-const IMAGE_MAGICK: [u16; 64] = [
+pub(super) const IMAGE_MAGICK: [u16; 64] = [
     16, 16, 16, 18, 25, 37, 56, 85,
     16, 17, 20, 27, 34, 40, 53, 75,
     16, 20, 24, 31, 43, 62, 91, 135,
@@ -62,13 +59,8 @@ pub(super) struct Quantizer {
 }
 
 impl Quantizer {
-    /// The table for luma or chroma at a quality from 1 to 100.
-    pub(super) fn new(tables: QuantTables, chroma: bool, quality: u8) -> Self {
-        let basic = match (tables, chroma) {
-            (QuantTables::AnnexK, false) => &ANNEX_K_LUMA,
-            (QuantTables::AnnexK, true) => &ANNEX_K_CHROMA,
-            (QuantTables::ImageMagick, _) => &IMAGE_MAGICK,
-        };
+    /// A table that is given row by row, scaled for a quality from 1 to 100.
+    pub(super) fn scaled(basic: &[u16; 64], quality: u8) -> Self {
         let quality = u32::from(quality);
         let percent = if quality < 50 {
             5000 / quality
@@ -81,7 +73,7 @@ impl Quantizer {
         }))
     }
 
-    fn of(table: [u8; 64]) -> Self {
+    pub(super) fn of(table: [u8; 64]) -> Self {
         let divisor = table.map(|entry| u32::from(entry) * 8);
         // With n below 2^14, n * (factor * divisor - 2^shift) is below
         // 2^shift, so the quotient is exact; and n * factor is below 2^30.
@@ -115,7 +107,7 @@ impl Quantizer {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::tables::ANNEX_K_LUMA, *};
 
     #[test]
     fn division_is_exact() {
@@ -134,7 +126,7 @@ mod tests {
 
     #[test]
     fn tables_scale_with_quality() {
-        let table = |quality| Quantizer::new(QuantTables::AnnexK, false, quality).table;
+        let table = |quality| Quantizer::scaled(&ANNEX_K_LUMA, quality).table;
         assert_eq!(table(50)[..4], [16, 11, 12, 14]);
         assert_eq!(table(75)[..4], [8, 6, 6, 7]);
         assert_eq!(table(100), [1; 64]);

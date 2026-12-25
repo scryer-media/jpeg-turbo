@@ -19,8 +19,14 @@ struct Image {
 /// Every kind of file there is.
 fn modes(quality: u8) -> Vec<(String, EncodeOptions<'static>)> {
     let mut modes = Vec::new();
-    for trellis in [true, false] {
-        let options = EncodeOptions::new(quality).with_trellis(trellis);
+    for (levels, trellis, adaptive) in [
+        ("trellis", true, false),
+        ("rounded", false, false),
+        ("adaptive", false, true),
+    ] {
+        let options = EncodeOptions::new(quality)
+            .with_trellis(trellis)
+            .with_adaptive_quantization(adaptive);
         for (name, options) in [
             ("search", options),
             ("progressive", options.with_scan_search(false)),
@@ -32,7 +38,7 @@ fn modes(quality: u8) -> Vec<(String, EncodeOptions<'static>)> {
                     .with_optimized_huffman(false),
             ),
         ] {
-            modes.push((format!("{name}, trellis {trellis}"), options));
+            modes.push((format!("{name}, {levels}"), options));
         }
     }
     modes
@@ -435,6 +441,77 @@ fn quality_decides_the_subsampling() {
     }
 }
 
+/// What the levels are chosen by does not change with the way they are coded.
+#[test]
+fn adaptive_levels_do_not_depend_on_the_mode() {
+    for image in pictures() {
+        for subsampling in SUBSAMPLINGS {
+            for tables in [QuantTables::Jpegli, QuantTables::AnnexK] {
+                let options = EncodeOptions::new(60)
+                    .with_subsampling(subsampling)
+                    .with_quant_tables(tables)
+                    .with_trellis(false);
+                let adaptive = options.with_adaptive_quantization(true);
+                let decoded = |options: EncodeOptions<'_>| {
+                    decode_as(&encode(&image, &options), ColorSpace::YCbCr).2
+                };
+                let direct = adaptive
+                    .with_progressive(false)
+                    .with_optimized_huffman(false);
+                let context = format!("{}, {subsampling:?}, {tables:?}", image.name);
+                assert!(decoded(adaptive) == decoded(direct), "{context}");
+                let sizes = [adaptive, options].map(|options| encode(&image, &options).len());
+                assert!(
+                    sizes[0] <= sizes[1] + sizes[1] / 200,
+                    "{context}: {sizes:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The trellis weighs each block itself.
+#[test]
+fn adaptive_quantization_does_nothing_with_the_trellis() {
+    let image = text(100, 60);
+    let options = EncodeOptions::new(70);
+    let adaptive = options.with_adaptive_quantization(true);
+    assert!(encode(&image, &options) == encode(&image, &adaptive));
+    assert_eq!(
+        options.memory_estimate(100, 60),
+        adaptive.memory_estimate(100, 60)
+    );
+}
+
+#[test]
+fn small_pictures_can_be_adaptive() {
+    let sizes = [1, 2, 7, 8, 9, 16, 17];
+    for width in sizes {
+        for height in sizes {
+            for image in [smooth(width, height), noise(width, height)] {
+                for subsampling in SUBSAMPLINGS {
+                    for quality in [1, 50, 100] {
+                        let options = EncodeOptions::new(quality)
+                            .with_subsampling(subsampling)
+                            .with_trellis(false)
+                            .with_adaptive_quantization(true);
+                        for options in [
+                            options,
+                            options
+                                .with_progressive(false)
+                                .with_optimized_huffman(false),
+                        ] {
+                            let file = encode(&image, &options);
+                            let (w, h, _) = decode_as(&file, ColorSpace::RGB);
+                            assert_eq!((w, h), (width, height), "{}", image.name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn annex_k_tables_are_written() {
     let options = EncodeOptions::new(50).with_quant_tables(QuantTables::AnnexK);
@@ -528,6 +605,10 @@ fn memory_does_not_grow_with_the_height_when_written_at_once() {
         direct.memory_estimate(1600, 160),
         direct.memory_estimate(1600, 16_000)
     );
+    let adaptive = direct.with_trellis(false).with_adaptive_quantization(true);
+    let estimate = adaptive.memory_estimate(1600, 16_000);
+    assert_eq!(estimate, adaptive.memory_estimate(1600, 160));
+    assert!(estimate < direct.memory_estimate(1600, 16_000) + 33 * 1600 + 2100);
     for (subsampling, bytes) in [
         (Subsampling::S444, 6),
         (Subsampling::S422, 4),
