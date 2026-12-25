@@ -31,7 +31,8 @@
 //
 // Changed here: written in Rust, for YCbCr and grey with entries of at most 255.
 // The tables come out in zigzag order. Powers are computed without the C
-// library. The dead zone is applied to levels that are rounded already.
+// library, once for each exponent. The dead zone is applied to levels that are
+// rounded already.
 
 //! jpegli has one table for each component, and scales it by a distance: how far
 //! the picture may be from the original, where 1 is about the least that shows.
@@ -236,22 +237,35 @@ fn distance_at(scale: f32, exponent: f32) -> f32 {
     distance.min(2.0 * scale)
 }
 
-/// The table of a component, 0 to 2, in zigzag order. `halved` says that the
-/// picture is in 4:2:0.
-pub(super) fn table(component: usize, quality: u8, halved: bool) -> [u8; 64] {
+/// The tables of the first components, up to three, each in zigzag order.
+/// `halved` says that the picture is in 4:2:0.
+pub(super) fn tables(
+    components: usize,
+    quality: u8,
+    halved: bool,
+) -> impl Iterator<Item = [u8; 64]> {
     let distance = distance(quality);
-    ZIGZAG.map(|place| {
-        let place = usize::from(place);
-        let mut factor = GLOBAL_SCALE;
-        if halved {
-            factor *= HALVED_SCALE;
-        }
-        factor *= scale(distance, EXPONENT[place]);
-        if halved && component > 0 {
-            factor *= HALVED_CHROMA[place];
-        }
-        (factor * BASE[component][place]).round().clamp(1.0, 255.0) as u8
-    })
+    // Many places have the exponent of one before them.
+    let mut scales = [0.0; 64];
+    for (at, &exponent) in EXPONENT.iter().enumerate() {
+        let same = EXPONENT[..at].iter().position(|&before| before == exponent);
+        scales[at] = same.map_or_else(|| scale(distance, exponent), |same| scales[same]);
+    }
+    let table = move |component: usize| {
+        ZIGZAG.map(|place| {
+            let place = usize::from(place);
+            let mut factor = GLOBAL_SCALE;
+            if halved {
+                factor *= HALVED_SCALE;
+            }
+            factor *= scales[place];
+            if halved && component > 0 {
+                factor *= HALVED_CHROMA[place];
+            }
+            (factor * BASE[component][place]).round().clamp(1.0, 255.0) as u8
+        })
+    };
+    (0..components).map(table)
 }
 
 /// The distance that the tables of a picture's components are for.
@@ -370,7 +384,7 @@ mod tests {
     #[test]
     fn tables_tell_their_distance() {
         for quality in 20..=95 {
-            let tables = [0, 1, 2].map(|component| table(component, quality, false));
+            let tables = tables(3, quality, false).collect::<Vec<_>>();
             let (found, expected) = (distance_of(&tables), distance(quality));
             assert!((found / expected - 1.0).abs() < 0.05, "{quality}: {found}");
         }
@@ -378,7 +392,7 @@ mod tests {
 
     #[test]
     fn strength_clears_more() {
-        let tables = [0, 1, 2].map(|component| table(component, 75, false));
+        let tables = tables(3, 75, false).collect::<Vec<_>>();
         let zones = DeadZone::of(&tables);
         for (zone, table) in zones.iter().zip(&tables) {
             let block = table.map(|entry| i16::from(entry) * 6);

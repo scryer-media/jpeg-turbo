@@ -585,18 +585,16 @@ pub(super) fn quantizers(
     // The estimate of the memory is asked for before the quality is checked.
     let quality = options.quality.clamp(1, 100);
     let count = if subsampling.is_some() { 3 } else { 1 };
-    let quantizer = |number| {
-        let basic = match (options.quant_tables, number) {
-            (QuantTables::AnnexK, 0) => &ANNEX_K_LUMA,
-            (QuantTables::AnnexK, _) => &ANNEX_K_CHROMA,
-            (QuantTables::ImageMagick, _) => &IMAGE_MAGICK,
-            (QuantTables::Jpegli, _) => {
-                let halved = subsampling == Some(Subsampling::S420);
-                return Quantizer::of(jpegli::table(number, quality, halved));
-            }
-        };
-        Quantizer::scaled(basic, quality)
+    let [luma, chroma] = match options.quant_tables {
+        QuantTables::AnnexK => [&ANNEX_K_LUMA, &ANNEX_K_CHROMA],
+        QuantTables::ImageMagick => [&IMAGE_MAGICK; 2],
+        QuantTables::Jpegli => {
+            let halved = subsampling == Some(Subsampling::S420);
+            let tables = jpegli::tables(count, quality, halved);
+            return tables.map(Quantizer::of).collect();
+        }
     };
+    let quantizer = |number| Quantizer::scaled(if number == 0 { luma } else { chroma }, quality);
     (0..count).map(quantizer).collect()
 }
 

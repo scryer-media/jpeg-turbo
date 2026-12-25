@@ -22,7 +22,14 @@ pub(super) struct Refined {
 /// The coefficients that are not zero.
 #[inline(always)]
 pub(super) fn nonzero(block: &Block) -> u64 {
-    present(block, 0)
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: every CPU that Rust's AArch64 targets are for has NEON.
+    return unsafe { neon::nonzero(block) };
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: every x86-64 CPU has SSE2.
+    return unsafe { sse2::nonzero(block) };
+    #[allow(unreachable_code)]
+    portable::present(block, 0)
 }
 
 /// The coefficients whose magnitude is not zero without its `low` lowest bits.
@@ -111,6 +118,12 @@ mod neon {
 
     #[inline]
     #[target_feature(enable = "neon")]
+    pub(super) fn nonzero(block: &Block) -> u64 {
+        mask(block, |values| vtstq_s16(values, values))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
     pub(super) fn present(block: &Block, low: u32) -> u64 {
         let least = vdupq_n_s16(1 << low);
         mask(block, |values| vcgeq_s16(vabsq_s16(values), least))
@@ -167,6 +180,13 @@ mod sse2 {
 
     #[inline]
     #[target_feature(enable = "sse2")]
+    pub(super) fn nonzero(block: &Block) -> u64 {
+        let zero = _mm_setzero_si128();
+        !mask(block, |values| _mm_cmpeq_epi16(values, zero))
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
     pub(super) fn present(block: &Block, low: u32) -> u64 {
         let below = _mm_set1_epi16((1 << low) - 1);
         mask(block, |values| _mm_cmpgt_epi16(abs(values), below))
@@ -206,6 +226,7 @@ mod tests {
                     _ => i16::from(at == round / 4 % 64) * (value % 9),
                 }
             });
+            assert_eq!(nonzero(&block), portable::present(&block, 0));
             for low in 0..4 {
                 assert_eq!(present(&block, low), portable::present(&block, low));
                 assert_eq!(refined(&block, low), portable::refined(&block, low));
