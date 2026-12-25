@@ -1,0 +1,23 @@
+[package]
+name = "bench"
+description = "Measures jpeg-turbo against libjpeg-turbo and the encoders it is held to"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT OR Apache-2.0 OR Zlib"
+publish = false
+
+[dependencies]
+jpeg-oracle = { package = "oracle", path = "../oracle" }
+
+# A workspace of its own, like the other tools.
+[workspace]
+
+[profile.dev]
+debug = false
+strip = "debuginfo"
+incremental = false
+
+[profile.release]
+debug = false
+strip = "debuginfo"
