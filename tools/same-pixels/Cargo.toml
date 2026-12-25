@@ -1,0 +1,22 @@
+[package]
+name = "same-pixels"
+description = "Compares what jpeg-turbo decodes with what an older zune-jpeg does"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT OR Apache-2.0 OR Zlib"
+publish = false
+
+# `reference` is not part of the repository. It is a folder, or a link to one,
+# that holds the `zune-jpeg` and `zune-core` to compare with.
+[dependencies]
+jpeg-turbo = { path = "../.." }
+zune-core = { path = "reference/zune-core" }
+zune-jpeg = { path = "reference/zune-jpeg" }
+
+# A workspace of its own, because the reference is only there when wanted.
+[workspace]
+
+[profile.release]
+debug-assertions = true
+overflow-checks = true
