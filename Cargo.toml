@@ -1,4 +1,35 @@
-[workspace]
-resolver = "2"
-members = ["crates/zune-core", "crates/zune-jpeg"]
-exclude = ["crates/zune-jpeg/fuzz"]
+[package]
+name = "jpeg-turbo"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0 OR Zlib"
+rust-version = "1.94"
+
+description = "JPEG decoding in Rust, whole or a few rows at a time; a fork of zune-jpeg"
+repository = "https://github.com/scryer-media/jpeg-turbo"
+readme = "README.md"
+keywords = ["jpeg", "jpg", "image", "decoder"]
+categories = ["multimedia::images"]
+
+include = [
+    "/src",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+    "/LICENSE-ZLIB",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/CONTRIBUTORS.md",
+]
+
+[dependencies]
+
+# No debug information: it made a build folder several times larger, and a
+# backtrace names its functions without it.
+[profile.dev]
+debug = false
+strip = "debuginfo"
+
+# An unoptimized decoder is too slow to test with. Debug assertions and
+# overflow checks stay on.
+[profile.dev.package.jpeg-turbo]
+opt-level = 3

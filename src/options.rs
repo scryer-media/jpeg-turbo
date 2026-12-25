@@ -1,0 +1,249 @@
+/*
+ * Copyright (c) 2023.
+ *
+ * This software is free software;
+ *
+ * You can redistribute it or modify it under terms of the MIT, Apache License or Zlib license
+ */
+
+//! Decoder options
+
+use crate::colorspace::ColorSpace;
+
+/// Decoder options
+#[derive(Debug, Copy, Clone)]
+pub struct DecoderOptions {
+    /// Images wider than this are refused. Default: 16384
+    max_width:      usize,
+    /// Images taller than this are refused. Default: 16384
+    max_height:     usize,
+    /// Output colorspace. Default: `ColorSpace::RGB`
+    out_colorspace: ColorSpace,
+    /// Maximum number of scans allowed for progressive images. Default: 100
+    max_scans:      usize,
+    /// Whether to error out on image non-conformance. Default: false
+    strict_mode:    bool,
+    /// Whether the decoder may use the vector code paths and direct-window
+    /// entropy decoding. Default: true
+    use_unsafe:     bool
+}
+
+/// Initializers
+impl DecoderOptions {
+    /// The same as [`DecoderOptions::default`]
+    ///
+    /// The vector code paths stay on; to turn them off use
+    /// [`set_use_unsafe(false)`](Self::set_use_unsafe).
+    pub fn new_safe() -> DecoderOptions {
+        DecoderOptions::default()
+    }
+
+    /// The same as [`DecoderOptions::default`]
+    pub fn new_fast() -> DecoderOptions {
+        DecoderOptions::default()
+    }
+
+    /// The same as [`DecoderOptions::default`]
+    pub fn new_cmd() -> DecoderOptions {
+        DecoderOptions::default()
+    }
+}
+
+/// Limits and modes
+impl DecoderOptions {
+    /// Get maximum width configured for which the decoder
+    /// should not try to decode images greater than this width
+    pub const fn max_width(&self) -> usize {
+        self.max_width
+    }
+
+    /// Get maximum height configured for which the decoder should
+    /// not try to decode images greater than this height
+    pub const fn max_height(&self) -> usize {
+        self.max_height
+    }
+
+    /// Return true whether the decoder should be in strict mode
+    /// And reject most errors
+    pub fn strict_mode(&self) -> bool {
+        self.strict_mode
+    }
+    /// Return true if the decoder should use unsafe
+    /// routines where possible
+    pub const fn use_unsafe(&self) -> bool {
+        self.use_unsafe
+    }
+
+    /// Set maximum width for which the decoder should not try
+    /// decoding images greater than that width
+    ///
+    /// # Arguments
+    ///
+    /// * `width`:  The maximum width allowed
+    ///
+    /// returns: DecoderOptions
+    pub fn set_max_width(mut self, width: usize) -> Self {
+        self.max_width = width;
+        self
+    }
+
+    /// Set maximum height for which the decoder should not try
+    /// decoding images greater than that height
+    /// # Arguments
+    ///
+    /// * `height`: The maximum height allowed
+    ///
+    /// returns: DecoderOptions
+    ///
+    pub fn set_max_height(mut self, height: usize) -> Self {
+        self.max_height = height;
+        self
+    }
+
+    /// Whether the routines can use unsafe platform specific
+    /// intrinsics when necessary
+    ///
+    /// Platform intrinsics are implemented for operations which
+    /// the compiler can't auto-vectorize, or we can do a marginably
+    /// better job at it
+    ///
+    /// Treat this with caution, disabling it will cause slowdowns but
+    /// it's provided for mainly for debugging use.
+    pub fn set_use_unsafe(mut self, yes: bool) -> Self {
+        self.use_unsafe = yes;
+        self
+    }
+
+    /// Set whether the decoder should be in standards conforming/
+    /// strict mode
+    ///
+    /// This reduces the error tolerance level for the decoders and invalid
+    /// samples will be rejected by the decoder
+    ///
+    /// # Arguments
+    ///
+    /// * `yes`:
+    ///
+    /// returns: DecoderOptions
+    ///
+    pub fn set_strict_mode(mut self, yes: bool) -> Self {
+        self.strict_mode = yes;
+        self
+    }
+}
+
+/// Output and scan options
+impl DecoderOptions {
+    /// Get maximum scans for which the jpeg decoder
+    /// should not go above for progressive images
+    pub const fn jpeg_get_max_scans(&self) -> usize {
+        self.max_scans
+    }
+
+    /// Set maximum scans for which the jpeg decoder should
+    /// not exceed when reconstructing images.
+    pub fn jpeg_set_max_scans(mut self, max_scans: usize) -> Self {
+        self.max_scans = max_scans;
+        self
+    }
+    /// Get expected output colorspace set by the user for which the image
+    /// is expected to be reconstructed into.
+    ///
+    /// This may be different from the
+    pub const fn jpeg_get_out_colorspace(&self) -> ColorSpace {
+        self.out_colorspace
+    }
+    /// Set expected colorspace for which the jpeg output is expected to be in
+    ///
+    /// This is mainly provided as is, we do not guarantee the decoder can convert to all colorspaces
+    /// and the decoder can change it internally when it sees fit.
+    #[must_use]
+    pub fn jpeg_set_out_colorspace(mut self, colorspace: ColorSpace) -> Self {
+        self.out_colorspace = colorspace;
+        self
+    }
+}
+
+/// Which vector code paths this decode uses
+impl DecoderOptions {
+    /// Whether the SSE2 code paths are used: allowed by
+    /// [`set_use_unsafe`](Self::set_use_unsafe) and present on this CPU.
+    pub fn use_sse2(&self) -> bool {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        {
+            self.use_unsafe && is_x86_feature_detected!("sse2")
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+        {
+            false
+        }
+    }
+
+    /// Whether the SSE4.1 code paths are used: allowed by
+    /// [`set_use_unsafe`](Self::set_use_unsafe) and present on this CPU.
+    pub fn use_sse41(&self) -> bool {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        {
+            self.use_unsafe && is_x86_feature_detected!("sse4.1")
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+        {
+            false
+        }
+    }
+
+    /// Whether the AVX2 code paths are used: allowed by
+    /// [`set_use_unsafe`](Self::set_use_unsafe) and present on this CPU.
+    pub fn use_avx2(&self) -> bool {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        {
+            self.use_unsafe && is_x86_feature_detected!("avx2")
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+        {
+            false
+        }
+    }
+
+    /// Whether the NEON code paths are used: allowed by
+    /// [`set_use_unsafe`](Self::set_use_unsafe) and an aarch64 build, where
+    /// NEON is always present.
+    pub fn use_neon(&self) -> bool {
+        self.use_unsafe && cfg!(target_arch = "aarch64")
+    }
+}
+
+impl Default for DecoderOptions {
+    /// The defaults:
+    ///
+    /// - max_width: 16384
+    /// - max_height: 16384
+    /// - use_unsafe: true, vector code paths are used where the CPU has them
+    /// - max_scans: 100 (progressive images only, a cap that prevents a specific DOS)
+    /// - strict_mode: false (slightly corrupt images are allowed)
+    /// - out_colorspace: RGB
+    fn default() -> Self {
+        Self {
+            out_colorspace: ColorSpace::RGB,
+            max_width:      1 << 14,
+            max_height:     1 << 14,
+            max_scans:      100,
+            strict_mode:    false,
+            use_unsafe:     true
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DecoderOptions;
+
+    #[test]
+    fn set_use_unsafe_false_disables_intrinsics() {
+        let options = DecoderOptions::default().set_use_unsafe(false);
+        assert!(!options.use_sse2());
+        assert!(!options.use_sse41());
+        assert!(!options.use_avx2());
+        assert!(!options.use_neon());
+    }
+}
