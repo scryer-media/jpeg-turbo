@@ -31,7 +31,8 @@
 //
 // Changed here: written in Rust, over a sink that counts symbols or writes
 // them. Blocks are in zigzag order. Which coefficients matter is found with
-// masks, and the correction bits of a block are held as one number.
+// masks, and the correction bits of a block are held as one number. Each kind of
+// scan is compiled by itself.
 
 use super::{
     Block,
@@ -82,7 +83,23 @@ impl Scan {
     pub(super) const fn has_ac(&self) -> bool {
         self.to > 0
     }
+
+    pub(super) const fn kind(&self) -> u8 {
+        match (self.has_dc(), self.has_ac()) {
+            (true, true) => SEQUENTIAL,
+            (true, false) => DC_ALONE,
+            (false, _) if self.high == 0 => FIRST_AC,
+            (false, _) => REFINED_AC,
+        }
+    }
 }
+
+/// What a scan does with its blocks. These are numbers to be parameters of the
+/// functions that are compiled for each.
+pub(super) const SEQUENTIAL: u8 = 0;
+pub(super) const DC_ALONE: u8 = 1;
+pub(super) const FIRST_AC: u8 = 2;
+pub(super) const REFINED_AC: u8 = 3;
 
 /// Bits that are written later, a block's together.
 #[derive(Default)]
@@ -139,25 +156,23 @@ impl Coder {
         self.left -= 1;
     }
 
-    /// The next block, which is of `component`.
+    /// The next block, which is of `component`. `KIND` is that of the scan.
     #[inline(always)]
-    pub(super) fn block<S: Sink>(
+    pub(super) fn block<const KIND: u8, S: Sink>(
         &mut self,
         component: usize,
         block: &Block,
         sink: &mut S,
         state: &mut S::State,
     ) {
-        let scan = self.scan;
-        if scan.from == 0 {
-            self.dc(component, block, sink, state);
-            if scan.to > 0 {
+        match KIND {
+            DC_ALONE => self.dc(component, block, sink, state),
+            SEQUENTIAL => {
+                self.dc(component, block, sink, state);
                 sequential_ac(AC + usize::from(component > 0), block, sink, state);
             }
-        } else if scan.high == 0 {
-            self.first_ac(block, sink, state);
-        } else {
-            self.refine_ac(block, sink, state);
+            FIRST_AC => self.first_ac(block, sink, state),
+            _ => self.refine_ac(block, sink, state),
         }
     }
 

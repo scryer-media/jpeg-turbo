@@ -12,7 +12,7 @@ use super::{
     adaptive::Field,
     bits::{AC, Counter, DC, Sink, TABLES, Writer},
     deringing,
-    entropy::{Coder, Scan},
+    entropy::{self, Coder, Scan},
     fdct,
     huffman::{Codes, Counts, Table},
     jpegli::{self, DeadZone},
@@ -261,20 +261,47 @@ impl Band<'_> {
 
 /// Codes a scan of `components`, the first of which is the first of the scan.
 fn code<S: Sink>(scan: &Scan, components: &[Component], coder: &mut Coder, sink: &mut S) {
-    #[cfg(target_arch = "x86_64")]
-    if super::kernels::has_avx2() {
-        #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
-        fn wide<S: Sink>(scan: &Scan, components: &[Component], coder: &mut Coder, sink: &mut S) {
-            code_with(scan, components, coder, sink);
+    /// Compiled for each kind by itself, as what each keeps in registers is very
+    /// different.
+    #[inline(never)]
+    fn of<const KIND: u8, S: Sink>(
+        scan: &Scan,
+        components: &[Component],
+        coder: &mut Coder,
+        sink: &mut S,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if super::kernels::has_avx2() {
+            #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+            fn wide<const KIND: u8, S: Sink>(
+                scan: &Scan,
+                components: &[Component],
+                coder: &mut Coder,
+                sink: &mut S,
+            ) {
+                code_with::<KIND, S>(scan, components, coder, sink);
+            }
+            // SAFETY: the CPU has these features.
+            return unsafe { wide::<KIND, S>(scan, components, coder, sink) };
         }
-        // SAFETY: the CPU has these features.
-        return unsafe { wide(scan, components, coder, sink) };
+        code_with::<KIND, S>(scan, components, coder, sink);
     }
-    code_with(scan, components, coder, sink);
+    match scan.kind() {
+        entropy::SEQUENTIAL => of::<{ entropy::SEQUENTIAL }, S>(scan, components, coder, sink),
+        entropy::DC_ALONE => of::<{ entropy::DC_ALONE }, S>(scan, components, coder, sink),
+        entropy::FIRST_AC => of::<{ entropy::FIRST_AC }, S>(scan, components, coder, sink),
+        _ => of::<{ entropy::REFINED_AC }, S>(scan, components, coder, sink),
+    }
 }
 
+/// `KIND` is that of the scan.
 #[inline(always)]
-fn code_with<S: Sink>(scan: &Scan, components: &[Component], coder: &mut Coder, sink: &mut S) {
+fn code_with<const KIND: u8, S: Sink>(
+    scan: &Scan,
+    components: &[Component],
+    coder: &mut Coder,
+    sink: &mut S,
+) {
     let mut state = sink.take();
     let components = &components[..scan.components];
     if let [component] = components {
@@ -282,7 +309,7 @@ fn code_with<S: Sink>(scan: &Scan, components: &[Component], coder: &mut Coder, 
         for row in rows.take(component.blocks_high) {
             for block in &row[..component.blocks_wide] {
                 coder.unit(sink, &mut state);
-                coder.block(scan.first, block, sink, &mut state);
+                coder.block::<KIND, S>(scan.first, block, sink, &mut state);
             }
         }
         sink.put_back(state);
@@ -301,7 +328,7 @@ fn code_with<S: Sink>(scan: &Scan, components: &[Component], coder: &mut Coder, 
                 for row in y * component.vertical..(y + 1) * component.vertical {
                     let at = row * component.stride + x * component.horizontal;
                     for block in &component.blocks[at..at + component.horizontal] {
-                        coder.block(scan.first + number, block, sink, &mut state);
+                        coder.block::<KIND, S>(scan.first + number, block, sink, &mut state);
                     }
                 }
             }
@@ -1016,6 +1043,29 @@ fn strengths<'a>(field: Option<&'a Field>, components: &[Component]) -> Strength
     }
 }
 
+/// Counts the symbols of a scan of one component when its coefficients go
+/// through the plain quantizer. `KIND` is that of the scan.
+fn count_plain<const KIND: u8>(
+    options: &EncodeOptions<'_>,
+    scan: &Scan,
+    component: &Component,
+    quantizer: &Quantizer,
+    counter: &mut Counter,
+) {
+    let mut coder = Coder::new(*scan, options.restart_interval);
+    let mut state = counter.take();
+    let rows = component.blocks.chunks_exact(component.stride);
+    for row in rows.take(component.blocks_high) {
+        for block in &row[..component.blocks_wide] {
+            coder.unit(counter, &mut state);
+            let levels = quantizer.quantize(block);
+            coder.block::<KIND, _>(scan.first, &levels, counter, &mut state);
+        }
+    }
+    coder.finish(counter, &mut state);
+    counter.put_back(state);
+}
+
 /// The codes whose lengths the trellis weighs: those that would suit the levels
 /// of the plain quantizer.
 fn lengths(
@@ -1035,16 +1085,11 @@ fn lengths(
     } else {
         Counter::new()
     };
-    let mut coder = Coder::new(scan, options.restart_interval);
-    let mut state = counter.take();
-    let rows = component.blocks.chunks_exact(component.stride);
-    for row in rows.take(component.blocks_high) {
-        for block in &row[..component.blocks_wide] {
-            coder.unit(&mut counter, &mut state);
-            coder.block(number, &quantizer.quantize(block), &mut counter, &mut state);
-        }
+    if options.progressive {
+        count_plain::<{ entropy::FIRST_AC }>(options, &scan, component, quantizer, &mut counter);
+    } else {
+        count_plain::<{ entropy::SEQUENTIAL }>(options, &scan, component, quantizer, &mut counter);
     }
-    coder.finish(&mut counter, &mut state);
     let chroma = usize::from(number > 0);
     let made = |table: usize| Table::optimal(&counter.counts[table + chroma]).codes();
     let dc = if options.progressive {

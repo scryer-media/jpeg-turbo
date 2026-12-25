@@ -292,7 +292,12 @@ mod tests {
                     let mut state = counter.take();
                     for block in &blocks {
                         coder.unit(&mut counter, &mut state);
-                        coder.block(0, block, &mut counter, &mut state);
+                        coder.block::<{ super::super::entropy::FIRST_AC }, _>(
+                            0,
+                            block,
+                            &mut counter,
+                            &mut state,
+                        );
                     }
                     coder.finish(&mut counter, &mut state);
                     assert_eq!(tally.counts(&scan), Some(counter.counts[AC]), "{scan:?}");
