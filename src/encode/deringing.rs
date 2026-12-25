@@ -30,19 +30,17 @@ const MAX: i32 = 127;
 /// Changes the samples of a block, less 128 and row by row. `dc_quant` is the
 /// first entry of the quantization table.
 pub(super) fn overshoot(samples: &mut [i16; 64], dc_quant: u8) {
-    let sum: i32 = samples.iter().map(|&sample| i32::from(sample)).sum();
-    let white = samples
-        .iter()
-        .filter(|&&sample| i32::from(sample) >= MAX)
-        .count();
+    let is_white = |&sample: &i16| i16::from(sample >= MAX as i16);
+    let white: i16 = samples.iter().map(is_white).sum();
     if white == 0 || white == 64 {
         return;
     }
+    let sum: i32 = samples.iter().map(|&sample| i32::from(sample)).sum();
     // A larger amplitude costs bits, the more the finer the quantization, and
     // the block's mean must stay in range.
     let most = MAX
         + 31.min(2 * i32::from(dc_quant))
-            .min((MAX * 64 - sum) / white as i32);
+            .min((MAX * 64 - sum) / i32::from(white));
 
     // The samples are taken in zigzag order, as one line.
     let at = |samples: &[i16; 64], n: usize| i32::from(samples[usize::from(ZIGZAG[n])]);

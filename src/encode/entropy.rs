@@ -125,14 +125,14 @@ impl Coder {
     }
 
     /// Comes before each minimum coded unit.
-    #[inline]
-    pub(super) fn unit(&mut self, sink: &mut impl Sink) {
+    #[inline(always)]
+    pub(super) fn unit<S: Sink>(&mut self, sink: &mut S, state: &mut S::State) {
         if self.interval == 0 {
             return;
         }
         if self.left == 0 {
-            self.finish(sink);
-            sink.restart();
+            self.finish(sink, state);
+            sink.restart(state);
             self.before = [0; 3];
             self.left = self.interval;
         }
@@ -140,52 +140,66 @@ impl Coder {
     }
 
     /// The next block, which is of `component`.
-    #[inline]
-    pub(super) fn block(&mut self, component: usize, block: &Block, sink: &mut impl Sink) {
+    #[inline(always)]
+    pub(super) fn block<S: Sink>(
+        &mut self,
+        component: usize,
+        block: &Block,
+        sink: &mut S,
+        state: &mut S::State,
+    ) {
         let scan = self.scan;
         if scan.from == 0 {
-            self.dc(component, block, sink);
+            self.dc(component, block, sink, state);
             if scan.to > 0 {
-                sequential_ac(AC + usize::from(component > 0), block, sink);
+                sequential_ac(AC + usize::from(component > 0), block, sink, state);
             }
         } else if scan.high == 0 {
-            self.first_ac(block, sink);
+            self.first_ac(block, sink, state);
         } else {
-            self.refine_ac(block, sink);
+            self.refine_ac(block, sink, state);
         }
     }
 
+    /// Ends the scan.
+    pub(super) fn end<S: Sink>(&mut self, sink: &mut S) {
+        let mut state = sink.take();
+        self.finish(sink, &mut state);
+        sink.put_back(state);
+    }
+
     /// Writes what is held at the end of the scan.
-    pub(super) fn finish(&mut self, sink: &mut impl Sink) {
+    #[inline(always)]
+    pub(super) fn finish<S: Sink>(&mut self, sink: &mut S, state: &mut S::State) {
         if self.run > 0 {
             let bits = self.run.ilog2();
-            sink.symbol(self.ac_table, (bits << 4) as u8, self.run, bits);
+            sink.symbol(state, self.ac_table, (bits << 4) as u8, self.run, bits);
             self.run = 0;
             for (bits, count) in self.corrections.blocks.drain(..) {
-                sink.bits(bits, count);
+                sink.bits(state, bits, count);
             }
             self.corrections.count = 0;
         }
     }
 
-    #[inline]
-    fn dc(&mut self, component: usize, block: &Block, sink: &mut impl Sink) {
+    #[inline(always)]
+    fn dc<S: Sink>(&mut self, component: usize, block: &Block, sink: &mut S, state: &mut S::State) {
         let value = i32::from(block[0]);
         let difference = value - self.before[component];
         self.before[component] = value;
         let bits = category(difference);
         let table = DC + usize::from(component > 0);
-        sink.symbol(table, bits as u8, suffix(difference), bits);
+        sink.symbol(state, table, bits as u8, suffix(difference), bits);
     }
 
     /// A first scan of AC coefficients.
-    #[inline]
-    fn first_ac(&mut self, block: &Block, sink: &mut impl Sink) {
+    #[inline(always)]
+    fn first_ac<S: Sink>(&mut self, block: &Block, sink: &mut S, state: &mut S::State) {
         let Scan { from, to, low, .. } = self.scan;
         // Towards zero, unlike the DC coefficient.
         let mut present = present(block, low) & self.range;
         if present != 0 {
-            self.finish(sink);
+            self.finish(sink, state);
         }
         let mut next = from as u32;
         while present != 0 {
@@ -197,20 +211,21 @@ impl Coder {
                 i32::from(block[at as usize]),
                 low,
                 sink,
+                state,
             );
             next = at + 1;
         }
         if next as usize <= to {
             self.run += 1;
             if self.run == MAX_RUN {
-                self.finish(sink);
+                self.finish(sink, state);
             }
         }
     }
 
     /// A scan that adds one bit to AC coefficients.
-    #[inline]
-    fn refine_ac(&mut self, block: &Block, sink: &mut impl Sink) {
+    #[inline(always)]
+    fn refine_ac<S: Sink>(&mut self, block: &Block, sink: &mut S, state: &mut S::State) {
         let Scan { from, to, low, .. } = self.scan;
         let refined = refined(block, low);
         let mut present = refined.present & self.range;
@@ -230,10 +245,10 @@ impl Coder {
             // Runs of zeros behind the last new coefficient go into the end of
             // the block.
             while zeros > 15 && at <= last_new {
-                self.finish(sink);
-                sink.symbol(self.ac_table, 0xF0, 0, 0);
+                self.finish(sink, state);
+                sink.symbol(state, self.ac_table, 0xF0, 0, 0);
                 zeros -= 16;
-                sink.bits(fresh, fresh_count);
+                sink.bits(state, fresh, fresh_count);
                 (fresh, fresh_count) = (0, 0);
             }
 
@@ -242,10 +257,10 @@ impl Coder {
                 fresh_count += 1;
                 continue;
             }
-            self.finish(sink);
+            self.finish(sink, state);
             let positive = (refined.positive >> at & 1) as u32;
-            sink.symbol(self.ac_table, (zeros << 4 | 1) as u8, positive, 1);
-            sink.bits(fresh, fresh_count);
+            sink.symbol(state, self.ac_table, (zeros << 4 | 1) as u8, positive, 1);
+            sink.bits(state, fresh, fresh_count);
             (fresh, fresh_count) = (0, 0);
             zeros = 0;
         }
@@ -257,33 +272,47 @@ impl Coder {
                 self.corrections.count += fresh_count as usize;
             }
             if self.run == MAX_RUN || self.corrections.count > MAX_CORRECTIONS - 63 {
-                self.finish(sink);
+                self.finish(sink, state);
             }
         }
     }
 }
 
 /// The AC coefficients of a block in a sequential scan.
-#[inline]
-fn sequential_ac(table: usize, block: &Block, sink: &mut impl Sink) {
+#[inline(always)]
+fn sequential_ac<S: Sink>(table: usize, block: &Block, sink: &mut S, state: &mut S::State) {
     let mut present = nonzero(block) & !1;
     let mut next = 1;
     while present != 0 {
         let at = present.trailing_zeros() & 63;
         present &= present - 1;
-        coefficient(table, at - next, i32::from(block[at as usize]), 0, sink);
+        coefficient(
+            table,
+            at - next,
+            i32::from(block[at as usize]),
+            0,
+            sink,
+            state,
+        );
         next = at + 1;
     }
     if next < 64 {
-        sink.symbol(table, 0, 0, 0);
+        sink.symbol(state, table, 0, 0, 0);
     }
 }
 
 /// A coefficient after `zeros` others, without its `low` lowest bits.
 #[inline(always)]
-fn coefficient(table: usize, mut zeros: u32, value: i32, low: u32, sink: &mut impl Sink) {
+fn coefficient<S: Sink>(
+    table: usize,
+    mut zeros: u32,
+    value: i32,
+    low: u32,
+    sink: &mut S,
+    state: &mut S::State,
+) {
     while zeros > 15 {
-        sink.symbol(table, 0xF0, 0, 0);
+        sink.symbol(state, table, 0xF0, 0, 0);
         zeros -= 16;
     }
     let sign = value >> 31;
@@ -291,18 +320,18 @@ fn coefficient(table: usize, mut zeros: u32, value: i32, low: u32, sink: &mut im
     let bits = category(magnitude);
     // For a negative value the complement of its magnitude.
     let suffix = (magnitude ^ sign) as u32;
-    sink.symbol(table, (zeros << 4 | bits) as u8, suffix, bits);
+    sink.symbol(state, table, (zeros << 4 | bits) as u8, suffix, bits);
 }
 
 /// How many bits the magnitude of a value has.
-#[inline]
+#[inline(always)]
 pub(super) const fn category(value: i32) -> u32 {
     32 - value.unsigned_abs().leading_zeros()
 }
 
 /// The bits after the category: the value, or for a negative one the
 /// complement of its magnitude.
-#[inline]
+#[inline(always)]
 const fn suffix(value: i32) -> u32 {
     (value + (value >> 31)) as u32
 }

@@ -111,9 +111,9 @@ impl Component {
                 let start = row * 8 * line + column * 8;
                 let mut block = [0_i16; 64];
                 for (y, values) in block.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-                    let at = start + y * line;
-                    for (out, &sample) in values.iter_mut().zip(&self.samples[at..at + 8]) {
-                        *out = i16::from(sample) - 128;
+                    let samples = &self.samples[start + y * line..];
+                    if let Some(samples) = samples.first_chunk::<8>() {
+                        *values = samples.map(|sample| i16::from(sample) - 128);
                     }
                 }
                 if deringing {
@@ -164,36 +164,48 @@ impl Component {
 }
 
 /// Codes a scan of `components`, the first of which is the first of the scan.
-fn code(scan: &Scan, components: &[Component], coder: &mut Coder, sink: &mut impl Sink) {
+fn code<S: Sink>(scan: &Scan, components: &[Component], coder: &mut Coder, sink: &mut S) {
+    let mut state = sink.take();
     let components = &components[..scan.components];
     if let [component] = components {
         let rows = component.blocks.chunks_exact(component.stride);
         for row in rows.take(component.blocks_high) {
             for block in &row[..component.blocks_wide] {
-                coder.unit(sink);
-                coder.block(scan.first, block, sink);
+                coder.unit(sink, &mut state);
+                coder.block(scan.first, block, sink, &mut state);
             }
         }
+        sink.put_back(state);
         return;
     }
     let Some(first) = components.first() else {
+        sink.put_back(state);
         return;
     };
     let units_wide = first.stride / first.horizontal;
     let units_high = first.blocks.len() / first.stride / first.vertical;
     for y in 0..units_high {
         for x in 0..units_wide {
-            coder.unit(sink);
+            coder.unit(sink, &mut state);
             for (number, component) in components.iter().enumerate() {
                 for row in y * component.vertical..(y + 1) * component.vertical {
                     let at = row * component.stride + x * component.horizontal;
                     for block in &component.blocks[at..at + component.horizontal] {
-                        coder.block(scan.first + number, block, sink);
+                        coder.block(scan.first + number, block, sink, &mut state);
                     }
                 }
             }
         }
     }
+    sink.put_back(state);
+}
+
+/// Codes a scan from its first block to its last.
+fn code_all<S: Sink>(scan: &Scan, components: &[Component], interval: u16, mut sink: S) -> S {
+    let mut coder = Coder::new(*scan, interval);
+    code(scan, components, &mut coder, &mut sink);
+    coder.end(&mut sink);
+    sink
 }
 
 /// The tables a scan uses: made from counts, or the standard ones.
@@ -236,10 +248,7 @@ fn codes_of(tables: &[Option<Table>; TABLES]) -> Box<[Codes; TABLES]> {
 /// Appends a whole scan with tables made for it. `components` starts with the
 /// first of the scan.
 fn write_scan(scan: &Scan, components: &[Component], interval: u16, out: &mut Vec<u8>) {
-    let mut counter = Counter::new();
-    let mut coder = Coder::new(*scan, interval);
-    code(scan, components, &mut coder, &mut counter);
-    coder.finish(&mut counter);
+    let counter = code_all(scan, components, interval, Counter::new());
 
     let tables = tables_of(scan, |number, _| Table::optimal(&counter.counts[number]));
     markers::scan(out, scan, &tables);
@@ -254,11 +263,8 @@ fn write_with(
     codes: &[Codes; TABLES],
     out: &mut Vec<u8>,
 ) {
-    let mut writer = Writer::new(codes, std::mem::take(out));
-    let mut coder = Coder::new(*scan, interval);
-    code(scan, components, &mut coder, &mut writer);
-    coder.finish(&mut writer);
-    *out = writer.finish();
+    let writer = Writer::new(codes, std::mem::take(out));
+    *out = code_all(scan, components, interval, writer).finish();
 }
 
 /// The scans of the AC coefficients of some components.
@@ -278,15 +284,8 @@ impl AcScans<'_> {
         let component = &self.components[scan.first - self.first];
         let mut plain = 0;
         let counts = self.tallied(scan, component).unwrap_or_else(|| {
-            let mut counter = Counter::new();
-            let mut coder = Coder::new(*scan, self.interval);
-            code(
-                scan,
-                std::slice::from_ref(component),
-                &mut coder,
-                &mut counter,
-            );
-            coder.finish(&mut counter);
+            let component = std::slice::from_ref(component);
+            let counter = code_all(scan, component, self.interval, Counter::new());
             plain = counter.plain;
             counter.counts[AC + usize::from(scan.first > 0)]
         });
@@ -633,7 +632,7 @@ impl<'a> Picture<'a> {
     /// Ends the file. All rows have been taken.
     pub(super) fn finish(mut self) -> Vec<u8> {
         if let Some(mut direct) = self.direct {
-            direct.coder.finish(&mut direct.writer);
+            direct.coder.end(&mut direct.writer);
             let mut out = direct.writer.finish();
             out.extend(markers::END);
             return out;
@@ -732,14 +731,15 @@ fn lengths(
         Counter::new()
     };
     let mut coder = Coder::new(scan, options.restart_interval);
+    let mut state = counter.take();
     let rows = component.blocks.chunks_exact(component.stride);
     for row in rows.take(component.blocks_high) {
         for block in &row[..component.blocks_wide] {
-            coder.unit(&mut counter);
-            coder.block(number, &quantizer.quantize(block), &mut counter);
+            coder.unit(&mut counter, &mut state);
+            coder.block(number, &quantizer.quantize(block), &mut counter, &mut state);
         }
     }
-    coder.finish(&mut counter);
+    coder.finish(&mut counter, &mut state);
     let chroma = usize::from(number > 0);
     let made = |table: usize| Table::optimal(&counter.counts[table + chroma]).codes();
     let dc = if options.progressive {

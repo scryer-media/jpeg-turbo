@@ -244,7 +244,7 @@ impl Tally {
 mod tests {
     use super::{
         super::{
-            bits::{AC, Counter},
+            bits::{AC, Counter, Sink},
             entropy::Coder,
         },
         *,
@@ -289,11 +289,12 @@ mod tests {
                     };
                     let mut counter = Counter::new();
                     let mut coder = Coder::new(scan, interval);
+                    let mut state = counter.take();
                     for block in &blocks {
-                        coder.unit(&mut counter);
-                        coder.block(0, block, &mut counter);
+                        coder.unit(&mut counter, &mut state);
+                        coder.block(0, block, &mut counter, &mut state);
                     }
-                    coder.finish(&mut counter);
+                    coder.finish(&mut counter, &mut state);
                     assert_eq!(tally.counts(&scan), Some(counter.counts[AC]), "{scan:?}");
                 }
             }
