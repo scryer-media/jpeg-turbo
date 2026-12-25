@@ -6,6 +6,7 @@
 //! picture are kept, in 16 bits each.
 
 use std::{
+    cell::RefCell,
     panic::resume_unwind,
     sync::{Mutex, PoisonError},
     thread,
@@ -17,12 +18,13 @@ use super::{
     deringing,
     entropy::{Coder, Scan},
     fdct,
-    huffman::{Codes, Table},
+    huffman::{Codes, Counts, Table},
     markers::{self, Sampling},
     quant::Quantizer,
     samples,
-    scans::{self, Found},
+    scans::{self, Candidate, Found},
     tables::{STANDARD_HUFFMAN, Standard},
+    tally::Tally,
     trellis::{self, Trellis},
 };
 
@@ -216,12 +218,13 @@ fn tables_of(
     })
 }
 
+const NO_CODES: Codes = Codes {
+    code: [0; 256],
+    length: [0; 256],
+};
+
 fn codes_of(tables: &[Option<Table>; TABLES]) -> Box<[Codes; TABLES]> {
-    const NONE: Codes = Codes {
-        code: [0; 256],
-        length: [0; 256],
-    };
-    let mut codes = Box::new([NONE; TABLES]);
+    let mut codes = Box::new([NO_CODES; TABLES]);
     for (codes, table) in codes.iter_mut().zip(tables) {
         if let Some(table) = table {
             *codes = table.codes();
@@ -240,11 +243,117 @@ fn write_scan(scan: &Scan, components: &[Component], interval: u16, out: &mut Ve
 
     let tables = tables_of(scan, |number, _| Table::optimal(&counter.counts[number]));
     markers::scan(out, scan, &tables);
-    let mut writer = Writer::new(&codes_of(&tables), std::mem::take(out));
+    write_with(scan, components, interval, &codes_of(&tables), out);
+}
+
+/// Appends the data of a scan.
+fn write_with(
+    scan: &Scan,
+    components: &[Component],
+    interval: u16,
+    codes: &[Codes; TABLES],
+    out: &mut Vec<u8>,
+) {
+    let mut writer = Writer::new(codes, std::mem::take(out));
     let mut coder = Coder::new(*scan, interval);
     code(scan, components, &mut coder, &mut writer);
     coder.finish(&mut writer);
     *out = writer.finish();
+}
+
+/// The scans of the AC coefficients of some components.
+struct AcScans<'a> {
+    components: &'a [Component],
+    /// The number of the first of them.
+    first: usize,
+    interval: u16,
+    /// The symbols of the scans that come first for their coefficients, by the
+    /// component and the low bits they leave out.
+    tallies: RefCell<Vec<(usize, u32, Tally)>>,
+}
+
+impl AcScans<'_> {
+    /// Makes the tables for a scan.
+    fn count(&self, scan: &Scan) -> Candidate {
+        let component = &self.components[scan.first - self.first];
+        let mut plain = 0;
+        let counts = self.tallied(scan, component).unwrap_or_else(|| {
+            let mut counter = Counter::new();
+            let mut coder = Coder::new(*scan, self.interval);
+            code(
+                scan,
+                std::slice::from_ref(component),
+                &mut coder,
+                &mut counter,
+            );
+            coder.finish(&mut counter);
+            plain = counter.plain;
+            counter.counts[AC + usize::from(scan.first > 0)]
+        });
+        if scan.high == 0 {
+            // The bits of the coefficients, or of the length of a run.
+            plain = (0..256_u64)
+                .zip(&counts)
+                .map(|(symbol, count)| match (symbol >> 4, symbol & 15) {
+                    (15, 0) => 0,
+                    (run, 0) => run * count,
+                    (_, bits) => bits * count,
+                })
+                .sum();
+        }
+
+        let tables = tables_of(scan, |_, _| Table::optimal(&counts));
+        let mut header = Vec::new();
+        markers::scan(&mut header, scan, &tables);
+        let codes = codes_of(&tables)[AC + usize::from(scan.first > 0)];
+        let coded: u64 = counts
+            .iter()
+            .zip(&codes.length)
+            .map(|(count, &length)| count * u64::from(length))
+            .sum();
+        Candidate {
+            scan: *scan,
+            least: header.len() + (coded + plain).div_ceil(8) as usize,
+            header,
+            codes,
+            coded: None,
+        }
+    }
+
+    fn tallied(&self, scan: &Scan, component: &Component) -> Option<Counts> {
+        if scan.high > 0 {
+            return None;
+        }
+        let mut tallies = self.tallies.borrow_mut();
+        let key = (scan.first, scan.low);
+        let found = tallies
+            .iter()
+            .position(|(first, low, _)| (*first, *low) == key);
+        let at = found.unwrap_or_else(|| {
+            let mut tally = Tally::new(scan.low, self.interval);
+            let rows = component.blocks.chunks_exact(component.stride);
+            for row in rows.take(component.blocks_high) {
+                tally.blocks(&row[..component.blocks_wide]);
+            }
+            tally.finish();
+            tallies.push((scan.first, scan.low, tally));
+            tallies.len() - 1
+        });
+        tallies[at].2.counts(scan)
+    }
+
+    fn code(&self, candidate: &Candidate) -> Vec<u8> {
+        let scan = &candidate.scan;
+        let mut out = Vec::new();
+        // One byte in 256 is all ones when all are as likely.
+        out.reserve(candidate.least + candidate.least / 128);
+        out.extend_from_slice(&candidate.header);
+        let mut codes = Box::new([NO_CODES; TABLES]);
+        codes[AC + usize::from(scan.first > 0)] = candidate.codes;
+        let components = &self.components[scan.first - self.first..];
+        write_with(scan, components, self.interval, &codes, &mut out);
+        out
+    }
 }
 
 /// What writes the units of a file with one scan as they come.
@@ -549,11 +658,18 @@ impl<'a> Picture<'a> {
             }
             let numbers: Vec<usize> = (first..first + group.len()).collect();
             let most_low = if first == 0 { 3 } else { 2 };
-            scans::search(&numbers, most_low, |scan| {
-                let mut out = Vec::new();
-                write_scan(scan, &group[scan.first - first..], interval, &mut out);
-                out
-            })
+            let scans = AcScans {
+                components: group,
+                first,
+                interval,
+                tallies: RefCell::default(),
+            };
+            scans::search(
+                &numbers,
+                most_low,
+                |scan| scans.count(scan),
+                |candidate| scans.code(candidate),
+            )
         };
 
         let (luma, chroma) = self.components.split_at_mut(1);

@@ -40,7 +40,7 @@ use super::{
 };
 
 /// The longest run of blocks without coefficients that one symbol can say.
-const MAX_RUN: u32 = 0x7FFF;
+pub(super) const MAX_RUN: u32 = 0x7FFF;
 /// Correction bits held at most, as many as decoders are known to take.
 const MAX_CORRECTIONS: usize = 1000;
 

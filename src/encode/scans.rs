@@ -28,14 +28,15 @@
 //   file.
 //
 // Changed here: written in Rust. Luma and chroma are searched by one function,
-// a scan that was coded before is not coded again, and the scans of chroma DC
-// coefficients that mozjpeg codes and never uses are not coded.
+// a scan is only coded when its symbols alone do not say that another way is
+// smaller, and the scans of chroma DC coefficients that mozjpeg codes and never
+// uses are not coded.
 
 //! DC coefficients are one scan of all components. For the AC coefficients of
 //! luma, and for those of chroma, two things are searched: how many low bits
 //! are left for later scans, and where the coefficients are divided in two.
 
-use super::entropy::Scan;
+use super::{entropy::Scan, huffman::Codes};
 
 /// Where the coefficients may be divided: the last one of the first scan.
 const SPLITS: [usize; 5] = [2, 8, 5, 12, 18];
@@ -90,72 +91,114 @@ pub(super) const fn first(components: usize) -> Scan {
     dc(components)
 }
 
+/// A scan that may be used.
+pub(super) struct Candidate {
+    pub(super) scan: Scan,
+    /// Its tables and its header, as they are in the file.
+    pub(super) header: Vec<u8>,
+    pub(super) codes: Codes,
+    /// The bytes it takes with the header, as long as none is all ones. Each
+    /// that is takes one more, and restarts take some.
+    pub(super) least: usize,
+    /// With the header, once it was coded.
+    pub(super) coded: Option<Vec<u8>>,
+}
+
 /// The scans found for the AC coefficients of some components, coded.
 #[derive(Default)]
 pub(super) struct Found {
     /// The scans that leave out as many low bits as there are `refinements`.
-    first: Vec<Vec<u8>>,
+    first: Vec<Candidate>,
     /// Those that add a bit each, the lowest first.
-    refinements: Vec<Vec<Vec<u8>>>,
+    refinements: Vec<Vec<Candidate>>,
 }
 
-fn size(scans: &[Vec<u8>]) -> usize {
-    scans.iter().map(Vec::len).sum()
+/// Whether the scans `new` are smaller than the scans `old`. Codes as few of
+/// them as it takes to know.
+fn smaller(
+    new: &mut [Candidate],
+    old: &mut [Candidate],
+    code: &impl Fn(&Candidate) -> Vec<u8>,
+) -> bool {
+    // The least size, and the first scan that is not coded.
+    let state = |scans: &[Candidate]| {
+        let size = |scan: &Candidate| scan.coded.as_ref().map_or(scan.least, Vec::len);
+        let size: usize = scans.iter().map(size).sum();
+        (size, scans.iter().position(|scan| scan.coded.is_none()))
+    };
+    loop {
+        let (new_size, new_left) = state(new);
+        let (old_size, old_left) = state(old);
+        // The one that seems smaller is coded first.
+        let scan = match (new_left, old_left) {
+            (None, _) if new_size < old_size => return true,
+            (_, None) if new_size >= old_size => return false,
+            (Some(at), _) if new_size < old_size => &mut new[at],
+            (_, Some(at)) => &mut old[at],
+            (Some(at), None) => &mut new[at],
+            (None, None) => return new_size < old_size,
+        };
+        scan.coded = Some(code(scan));
+    }
 }
 
 /// Codes the AC coefficients of `components` in different ways and gives the
 /// smallest. `most_low` is the largest number of low bits left for later.
+/// `count` makes a candidate of a scan, and `code` gives its bytes.
 pub(super) fn search(
     components: &[usize],
     most_low: u32,
-    encode: impl Fn(&Scan) -> Vec<u8>,
+    count: impl Fn(&Scan) -> Candidate,
+    code: impl Fn(&Candidate) -> Vec<u8>,
 ) -> Found {
-    let divided = |split, low| -> Vec<Vec<u8>> {
+    let divided = |split, low| -> Vec<Candidate> {
         components
             .iter()
             .flat_map(|&at| [ac(at, 1, split, 0, low), ac(at, split + 1, 63, 0, low)])
-            .map(|scan| encode(&scan))
+            .map(|scan| count(&scan))
             .collect()
     };
-    let whole = |high, low| -> Vec<Vec<u8>> {
+    let whole = |high, low| -> Vec<Candidate> {
         let scans = components.iter().map(|&at| ac(at, 1, 63, high, low));
-        scans.map(|scan| encode(&scan)).collect()
+        scans.map(|scan| count(&scan)).collect()
     };
 
-    let mut refinements = Vec::new();
+    let mut refinements: Vec<Vec<Candidate>> = Vec::new();
     let mut at_first_split = divided(FIRST_SPLIT, 0);
-    let mut best = size(&at_first_split);
     for low in 1..=most_low {
-        refinements.push(whole(low, low - 1));
-        let scans = divided(FIRST_SPLIT, low);
-        let cost = size(&scans) + refinements.iter().map(|scans| size(scans)).sum::<usize>();
-        if cost >= best {
-            refinements.pop();
+        // The refinements so far are in the file either way.
+        let mut scans = divided(FIRST_SPLIT, low);
+        let count = scans.len();
+        scans.append(&mut whole(low, low - 1));
+        if !smaller(&mut scans, &mut at_first_split, &code) {
             break;
         }
-        best = cost;
+        refinements.push(scans.split_off(count));
         at_first_split = scans;
     }
     let low = refinements.len() as u32;
 
     let mut first = whole(0, low);
-    let mut best = size(&first);
     // The number of the best division, or 0 for none.
     let mut chosen = 0;
     for (number, split) in (1..).zip(SPLITS) {
-        let scans = if split == FIRST_SPLIT {
+        let mut scans = if split == FIRST_SPLIT {
             std::mem::take(&mut at_first_split)
         } else {
             divided(split, low)
         };
-        let cost = size(&scans);
-        if cost < best {
-            (first, best, chosen) = (scans, cost, number);
+        if smaller(&mut scans, &mut first, &code) {
+            (first, chosen) = (scans, number);
         }
         // Not divided is best after two, or the third or fourth is no better
         // than the one it is next to.
         if matches!((number, chosen), (2, 0) | (3, 0 | 1 | 3) | (4, 0..=3)) {
             break;
+        }
+    }
+    for scan in refinements.iter_mut().flatten().chain(&mut first) {
+        if scan.coded.is_none() {
+            scan.coded = Some(code(scan));
         }
     }
     Found { first, refinements }
@@ -165,7 +208,11 @@ pub(super) fn search(
 /// luma and chroma both have come last, so that both get better together.
 pub(super) fn arrange(mut luma: Found, mut chroma: Found, out: &mut Vec<u8>) {
     let both = luma.refinements.len().min(chroma.refinements.len());
-    let mut put = |scans: Vec<Vec<u8>>| scans.iter().for_each(|scan| out.extend_from_slice(scan));
+    let mut put = |scans: Vec<Candidate>| {
+        for coded in scans.into_iter().filter_map(|scan| scan.coded) {
+            out.extend_from_slice(&coded);
+        }
+    };
     for found in [&mut luma, &mut chroma] {
         put(std::mem::take(&mut found.first));
         for scans in found.refinements.drain(both..).rev() {
@@ -184,28 +231,55 @@ mod tests {
 
     use super::*;
 
-    /// Searches with sizes made up by `cost`, and gives the scans asked for.
-    fn sizes(cost: impl Fn(&Scan) -> usize) -> (Found, Vec<Scan>) {
-        let asked = RefCell::new(Vec::new());
-        let found = search(&[0], 3, |scan| {
-            asked.borrow_mut().push(*scan);
-            vec![0; cost(scan)]
-        });
-        (found, asked.into_inner())
+    /// Searches with sizes made up by `cost`, all of which are `more` larger
+    /// than what is known before a scan is coded. Gives the scans that were
+    /// counted, and those that were coded.
+    fn sizes(cost: impl Fn(&Scan) -> usize, more: usize) -> (Found, Vec<Scan>, Vec<Scan>) {
+        let counted = RefCell::new(Vec::new());
+        let coded = RefCell::new(Vec::new());
+        let count = |scan: &Scan| {
+            counted.borrow_mut().push(*scan);
+            Candidate {
+                scan: *scan,
+                header: Vec::new(),
+                codes: Codes {
+                    code: [0; 256],
+                    length: [0; 256],
+                },
+                least: cost(scan) - more,
+                coded: None,
+            }
+        };
+        let code = |candidate: &Candidate| {
+            coded.borrow_mut().push(candidate.scan);
+            vec![0; cost(&candidate.scan)]
+        };
+        let found = search(&[0], 3, count, code);
+        (found, counted.into_inner(), coded.into_inner())
+    }
+
+    fn size(scans: &[Candidate]) -> usize {
+        scans
+            .iter()
+            .flat_map(|scan| &scan.coded)
+            .map(Vec::len)
+            .sum()
     }
 
     #[test]
     fn stops_when_more_low_bits_or_divisions_do_not_pay() {
-        let (found, asked) = sizes(|scan| 100 + (scan.high * 50) as usize);
+        let (found, counted, coded) = sizes(|scan| 100 + (scan.high * 50) as usize, 1);
         assert!(found.refinements.is_empty());
         assert_eq!(found.first.len(), 1);
         // Two at first, three for one low bit, one whole and one division.
-        assert_eq!(asked.len(), 8);
+        assert_eq!(counted.len(), 8);
+        // The two at first and the whole one.
+        assert_eq!(coded.len(), 3);
     }
 
     #[test]
     fn finds_low_bits_and_a_division() {
-        let (found, asked) = sizes(|scan| match (scan.high, scan.low, scan.from, scan.to) {
+        let cost = |scan: &Scan| match (scan.high, scan.low, scan.from, scan.to) {
             (0, 2, 1, 63) => 200,
             (0, 2, 1, 5) => 10,
             (0, 2, 1, _) => 95,
@@ -214,11 +288,17 @@ mod tests {
             (0, 1, ..) => 300,
             (0, ..) => 400,
             _ => 10,
-        });
-        assert_eq!(found.refinements.len(), 2);
-        assert_eq!(size(&found.first), 100);
-        for (at, scan) in asked.iter().enumerate() {
-            assert!(!asked[..at].contains(scan), "{scan:?} was coded twice");
+        };
+        // However little is known before.
+        for more in [0, 1, 10] {
+            let (found, counted, coded) = sizes(cost, more);
+            assert_eq!(found.refinements.len(), 2);
+            assert_eq!(size(&found.first), 100);
+            for scans in [counted, coded] {
+                for (at, scan) in scans.iter().enumerate() {
+                    assert!(!scans[..at].contains(scan), "{scan:?} came twice");
+                }
+            }
         }
     }
 }

@@ -28,6 +28,7 @@ mod rows;
 mod samples;
 mod scans;
 mod tables;
+mod tally;
 mod trellis;
 
 use self::picture::{Picture, Pixels};
