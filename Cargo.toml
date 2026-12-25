@@ -2,42 +2,45 @@
 name = "jpeg-turbo"
 version = "0.1.0"
 edition = "2024"
-# One file is ported from the Independent JPEG Group's code and two from
-# libjpeg-turbo's, by way of zune-jpeg; see COPYRIGHT.md.
-license = "(MIT OR Apache-2.0 OR Zlib) AND IJG AND Zlib"
+# Some files are ported: from libjpeg-turbo and mozjpeg under the IJG licence,
+# from libjpeg-turbo under the zlib licence, and from jpegli under the 3-clause
+# BSD licence. COPYRIGHT.md names them.
+license = "(MIT OR Apache-2.0 OR Zlib) AND IJG AND Zlib AND BSD-3-Clause"
 rust-version = "1.94"
 
-description = "JPEG decoding in Rust, whole or a few rows at a time; a fork of zune-jpeg"
+description = "JPEG decoding and encoding in Rust, whole or a few rows at a time; a fork of zune-jpeg"
 repository = "https://github.com/scryer-media/jpeg-turbo"
 readme = "README.md"
-keywords = ["jpeg", "jpg", "image", "decoder"]
+keywords = ["jpeg", "jpg", "image", "decoder", "encoder"]
 categories = ["multimedia::images"]
 
 include = [
     "/src",
     "/LICENSE-APACHE",
+    "/LICENSE-BSD-3-Clause",
     "/LICENSE-IJG",
     "/LICENSE-MIT",
     "/LICENSE-ZLIB",
+    "/README.ijg",
     "/README.md",
     "/CHANGELOG.md",
     "/CONTRIBUTORS.md",
     "/COPYRIGHT.md",
 ]
 
-# `fuzz` is a cargo-fuzz crate with a nightly compiler of its own, and
-# `same-pixels` needs a second decoder that is not in the repository.
+# `fuzz` is a cargo-fuzz crate with a nightly compiler of its own, and each tool
+# compares with something that is not in the repository.
 [workspace]
 members = ["xtask"]
-exclude = ["fuzz", "tools/same-pixels"]
+exclude = ["fuzz", "tools/bench", "tools/oracle", "tools/same-pixels"]
 resolver = "3"
 
 [dependencies]
 
-# `--cfg jpeg_turbo_cpu_target` has the decoder read JPEG_TURBO_CPU_TARGET,
-# the CPU level to hold it to; it is for `cargo xtask ci`.
+# With this cfg the variable JPEG_TURBO_CPU_LEVEL holds the crate to a CPU level,
+# for `cargo xtask ci test-levels`.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(jpeg_turbo_cpu_target)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(jpeg_turbo_cpu_level)"] }
 
 # The kernels index several arrays by one counter and take a plane or a row per
 # argument.
@@ -47,8 +50,6 @@ needless_range_loop = "allow"
 too_many_arguments = "allow"
 type_complexity = "allow"
 
-# No debug information: it made a build folder several times larger, and a
-# backtrace names its functions without it.
 # No debug information and no incremental cache: both are most of what a
 # build folder holds, and this crate rebuilds in seconds without them.
 [profile.dev]

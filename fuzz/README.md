@@ -23,3 +23,31 @@ filled in.
 It fails on a panic, on a read out of bounds, when a decode allocates more than
 `memory_estimate` gave for it, and when the forms of output do not agree on the
 pixels.
+
+`encode` makes a small picture and options for it from any bytes. It fails on a
+panic, when the file does not decode to the size of the picture, and when
+`RowEncoder` writes another file for some groups of rows or some number of
+threads. It has no seeds:
+
+```sh
+mkdir -p corpus/encode
+cargo fuzz run encode corpus/encode -- -max_total_time=60
+```
+
+## Against libjpeg-turbo
+
+`decode_vs_reference` decodes each input with libjpeg-turbo too, and fails when
+this crate refuses an intact file that libjpeg-turbo reads, or gives samples
+that differ. It is only built with the feature `reference`. The library is
+opened when the target runs: it is built as `tools/oracle/README.md` describes,
+and nothing of it is linked. Linux and macOS only.
+
+```sh
+export JPEG_TURBO_REFERENCE=/path/to/build/libjpeg-turbo
+mkdir -p corpus/decode_vs_reference
+cargo fuzz run --features reference decode_vs_reference corpus/decode_vs_reference \
+    ../tests/images ../tests/truncation -- -max_total_time=60
+```
+
+`JPEG_TURBO_ORACLE_ALLOW` is the largest difference of a sample that passes, 0
+when it is not set.

@@ -85,6 +85,14 @@ From the later work of zune-image:
 - Limits on the scans of baseline images and on the size of metadata, and
   allocations that fail with an error.
 
+Encoding, which `zune-jpeg` does not do:
+
+- `encode_rgb8`, `encode_rgba8`, `encode_gray8` and `encode_ycbcr8_planes` write
+  a JPEG file, and `RowEncoder` writes one from rows as they come.
+- Parts of it are ported from libjpeg-turbo and mozjpeg, under the IJG licence,
+  and from jpegli, under the 3-clause BSD licence. `COPYRIGHT.md` names the
+  files.
+
 Removed:
 
 - The other crates of zune-image, their tests, images and bindings.
@@ -121,3 +129,23 @@ The first version of the fork.
 - `DecodeError` tells a file that is cut short, malformed, unsupported or over
   a limit apart.
 - `uses_assembly` tells whether decoding uses vector kernels.
+- Writes progressive and baseline files in 4:4:4, 4:2:2 and 4:2:0 and in grey,
+  with trellis quantization, a search for the best scans and Huffman tables made
+  for the picture. All of these are on by default, as in mozjpeg.
+- `EncodeOptions::with_effort` gives file size up for speed in four steps, from
+  `Effort::Best`, the default, to `Effort::Fastest`.
+- `EncodeOptions::with_scans` searches for the best scans or uses one of two
+  scripts, `Scans::Refined` and `Scans::Simple`.
+- Keeps all chroma from quality 80 and writes 4:2:0 below, unless a subsampling
+  is chosen. 4:2:2 is written only when it is asked for.
+- The quantization tables are those of jpegli by default; those of mozjpeg and
+  of annex K can be chosen.
+- Quantizes adaptively, as jpegli does, when the trellis is off and
+  `with_adaptive_quantization` is set.
+- Writes ICC profiles, Exif, XMP and restart markers.
+- `EncodeOptions::with_threads` divides the choice of the levels and the coding
+  of the scans among as many threads as it is given. The file is the same for
+  any number, and for any processor.
+- `EncodeOptions::memory_estimate` gives the most bytes an encode holds.
+- The encoder uses NEON, SSE2 and, where the processor has them, AVX2 and the
+  parts of AVX-512 that Ice Lake and Zen 4 brought.

@@ -333,7 +333,7 @@ pub(crate) fn ycbcr_h1v2_pair<const CHANNELS: usize, const SWAP: bool>(
         },
         // SAFETY: the CPU has AVX2; the kernel checks the lengths itself.
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        Level::Avx2 => unsafe {
+        Level::Avx2 | Level::Avx512 => unsafe {
             avx::ycbcr_h1v2_pair_avx2::<CHANNELS, SWAP>(
                 y_top, y_bottom, cb, cb_near, cb_far, cr, cr_near, cr_far, top, bottom, width,
             );

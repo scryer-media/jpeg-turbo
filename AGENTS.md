@@ -4,9 +4,9 @@ These rules apply to every automated agent and every human contributor.
 
 ## What this repository is
 
-`jpeg-turbo` decodes JPEG still pictures. It is a fork of `zune-jpeg`, from
-[zune-image](https://github.com/etemesi254/zune-image) by Caleb Etemesi and
-contributors, `MIT OR Apache-2.0 OR Zlib`:
+`jpeg-turbo` decodes and encodes JPEG still pictures. It is a fork of
+`zune-jpeg`, from [zune-image](https://github.com/etemesi254/zune-image) by
+Caleb Etemesi and contributors, `MIT OR Apache-2.0 OR Zlib`:
 
 - `zune-jpeg` is taken at `31d81fed`, the commit version 0.5.15 was published
   from.
@@ -19,8 +19,9 @@ and the code diverges for good. The history is kept, so `git log --follow` and
 `git blame` still name the original authors.
 
 The project is not made by the
-[libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo) project. The
-three files that hold code from it are named in `COPYRIGHT.md`.
+[libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo) project. Three
+files of the decoder hold code from it, and parts of the encoder are ported from
+it, from mozjpeg and from jpegli. `COPYRIGHT.md` names the files.
 
 ## Layout
 
@@ -31,9 +32,13 @@ three files that hold code from it are named in `COPYRIGHT.md`.
   the rows. `src/scaled.rs` decodes at a reduced size, and `src/plan.rs` says
   what memory a decode by rows takes.
 - `src/idct/`, `src/color_convert/` and `src/upsampler/` hold the portable code
-  and the vector kernels.
-- `fuzz/` is the fuzz target, and `tools/same-pixels/` compares two versions of
-  the decoder. Each is a workspace of its own.
+  and the vector kernels. `src/cpu.rs` asks which of them, and of the encoder's,
+  the CPU can run.
+- `src/encode.rs` is the public side of the encoder, and `src/encode/` the rest.
+  `picture.rs` there takes rows to a file.
+- `fuzz/` holds the fuzz targets, `tools/same-pixels/` compares two versions of
+  the decoder, `tools/oracle/` compares it with libjpeg-turbo, and
+  `tools/bench/` measures both. Each is a workspace of its own.
 - `xtask/` holds the repository tasks. `docs/` holds written summaries.
 
 ## Divergence rules
@@ -51,8 +56,8 @@ three files that hold code from it are named in `COPYRIGHT.md`.
 ## Licence and provenance
 
 The crate is `MIT OR Apache-2.0 OR Zlib`, like the code it was taken from, and
-so is what is written here. The files from libjpeg-turbo that `COPYRIGHT.md`
-names are under the IJG and zlib licences.
+so is what is written here. The ported files that `COPYRIGHT.md` names are under
+the IJG, zlib and 3-clause BSD licences.
 
 - **Named sources only.** Code comes from zune-image at the commits above,
   from a later commit of it that the change names, or is written here. The
@@ -62,9 +67,22 @@ names are under the IJG and zlib licences.
   commercially licensed JPEG implementation, and none is opened as a reference
   while writing code here. A change that cannot show where its code came from
   is not merged.
-- **Another source is a decision about the licence.** Code from
-  libjpeg-turbo or libjpeg is under other terms than this crate. It is not
-  added without the maintainer's decision, a licence file and a header that
+- **Ported encoder code.** In `src/encode/`, `deringing.rs`, `entropy.rs`,
+  `fdct.rs`, `huffman.rs`, `quant.rs`, `samples.rs`, `scans.rs` and
+  `trellis.rs` are ported from libjpeg-turbo at `a09e1684e478` or mozjpeg at
+  `08265790774c`, under the IJG licence in `README.ijg`. So is the transform
+  in `kernels/neon.rs` and `kernels/x86.rs`. Each names the files
+  it comes from, keeps their copyright lines, and lists what was changed. Code
+  written here for other purposes does not go into them, and theirs does not
+  leave them. Do not edit `README.ijg`.
+- **Code from jpegli.** In `src/encode/`, `adaptive.rs` and `jpegli.rs` are
+  ported from [jpegli](https://github.com/google/jpegli) at `c7d342c25d35`,
+  under the 3-clause BSD licence in `LICENSE-BSD-3-Clause`. The same rules hold
+  for them, and no code under the IJG licence goes into them.
+  `LICENSE-BSD-3-Clause` is jpegli's own file; do not edit it.
+- **Another source is a decision about the licence.** Other code from
+  libjpeg-turbo, mozjpeg or libjpeg is under other terms than this crate. It is
+  not added without the maintainer's decision, a licence file and a header that
   names the file and the commit, keeps the notice and lists the changes. It
   stays in files of its own.
 - New dependencies must be MIT, Apache-2.0, BSD, ISC, Zlib or Unicode
@@ -80,6 +98,10 @@ names are under the IJG and zlib licences.
   for sample: accurate integer inverse transform, smooth upsampling.
 - `decode_rows` hands out the bytes `decode_into` writes, for every image,
   colour space and option.
+- `RowEncoder` gives the file the one-shot functions give, for any grouping of
+  the rows and any number of threads.
+- The encoder's choices do not depend on the processor: no fused multiply-add
+  and no `libm` function decides a level.
 - The portable Rust path is complete on its own. Vector code is selected at
   run time and checked against the portable path on the same inputs.
 - The published crate links no C.
@@ -102,8 +124,8 @@ names are under the IJG and zlib licences.
 ## Unsafe code
 
 `unsafe` is for vector kernels, which [docs/unsafe.md](docs/unsafe.md) counts.
-Each `unsafe` block written
-or changed here carries a written safety argument. A change that adds or removes
+Each
+`unsafe` block written or changed here carries a written safety argument. A change that adds or removes
 a block updates the counts in that file. `cargo xtask ci miri` runs in CI on
 every push, and `cargo xtask ci asan` every night and on request, in its own
 workflow. Do not suppress a failure in one of those lanes.

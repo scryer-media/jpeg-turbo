@@ -6,10 +6,10 @@
  * You can redistribute it or modify it under terms of the MIT, Apache License or Zlib license
  */
 
-//! A JPEG decoder with no dependencies and no C in the build.
+//! A JPEG decoder and encoder with no dependencies and no C in the build.
 //!
-//! It reads baseline and progressive Huffman-coded JPEG files with 8 bits per
-//! sample. [`read`] opens one:
+//! The decoder reads baseline and progressive Huffman-coded JPEG files with 8 bits
+//! per sample. [`read`] opens one:
 //!
 //! ```no_run
 //! use jpeg_turbo::{DecodeLimits, read};
@@ -44,6 +44,23 @@
 //! Every form of output is there for every file that is read. JPEG has no
 //! alpha, so it is always 255.
 //!
+//! # Encoding
+//!
+//! ```no_run
+//! use jpeg_turbo::{EncodeOptions, encode_rgb8};
+//!
+//! let pixels = vec![128; 640 * 480 * 3];
+//! let file = encode_rgb8(&pixels, 640, 480, &EncodeOptions::new(80))?;
+//! std::fs::write("image.jpg", file)?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! [`encode_rgba8`], [`encode_gray8`] and [`encode_ycbcr8_planes`] take other
+//! input, and [`RowEncoder`] takes the rows as they come. [`EncodeOptions`] sets
+//! the quality, how much work goes into a small file ([`Effort`]), the
+//! [`Subsampling`] and the metadata. [`EncodeOptions::memory_estimate`] gives
+//! the most memory an encode may take.
+//!
 //! # Untrusted files
 //!
 //! [`DecodeLimits`] bound the pixels, the width, the height, the scans and the
@@ -57,8 +74,10 @@
 //! # Vector code
 //!
 //! It is picked when the program runs, for the CPU it runs on: AVX2, SSE4.1 or
-//! SSE2 on x86, NEON on AArch64. [`uses_assembly`] tells whether there is any,
-//! and [`DecoderOptions::set_use_unsafe`] turns it off for a [`JpegDecoder`].
+//! SSE2 on x86, NEON on AArch64, and in the encoder AVX-512 on CPUs from Ice Lake
+//! and Zen 4 on. The pixels and the files are the same with each.
+//! [`uses_assembly`] tells whether there is any, and
+//! [`DecoderOptions::set_use_unsafe`] turns it off for a [`JpegDecoder`].
 //!
 //! # The types of zune-jpeg
 //!
@@ -94,6 +113,10 @@ pub use decoder::{
     GainMapInfo, ImageInfo, JpegDecoder, PlaneInfo, QuantizationTable, RawDecodeSession,
     RawImcuRowStatus, ScanlineDecodeSession, ScanlineReadStatus, ScanlineStatus,
 };
+pub use encode::{
+    Effort, EncodeError, EncodeOptions, InputPlane, InputPlanes, Metadata, QuantTables, RowEncoder,
+    Scans, Subsampling, encode_gray8, encode_rgb8, encode_rgba8, encode_ycbcr8_planes,
+};
 pub use errors::{DecodeErrors, UnsupportedSchemes};
 pub use marker::Marker;
 pub use options::{DecoderOptions, JpegScale};
@@ -111,6 +134,7 @@ mod colorspace;
 mod components;
 mod cpu;
 mod decoder;
+mod encode;
 pub mod errors;
 mod headers;
 mod huffman;

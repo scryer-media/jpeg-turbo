@@ -1,7 +1,8 @@
-//! Which vector kernels this CPU can run.
+//! Which vector kernels this CPU can run. The decoder and the encoder both ask
+//! here.
 //!
-//! In a build with `--cfg jpeg_turbo_cpu_target`, the variable
-//! `JPEG_TURBO_CPU_TARGET` holds the decoder to a lower level, so that one
+//! In a build with `--cfg jpeg_turbo_cpu_level`, the variable
+//! `JPEG_TURBO_CPU_LEVEL` holds both to a lower level, so that one
 //! machine can test every path. `cargo xtask ci test-levels` does that.
 
 /// The kernels that can run, from the fewest to the most. A level includes
@@ -14,11 +15,17 @@ pub(crate) enum Level {
     Neon,
     Sse2,
     Sse41,
+    /// AVX2, BMI1, BMI2, LZCNT and POPCNT.
     Avx2,
+    /// Also, of AVX-512, F, BW, VL, VBMI and VBMI2, which Ice Lake was the
+    /// first to have together, and Zen 4 of AMD's. The CPUs with less of AVX-512
+    /// slow down for it the most, so they use AVX2. Only the encoder has kernels
+    /// for this level.
+    Avx512,
 }
 
 /// The levels of this architecture, and what the variable calls them.
-#[cfg(any(test, jpeg_turbo_cpu_target))]
+#[cfg(any(test, jpeg_turbo_cpu_level))]
 const LEVELS: &[(&str, Level)] = &[
     ("portable", Level::Portable),
     #[cfg(target_arch = "aarch64")]
@@ -29,14 +36,30 @@ const LEVELS: &[(&str, Level)] = &[
     ("sse4.1", Level::Sse41),
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     ("avx2", Level::Avx2),
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    ("avx512icl", Level::Avx512),
 ];
 
-/// What the CPU has.
+/// What the CPU has. Every feature of a level is asked for by itself.
 fn detect() -> Level {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if is_x86_feature_detected!("avx2") {
-            return Level::Avx2;
+        let has_avx2 = is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("bmi1")
+            && is_x86_feature_detected!("bmi2")
+            && is_x86_feature_detected!("lzcnt")
+            && is_x86_feature_detected!("popcnt");
+        if has_avx2 {
+            let has_avx512 = is_x86_feature_detected!("avx512f")
+                && is_x86_feature_detected!("avx512bw")
+                && is_x86_feature_detected!("avx512vl")
+                && is_x86_feature_detected!("avx512vbmi")
+                && is_x86_feature_detected!("avx512vbmi2");
+            return if has_avx512 {
+                Level::Avx512
+            } else {
+                Level::Avx2
+            };
         }
         if is_x86_feature_detected!("sse4.1") {
             return Level::Sse41;
@@ -57,7 +80,7 @@ fn detect() -> Level {
 ///
 /// If there is no such level, or the CPU is below it: a test that was to run
 /// some code must not pass by running other code.
-#[cfg(any(test, jpeg_turbo_cpu_target))]
+#[cfg(any(test, jpeg_turbo_cpu_level))]
 fn held_to(has: Level, name: &str) -> Level {
     let Some(&(_, level)) = LEVELS.iter().find(|(level, _)| *level == name) else {
         let names: Vec<_> = LEVELS.iter().map(|(name, _)| *name).collect();
@@ -68,16 +91,16 @@ fn held_to(has: Level, name: &str) -> Level {
 }
 
 /// The level to run at.
-#[cfg(not(jpeg_turbo_cpu_target))]
+#[cfg(not(jpeg_turbo_cpu_level))]
 pub(crate) fn level() -> Level {
     detect()
 }
 
 /// The level to run at.
-#[cfg(jpeg_turbo_cpu_target)]
+#[cfg(jpeg_turbo_cpu_level)]
 pub(crate) fn level() -> Level {
     static LEVEL: std::sync::OnceLock<Level> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| match std::env::var("JPEG_TURBO_CPU_TARGET") {
+    *LEVEL.get_or_init(|| match std::env::var("JPEG_TURBO_CPU_LEVEL") {
         Ok(name) => held_to(detect(), &name),
         Err(_) => detect(),
     })

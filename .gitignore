@@ -30,7 +30,7 @@
 
 # The decoder that tools/same-pixels compares with.
 /tools/same-pixels/reference
-/tools/same-pixels/target/
+/tools/*/target/
 
 # Raw benchmark evidence belongs in an external local archive.
 /docs/**/*.json

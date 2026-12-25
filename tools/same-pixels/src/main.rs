@@ -55,6 +55,9 @@ macro_rules! variant {
             E::TooSmallOutput(..) => "TooSmallOutput",
             E::IoErrors(_) => "IoErrors",
             E::Truncated => "Truncated",
+            // The two enums do not have to have the same variants.
+            #[allow(unreachable_patterns)]
+            _ => "another",
         }
     }};
 }

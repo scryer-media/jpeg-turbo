@@ -22,6 +22,8 @@ env:
   # The compiler fuzz/rust-toolchain.toml names, which Miri and the sanitizer
   # are run with too.
   FUZZ_TOOLCHAIN: nightly-2026-11-23
+  # The libjpeg-turbo the decoder is compared with: 3.2.3 as of this commit.
+  REFERENCE_COMMIT: a09e1684e478f24a7d37b2413e4e4367b0157541
 
 # Every check is a command of `cargo xtask ci`, which runs it the same way on
 # any machine.
@@ -140,7 +142,7 @@ jobs:
           tool: cargo-nextest@0.9.143
       - run: cargo run --locked --quiet -p xtask -- ci test
 
-  # The same tests with the decoder held to each CPU level in turn.
+  # The same tests with the crate held to each CPU level in turn.
   test-levels:
     name: test-levels (${{ matrix.os }})
     strategy:
@@ -198,10 +200,46 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - run: cargo run --locked --quiet -p xtask -- ci miri
 
+  # Compares the decoder with libjpeg-turbo, on both architectures. It reports
+  # and does not fail on a difference: ORACLE_ALLOW in xtask/src/ci.rs says how
+  # much is let pass.
+  oracle:
+    name: oracle (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: libjpeg-turbo/libjpeg-turbo
+          ref: ${{ env.REFERENCE_COMMIT }}
+          path: target/reference/source
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      # Without an assembler the build would leave out its vector code and say
+      # nothing.
+      - run: sudo apt-get update && sudo apt-get install --yes nasm
+      - name: Build libjpeg-turbo
+        run: |
+          cmake -S target/reference/source -B target/reference/build \
+            -DCMAKE_BUILD_TYPE=Release -DENABLE_STATIC=OFF -DWITH_TESTS=OFF -DREQUIRE_SIMD=ON
+          cmake --build target/reference/build --parallel
+      - run: cargo run --locked --quiet -p xtask -- ci oracle
+        env:
+          JPEG_TURBO_REFERENCE: ${{ github.workspace }}/target/reference/build
+
   ci-complete:
     name: ci-complete
     if: always()
-    needs: [hygiene, fmt, clippy, docs, msrv, test, test-levels, fuzz-build, miri]
+    needs: [hygiene, fmt, clippy, docs, msrv, test, test-levels, fuzz-build, miri, oracle]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

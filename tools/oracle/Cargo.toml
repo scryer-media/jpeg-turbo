@@ -1,0 +1,25 @@
+[package]
+name = "oracle"
+description = "Compares what jpeg-turbo decodes with what libjpeg-turbo does"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT OR Apache-2.0 OR Zlib"
+publish = false
+
+# libjpeg-turbo is not a dependency: the library that is compared with is
+# opened when the tool runs.
+[dependencies]
+jpeg-turbo = { path = "../.." }
+
+# A workspace of its own, like the other tools.
+[workspace]
+
+[profile.dev]
+debug = false
+strip = "debuginfo"
+incremental = false
+
+[profile.release]
+debug = false
+strip = "debuginfo"
