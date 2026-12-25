@@ -31,9 +31,16 @@
 //!   buffer, and [`Still::write_rgba8`], [`Still::write_rgb8`] and
 //!   [`Still::write_gray8`] into the caller's.
 //! - [`Still::decode_pixel_rows`] and [`Still::decode_rgb_rows`] hand out the
-//!   same pixels as RGBA8 and RGB8 a few rows at a time. The picture is not
-//!   held whole, and neither are the coefficients of a large progressive one.
+//!   same pixels as RGBA8 and RGB8 a few rows at a time. At full size the
+//!   picture is not held whole, and neither are the coefficients of a large
+//!   progressive one.
+//! - [`Still::decode_coded_rows`] hands out the components as they are stored,
+//!   before they are brought to one size and converted.
 //! - [`decode`] is [`read`] and [`Still::to_rgba8`] in one.
+//!
+//! [`Still::with_scale`] has all of them give the picture at a half, a quarter
+//! or an eighth of its size, without decoding it in full. [`Still::scale_for`]
+//! picks one for a size the picture is resized to.
 //!
 //! Every form of output is there for every file that is read. JPEG has no
 //! alpha, so it is always 255.
@@ -76,8 +83,9 @@
 //! [`JpegDecoder::set_refuse_truncated`] the second.
 
 pub use api::{
-    Color, DecodeError, DecodeLimits, DecodeOutput, DecodedPixels, Layout, Limit, MAX_DIMENSION,
-    MAX_PIXELS, Malformed, PixelRows, Still, Truncated, Unsupported, decode, read, uses_assembly,
+    Channel, CodedRows, Color, DecodeError, DecodeLimits, DecodeOutput, DecodedPixels, Layout,
+    Limit, MAX_DIMENSION, MAX_PIXELS, Malformed, PixelRows, PlaneRows, Scale, Still, Truncated,
+    Unsupported, decode, read, uses_assembly,
 };
 pub use bytestream::{ZByteIoError, ZByteReaderTrait, ZCursor, ZSeekFrom};
 pub use cancel::{CancelCheck, NeverCancel};

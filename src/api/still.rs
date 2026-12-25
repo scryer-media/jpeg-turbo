@@ -3,8 +3,9 @@
 use std::{borrow::Cow, fmt, ops::ControlFlow};
 
 use super::{
-    Color, DecodeError, DecodeLimits, Layout, PixelRows,
+    Channel, CodedRows, Color, DecodeError, DecodeLimits, Layout, PixelRows, PlaneRows, Scale,
     adapter::{Form, Mode, Pixels, Source, decoder_bytes},
+    coded::Waiting,
     walk::{Metadata, walk},
 };
 
@@ -39,6 +40,7 @@ pub fn read(bytes: &[u8], limits: impl Into<DecodeLimits>) -> Result<Still<'_>, 
         mode: Mode {
             truncated: Truncated::Refuse,
             bands: true,
+            scale: Scale::Full,
         },
     };
     still.check_least_memory()?;
@@ -81,7 +83,8 @@ pub enum Truncated {
     Refuse,
     /// Decode what is there. What is missing of a file with one scan is mid
     /// grey, and of one with several the detail that was still to come. The
-    /// headers have to be there in full: without them it is
+    /// headers have to be there in full, and so has some of each component
+    /// where the file stores one after the other: without them it is
     /// [`DecodeError::Truncated`] here too.
     Fill,
 }
@@ -106,18 +109,12 @@ pub enum DecodeOutput {
     PixelRows,
     /// [`Still::decode_rgb_rows`].
     RgbRows,
-}
-
-/// Where the pixels of a [`DecodeOutput`] go.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Target {
-    Write,
-    New,
-    Rows,
+    /// [`Still::decode_coded_rows`].
+    CodedRows,
 }
 
 impl DecodeOutput {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::WriteRgba8,
         Self::WriteRgb8,
         Self::WriteGray8,
@@ -126,18 +123,21 @@ impl DecodeOutput {
         Self::ToGray8,
         Self::PixelRows,
         Self::RgbRows,
+        Self::CodedRows,
     ];
 
-    fn parts(self) -> (Pixels, Target) {
+    /// What the decoder is asked for, and whether it goes to a new buffer.
+    fn form(self) -> (Form, bool) {
         match self {
-            Self::WriteRgba8 => (Pixels::Rgba, Target::Write),
-            Self::WriteRgb8 => (Pixels::Rgb, Target::Write),
-            Self::WriteGray8 => (Pixels::Gray, Target::Write),
-            Self::ToRgba8 => (Pixels::Rgba, Target::New),
-            Self::ToRgb8 => (Pixels::Rgb, Target::New),
-            Self::ToGray8 => (Pixels::Gray, Target::New),
-            Self::PixelRows => (Pixels::Rgba, Target::Rows),
-            Self::RgbRows => (Pixels::Rgb, Target::Rows),
+            Self::WriteRgba8 => (Form::Whole(Pixels::Rgba), false),
+            Self::WriteRgb8 => (Form::Whole(Pixels::Rgb), false),
+            Self::WriteGray8 => (Form::Whole(Pixels::Gray), false),
+            Self::ToRgba8 => (Form::Whole(Pixels::Rgba), true),
+            Self::ToRgb8 => (Form::Whole(Pixels::Rgb), true),
+            Self::ToGray8 => (Form::Whole(Pixels::Gray), true),
+            Self::PixelRows => (Form::Rows(Pixels::Rgba), false),
+            Self::RgbRows => (Form::Rows(Pixels::Rgb), false),
+            Self::CodedRows => (Form::Planes, false),
         }
     }
 }
@@ -185,31 +185,102 @@ impl<'a> Still<'a> {
         self
     }
 
-    /// The width in pixels.
+    /// The size to decode the picture at. It is [`Scale::Full`] unless set.
+    ///
+    /// A smaller one is not a resize of the pixels. Each block of 8 by 8
+    /// samples is transformed to one of 4 by 4, 2 by 2 or 1, which leaves out
+    /// the detail that does not fit. It holds for every form of output, and all
+    /// sizes given for those are for the reduced picture. [`Self::width`] and [`Self::height`] stay
+    /// those of the file.
+    ///
+    /// The samples of the whole reduced picture are held in memory, also when
+    /// it is handed out in rows, and so are the coefficients of a progressive
+    /// one.
+    #[must_use]
+    pub fn with_scale(mut self, scale: Scale) -> Self {
+        self.mode.scale = scale;
+        self
+    }
+
+    /// The smallest [`Scale`] at which the picture is still `keep_at_least`
+    /// times as wide as `target_w` and as high as `target_h`, or
+    /// [`Scale::Full`] when none is.
+    ///
+    /// It is for a picture that is resized to a smaller one. The resize can
+    /// start from what [`Self::with_scale`] gives when that is not smaller
+    /// than its target, so with a `keep_at_least` of 1. A larger one leaves
+    /// more of the work to the filter of the resize: with 2 it gets at least
+    /// twice the pixels it needs on each side, or the full size.
+    ///
+    /// ```no_run
+    /// use jpeg_turbo::{DecodeLimits, read};
+    ///
+    /// # let file = Vec::new();
+    /// let still = read(&file, DecodeLimits::default())?;
+    /// let scale = still.scale_for(320, 200, 2.0);
+    /// let still = still.with_scale(scale);
+    /// let rgb = still.to_rgb8()?;
+    /// let (width, height) = (still.scaled_width(), still.scaled_height());
+    /// assert_eq!(rgb.len(), width as usize * height as usize * 3);
+    /// # Ok::<(), jpeg_turbo::DecodeError>(())
+    /// ```
+    #[must_use]
+    pub fn scale_for(&self, target_w: u32, target_h: u32, keep_at_least: f32) -> Scale {
+        let is_enough = |scale: &Scale| {
+            [(self.width(), target_w), (self.height(), target_h)]
+                .into_iter()
+                .all(|(side, target)| {
+                    let needed = f64::from(target) * f64::from(keep_at_least);
+                    f64::from(scale.of_side(side)) >= needed
+                })
+        };
+        [Scale::Eighth, Scale::Quarter, Scale::Half]
+            .into_iter()
+            .find(is_enough)
+            .unwrap_or(Scale::Full)
+    }
+
+    /// The width of the picture in the file, in pixels.
     #[must_use]
     pub fn width(&self) -> u32 {
         self.source.frame.width
     }
 
-    /// The height in pixels.
+    /// The height of the picture in the file, in pixels.
     #[must_use]
     pub fn height(&self) -> u32 {
         self.source.frame.height
     }
 
-    /// The bytes of the picture as RGBA8: the width times the height times 4.
+    /// The width the picture is decoded at: [`Self::width`], or a part of it,
+    /// rounded up, after [`Self::with_scale`].
+    #[must_use]
+    pub fn scaled_width(&self) -> u32 {
+        self.mode.scale.of_side(self.width())
+    }
+
+    /// The height the picture is decoded at, as [`Self::scaled_width`].
+    #[must_use]
+    pub fn scaled_height(&self) -> u32 {
+        self.mode.scale.of_side(self.height())
+    }
+
+    /// The bytes of the picture as RGBA8: [`Self::scaled_width`] times
+    /// [`Self::scaled_height`] times 4.
     #[must_use]
     pub fn rgba_len(&self) -> usize {
         self.len(Pixels::Rgba)
     }
 
-    /// The bytes of the picture as RGB8: the width times the height times 3.
+    /// The bytes of the picture as RGB8: [`Self::scaled_width`] times
+    /// [`Self::scaled_height`] times 3.
     #[must_use]
     pub fn rgb_len(&self) -> usize {
         self.len(Pixels::Rgb)
     }
 
-    /// The bytes of the picture in grey: the width times the height.
+    /// The bytes of the picture in grey: [`Self::scaled_width`] times
+    /// [`Self::scaled_height`].
     #[must_use]
     pub fn gray_len(&self) -> usize {
         self.len(Pixels::Gray)
@@ -227,10 +298,10 @@ impl<'a> Still<'a> {
         self.source.color
     }
 
-    /// The sizes of the stored components beside each other.
+    /// The sizes of the stored components beside each other, at full size.
     #[must_use]
     pub fn layout(&self) -> Layout {
-        Layout::of(self.source.frame.factors())
+        self.source.mcu(Scale::Full).1
     }
 
     /// Whether the file stores grey alone.
@@ -278,17 +349,16 @@ impl<'a> Still<'a> {
     ///
     /// None at present.
     pub fn memory_estimate(&self, output: DecodeOutput) -> Result<u64, DecodeError> {
-        Ok(self.estimate(output, self.mode))
+        Ok(self.estimate(output))
     }
 
-    fn estimate(&self, output: DecodeOutput, mode: Mode) -> u64 {
-        let (pixels, target) = output.parts();
-        let (form, own) = match target {
-            Target::Write => (Form::Whole(pixels), 0),
-            Target::New => (Form::Whole(pixels), self.len(pixels)),
-            Target::Rows => (Form::Rows(pixels), 0),
+    fn estimate(&self, output: DecodeOutput) -> u64 {
+        let (form, is_new) = output.form();
+        let own = match form {
+            Form::Whole(pixels) if is_new => self.len(pixels),
+            _ => 0,
         };
-        decoder_bytes(&self.source, form, mode).saturating_add(own as u64)
+        decoder_bytes(&self.source, form, self.mode).saturating_add(own as u64)
     }
 
     /// Decodes to RGBA8 in a new buffer. The alpha is 255.
@@ -298,7 +368,7 @@ impl<'a> Still<'a> {
     /// [`DecodeError`] when the picture data is damaged or cut short, or when
     /// the decode may take more memory than the limits allow.
     pub fn to_rgba8(&self) -> Result<Vec<u8>, DecodeError> {
-        self.to_new(DecodeOutput::ToRgba8)
+        self.to_new(DecodeOutput::ToRgba8, Pixels::Rgba)
     }
 
     /// Decodes to RGB8 in a new buffer.
@@ -307,7 +377,7 @@ impl<'a> Still<'a> {
     ///
     /// As [`Self::to_rgba8`].
     pub fn to_rgb8(&self) -> Result<Vec<u8>, DecodeError> {
-        self.to_new(DecodeOutput::ToRgb8)
+        self.to_new(DecodeOutput::ToRgb8, Pixels::Rgb)
     }
 
     /// Decodes to a byte of grey a pixel in a new buffer: the luma of the
@@ -317,7 +387,7 @@ impl<'a> Still<'a> {
     ///
     /// As [`Self::to_rgba8`].
     pub fn to_gray8(&self) -> Result<Vec<u8>, DecodeError> {
-        self.to_new(DecodeOutput::ToGray8)
+        self.to_new(DecodeOutput::ToGray8, Pixels::Gray)
     }
 
     /// Decodes to RGBA8 in `out`, which has to have [`Self::rgba_len`] bytes.
@@ -328,7 +398,7 @@ impl<'a> Still<'a> {
     /// [`DecodeError::BufferLength`] when `out` has another size, and those of
     /// [`Self::to_rgba8`].
     pub fn write_rgba8(&self, out: &mut [u8]) -> Result<(), DecodeError> {
-        self.write(DecodeOutput::WriteRgba8, out)
+        self.write(DecodeOutput::WriteRgba8, Pixels::Rgba, out)
     }
 
     /// Decodes to RGB8 in `out`, which has to have [`Self::rgb_len`] bytes.
@@ -338,7 +408,7 @@ impl<'a> Still<'a> {
     ///
     /// As [`Self::write_rgba8`].
     pub fn write_rgb8(&self, out: &mut [u8]) -> Result<(), DecodeError> {
-        self.write(DecodeOutput::WriteRgb8, out)
+        self.write(DecodeOutput::WriteRgb8, Pixels::Rgb, out)
     }
 
     /// Decodes to grey as [`Self::to_gray8`] does, in `out`, which has to have
@@ -349,7 +419,7 @@ impl<'a> Still<'a> {
     ///
     /// As [`Self::write_rgba8`].
     pub fn write_gray8(&self, out: &mut [u8]) -> Result<(), DecodeError> {
-        self.write(DecodeOutput::WriteGray8, out)
+        self.write(DecodeOutput::WriteGray8, Pixels::Gray, out)
     }
 
     /// Decodes to RGBA8 and hands the rows to `take` as they are decoded, so
@@ -381,7 +451,7 @@ impl<'a> Still<'a> {
         &self,
         take: impl FnMut(&PixelRows<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
-        self.hand_out(DecodeOutput::PixelRows, take)
+        self.hand_out(DecodeOutput::PixelRows, Pixels::Rgba, take)
     }
 
     /// [`Self::decode_pixel_rows`] in RGB8, for a caller that has no use for
@@ -394,22 +464,102 @@ impl<'a> Still<'a> {
         &self,
         take: impl FnMut(&PixelRows<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
-        self.hand_out(DecodeOutput::RgbRows, take)
+        self.hand_out(DecodeOutput::RgbRows, Pixels::Rgb, take)
+    }
+
+    /// Decodes the components as the file stores them, before the smaller ones
+    /// are brought to the size of the picture and before colours are
+    /// converted, and hands them to `take` as they are decoded. It is for a
+    /// caller that works in YCbCr, such as a video encoder, or that resizes
+    /// and converts itself.
+    ///
+    /// A call gives the same part of the picture in every component: 8 rows,
+    /// or 16 or more where some have fewer rows than others. They come from
+    /// the top down and each once.
+    ///
+    /// An error from `take` stops the decode and is returned.
+    ///
+    /// # Errors
+    ///
+    /// Those of `take` and of [`Self::to_rgba8`].
+    ///
+    /// ```no_run
+    /// use jpeg_turbo::{Channel, DecodeError, DecodeLimits, read};
+    ///
+    /// # let file = Vec::new();
+    /// let still = read(&file, DecodeLimits::default())?;
+    /// let mut luma = Vec::new();
+    /// still.decode_coded_rows(|coded| {
+    ///     if let Some(plane) = coded.plane(Channel::Luma) {
+    ///         for y in plane.rows() {
+    ///             luma.extend_from_slice(plane.row(y).unwrap_or_default());
+    ///         }
+    ///     }
+    ///     Ok::<(), DecodeError>(())
+    /// })?;
+    /// # Ok::<(), DecodeError>(())
+    /// ```
+    pub fn decode_coded_rows<E: From<DecodeError>>(
+        &self,
+        mut take: impl FnMut(&CodedRows<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.check_memory(DecodeOutput::CodedRows)?;
+        let color = self.color();
+        let channels = Channel::all(color);
+        let last = channels.len() - 1;
+        let (width, height) = (self.scaled_width(), self.scaled_height());
+        let (mcu_rows, layout) = self.source.mcu(self.mode.scale);
+        let mut waiting: [Waiting; 3] = Default::default();
+        let mut y = 0;
+        let mut reason = None;
+        let result = self.source.decode_components(self.mode, |component| {
+            if component.component < last {
+                if waiting[component.component].keep(&component) {
+                    return ControlFlow::Continue(());
+                }
+                reason = Some(DecodeError::OutOfMemory.into());
+                return ControlFlow::Break(());
+            }
+            let planes: [_; 4] = std::array::from_fn(|i| match waiting.get(i) {
+                Some(waiting) if i < last => waiting.plane(channels[i]),
+                _ => PlaneRows::of_decoder(channels[last], &component),
+            });
+            let rows = y..height.min(y + mcu_rows);
+            y = rows.end;
+            let coded = CodedRows {
+                width,
+                height,
+                rows,
+                color,
+                layout,
+                planes: &planes[..=last],
+            };
+            match take(&coded) {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(error) => {
+                    reason = Some(error);
+                    ControlFlow::Break(())
+                }
+            }
+        });
+        match reason {
+            Some(error) => Err(error),
+            None => Ok(result?),
+        }
     }
 
     /// The bytes of a row. [`DecodeLimits::allow`] made sure that they, and
     /// those of the picture, fit.
     fn row_len(&self, pixels: Pixels) -> usize {
-        self.width() as usize * pixels.channels()
+        self.scaled_width() as usize * pixels.channels()
     }
 
     fn len(&self, pixels: Pixels) -> usize {
-        self.row_len(pixels) * self.height() as usize
+        self.row_len(pixels) * self.scaled_height() as usize
     }
 
-    fn to_new(&self, output: DecodeOutput) -> Result<Vec<u8>, DecodeError> {
+    fn to_new(&self, output: DecodeOutput, pixels: Pixels) -> Result<Vec<u8>, DecodeError> {
         self.check_memory(output)?;
-        let (pixels, _) = output.parts();
         let len = self.len(pixels);
         let mut out = Vec::new();
         out.try_reserve_exact(len)
@@ -419,8 +569,12 @@ impl<'a> Still<'a> {
         Ok(out)
     }
 
-    fn write(&self, output: DecodeOutput, out: &mut [u8]) -> Result<(), DecodeError> {
-        let (pixels, _) = output.parts();
+    fn write(
+        &self,
+        output: DecodeOutput,
+        pixels: Pixels,
+        out: &mut [u8],
+    ) -> Result<(), DecodeError> {
         let expected = self.len(pixels);
         if out.len() != expected {
             return Err(DecodeError::BufferLength {
@@ -435,16 +589,16 @@ impl<'a> Still<'a> {
     fn hand_out<E: From<DecodeError>>(
         &self,
         output: DecodeOutput,
+        pixels: Pixels,
         mut take: impl FnMut(&PixelRows<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
         self.check_memory(output)?;
-        let (pixels, _) = output.parts();
         let mut y = 0;
         let mut reason = None;
         let result = self.source.decode_rows(pixels, self.mode, |row| {
             let rows = PixelRows {
-                width: self.width(),
-                height: self.height(),
+                width: self.scaled_width(),
+                height: self.scaled_height(),
                 channels: pixels.channels(),
                 rows: y..y + 1,
                 pixels: row,
@@ -469,22 +623,29 @@ impl<'a> Still<'a> {
         if self.limits.max_memory() == u64::MAX {
             return Ok(());
         }
-        self.limits.check_memory(self.estimate(output, self.mode))
+        self.limits.check_memory(self.estimate(output))
     }
 
-    /// Refuses a picture that no form of output is within the limits for.
+    /// Refuses a picture that no form of output is within the limits for, at
+    /// any size.
     fn check_least_memory(&self) -> Result<(), DecodeError> {
         if self.limits.max_memory() == u64::MAX {
             return Ok(());
         }
         let mut least = u64::MAX;
-        for truncated in [Truncated::Refuse, Truncated::Fill] {
-            for output in DecodeOutput::ALL {
-                let mode = Mode {
-                    truncated,
-                    ..self.mode
+        for scale in [Scale::Full, Scale::Half, Scale::Quarter, Scale::Eighth] {
+            for truncated in [Truncated::Refuse, Truncated::Fill] {
+                let still = Self {
+                    mode: Mode {
+                        truncated,
+                        scale,
+                        ..self.mode
+                    },
+                    ..self.clone()
                 };
-                least = least.min(self.estimate(output, mode));
+                for output in DecodeOutput::ALL {
+                    least = least.min(still.estimate(output));
+                }
             }
         }
         self.limits.check_memory(least)

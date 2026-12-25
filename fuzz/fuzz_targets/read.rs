@@ -1,7 +1,7 @@
 #![no_main]
 
 //! Opens any bytes with `read` under small limits and decodes what it accepts
-//! to every form of output. Nothing may panic, hang or read out of bounds, no
+//! to every form of output at every size. Nothing may panic, hang or read out of bounds, no
 //! decode may allocate more than `memory_estimate` gave for it, and all forms
 //! of output have to agree on the pixels.
 
@@ -10,7 +10,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 
-use jpeg_turbo::{DecodeError, DecodeLimits, DecodeOutput, Still, Truncated, read};
+use jpeg_turbo::{DecodeError, DecodeLimits, DecodeOutput, Scale, Still, Truncated, read};
 use libfuzzer_sys::fuzz_target;
 
 /// The system's allocator, and how much of it is in use.
@@ -108,7 +108,7 @@ fn pixels(still: &Still<'_>, output: DecodeOutput) -> Pixels {
         "{output:?} took {taken}, estimated {estimate}"
     );
     if result.is_ok() && matches!(output, DecodeOutput::PixelRows | DecodeOutput::RgbRows) {
-        assert_eq!(next, still.height(), "{output:?}");
+        assert_eq!(next, still.scaled_height(), "{output:?}");
     }
     Ok(result?.unwrap_or(out))
 }
@@ -127,7 +127,41 @@ fn same(one: &Pixels, other: &Pixels, what: &str) {
     }
 }
 
+/// Takes the components, and holds the calls to each other: every row of the
+/// picture and of each component comes once, from the top down.
+fn check_coded(still: &Still<'_>) {
+    let estimate = still
+        .memory_estimate(DecodeOutput::CodedRows)
+        .expect("every form has an estimate");
+    let mut next = 0;
+    let mut ends = [0; 4];
+    let (result, taken) = measure(|| {
+        still.decode_coded_rows(|coded| {
+            assert_eq!(coded.rows().start, next);
+            assert!(!coded.rows().is_empty());
+            next = coded.rows().end;
+            for (plane, end) in coded.planes().iter().zip(&mut ends) {
+                assert_eq!(plane.rows().start, *end);
+                assert!(!plane.rows().is_empty());
+                *end = plane.rows().end;
+                assert_eq!(plane.samples().len(), plane.stride() * plane.rows().len());
+            }
+            Ok::<(), DecodeError>(())
+        })
+    });
+    let refused = matches!(result, Err(DecodeError::TooMuchMemory { .. }));
+    assert_eq!(refused, estimate > MAX_MEMORY);
+    assert!(
+        taken <= estimate,
+        "components took {taken}, estimated {estimate}"
+    );
+    if result.is_ok() {
+        assert_eq!(next, still.scaled_height());
+    }
+}
+
 fn check(still: &Still<'_>) {
+    check_coded(still);
     let rgb = pixels(still, DecodeOutput::ToRgb8);
     let rgba = pixels(still, DecodeOutput::ToRgba8);
     let gray = pixels(still, DecodeOutput::ToGray8);
@@ -204,6 +238,8 @@ fuzz_target!(|file: &[u8]| {
     );
 
     for truncated in [Truncated::Refuse, Truncated::Fill] {
-        check(&still.clone().with_truncated(truncated));
+        for scale in [Scale::Full, Scale::Half, Scale::Quarter, Scale::Eighth] {
+            check(&still.clone().with_truncated(truncated).with_scale(scale));
+        }
     }
 });

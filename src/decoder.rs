@@ -601,7 +601,12 @@ impl McuDecodeOutput<'_, '_> {
 
     /// Every component's samples are wanted, whatever the output colour space.
     pub(crate) fn wants_planes(&self) -> bool {
-        self.is_raw() || matches!(self, Self::Pixels(sink) if sink.is_planes())
+        match self {
+            Self::RawPlanes(_) => true,
+            Self::Pixels(sink) => sink.is_planes(),
+            Self::Scaled(output) => output.wants_planes(),
+            Self::Scanlines(_) => false,
+        }
     }
 
     /// Bytes of pixels the whole output takes, for the outputs made of pixels.
@@ -3877,7 +3882,7 @@ where
 
     /// Run a decode with truncated images refused when the caller asked for
     /// it.
-    fn guarded(
+    pub(crate) fn guarded(
         &mut self,
         decode: impl FnOnce(&mut Self) -> Result<(), DecodeErrors>,
     ) -> Result<(), DecodeErrors> {
@@ -3970,11 +3975,11 @@ where
     /// output of one more MCU row (`width * components` bytes per row) is
     /// held at a time.
     ///
-    /// Two kinds of decode hold the whole output before they hand over its
-    /// first row: one at a reduced size
-    /// ([`DecoderOptions::jpeg_set_scale`]), whose rows are those of
-    /// [`output_dimensions`](Self::output_dimensions), and one of a file that
-    /// states its height after its first scan.
+    /// At a reduced size ([`DecoderOptions::jpeg_set_scale`]) the rows are
+    /// those of [`output_dimensions`](Self::output_dimensions), and the
+    /// samples of all components are held at that size before the first row
+    /// is handed over. A decode of a file that states its height after its
+    /// first scan holds the whole output.
     ///
     /// Every call starts at the first row, so it is an error in incremental
     /// mode.
@@ -4001,13 +4006,11 @@ where
     ) -> Result<(), DecodeErrors> {
         self.prepare_streamed()?;
         let colorspace = self.options.jpeg_get_out_colorspace();
-        if self.options.jpeg_get_scale().is_some() || self.dnl_image {
-            let size = match self.options.jpeg_get_scale() {
-                Some(scale) => self
-                    .scaled_output_buffer_size(scale)
-                    .ok_or(Self::SCALED_OUTPUT_SIZE_ERROR)?,
-                None => self.decode_output_buffer_size()?,
-            };
+        if let Some(scale) = self.options.jpeg_get_scale() {
+            return self.decode_scaled_rows(scale, each_row);
+        }
+        if self.dnl_image {
+            let size = self.decode_output_buffer_size()?;
             let mut whole = try_vec_filled(size, 0, "Could not allocate the output")?;
             self.decode_into_inner(&mut whole)?;
             let (width, height) = self
@@ -4084,7 +4087,7 @@ where
 
     /// Read the headers and drop any decode in progress, for an output that
     /// leaves as it is decoded and so cannot be resumed.
-    fn prepare_streamed(&mut self) -> Result<(), DecodeErrors> {
+    pub(crate) fn prepare_streamed(&mut self) -> Result<(), DecodeErrors> {
         if self.incremental_mode {
             return Err(DecodeErrors::FormatStatic(
                 "Row and plane callbacks do not support incremental mode",

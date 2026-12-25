@@ -7,13 +7,15 @@ use std::ops::ControlFlow;
 
 pub(super) use memory::{Form, decoder_bytes, header_bytes};
 
-use super::{Color, DecodeError, Malformed, Truncated, Unsupported, walk::Frame};
+use super::{Color, DecodeError, Layout, Malformed, Scale, Truncated, Unsupported, walk::Frame};
 use crate::{
     bytestream::{ZByteIoError, ZCursor},
     colorspace::ColorSpace,
     decoder::JpegDecoder,
     errors::{DecodeErrors, UnsupportedSchemes},
-    options::DecoderOptions,
+    options::{DecoderOptions, JpegScale},
+    plan::PlanFrame,
+    sink::PlaneRows as ComponentRows,
 };
 
 /// The pixels that come out of the decoder.
@@ -55,12 +57,24 @@ impl Color {
     }
 }
 
+impl Scale {
+    fn of_decoder(self) -> Option<JpegScale> {
+        match self {
+            Self::Full => None,
+            Self::Half => Some(JpegScale::Half),
+            Self::Quarter => Some(JpegScale::Quarter),
+            Self::Eighth => Some(JpegScale::Eighth),
+        }
+    }
+}
+
 /// How a decode goes about its work.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Mode {
     pub(super) truncated: Truncated,
     /// Whether a progressive picture may be decoded in bands.
     pub(super) bands: bool,
+    pub(super) scale: Scale,
 }
 
 /// A file that has been walked.
@@ -146,6 +160,50 @@ impl<'a> Source<'a> {
             .map_err(|reason| self.error(reason))
     }
 
+    /// Decodes the components, a row of MCUs of each in turn, from the top
+    /// down. What is returned after `take` stops it has no meaning.
+    pub(super) fn decode_components(
+        &self,
+        mode: Mode,
+        mut take: impl FnMut(ComponentRows<'_>) -> ControlFlow<()>,
+    ) -> Result<(), DecodeError> {
+        let mut decoder = self.decoder(Pixels::Rgb, mode);
+        match mode.scale.of_decoder() {
+            Some(scale) => decoder.decode_scaled_planes(scale, &mut take),
+            None => decoder.decode_planes(&mut take),
+        }
+        .map_err(|reason| self.error(reason))
+    }
+
+    /// The rows of the picture in a row of MCUs at this size, and the layout
+    /// of the components.
+    pub(super) fn mcu(&self, scale: Scale) -> (u32, Layout) {
+        let Some(frame) = self.plan() else {
+            return (0, Layout::Other);
+        };
+        let mut samples = [(0, 0); 4];
+        let sizes = frame.block_sizes(scale.of_decoder());
+        for ((to, &(h, v)), size) in samples.iter_mut().zip(frame.factors()).zip(sizes) {
+            // Four times eight at the most.
+            *to = ((h * size) as u8, (v * size) as u8);
+        }
+        let rows = 8 * frame.largest().1 as u32 / scale.divisor();
+        (rows, Layout::of(&samples[..frame.factors().len()]))
+    }
+
+    fn plan(&self) -> Option<PlanFrame> {
+        let frame = &self.frame;
+        let factors = frame.factors();
+        PlanFrame::new(
+            (frame.width as usize, frame.height as usize),
+            factors
+                .iter()
+                .map(|&(h, v)| (usize::from(h), usize::from(v))),
+            (frame.progressive, frame.first_scan == factors.len()),
+            self.color.colorspace(),
+        )
+    }
+
     /// Where the file ends for the decoder, it says that data or a marker is
     /// missing. The walk knows why it ends there.
     fn error(&self, reason: DecodeErrors) -> DecodeError {
@@ -158,7 +216,8 @@ impl<'a> Source<'a> {
     }
 
     fn decoder(&self, pixels: Pixels, mode: Mode) -> JpegDecoder<ZCursor<&'a [u8]>> {
-        let options = options(&self.frame, pixels.colorspace());
+        let options =
+            options(&self.frame, pixels.colorspace()).jpeg_set_scale(mode.scale.of_decoder());
         let mut decoder = JpegDecoder::new_with_options(ZCursor::new(self.file), options);
         decoder.set_refuse_truncated(mode.truncated == Truncated::Refuse);
         decoder.set_progressive_bands(mode.bands);

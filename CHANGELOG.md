@@ -90,6 +90,10 @@ The first version of the fork.
 - `DecodeLimits` bounds the pixels, width, height, scans and metadata of a
   file, and the memory of a decode. `Still::memory_estimate` gives the most
   memory a form of output may take.
+- `Still::with_scale` decodes at 1/2, 1/4 or 1/8 of the size, in every form of
+  output, and `Still::scale_for` picks the size for a resize.
+- `Still::decode_coded_rows` hands out the components as the file stores them, a
+  few rows at a time, before upsampling and colour conversion.
 - `Still` decodes no more of a file than `read` held to the limits, and `read`
   refuses a file in which it and the decoder find different headers.
 - `DecodeError` tells a file that is cut short, malformed, unsupported or over

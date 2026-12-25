@@ -65,12 +65,33 @@ fn each_row(file: &[u8], mut take: impl FnMut(&[u8])) -> Result<(), DecodeError>
 | to a new buffer | `Still::to_rgba8`, `Still::to_rgb8`, `Still::to_gray8` |
 | into your own buffer | `Still::write_rgba8`, `Still::write_rgb8`, `Still::write_gray8` |
 | a few rows at a time | `Still::decode_pixel_rows` for RGBA8, `Still::decode_rgb_rows` for RGB8 |
+| to YCbCr or the other components of the file | `Still::decode_coded_rows`, a few rows at a time |
+| any of these at 1/2, 1/4 or 1/8 of the size | `Still::with_scale` before it |
 | in one call | `decode` |
 
 Rows take the least memory. A large progressive picture is then decoded in
 bands, which takes more time; `Still::with_progressive_bands(false)` turns that
 off. `Still::memory_estimate` gives the most memory each form of output may
 take.
+
+A resize to a much smaller picture can start from a reduced one.
+`Still::scale_for` picks the size, here one with at least twice the pixels the
+resize needs on each side, or else the full one:
+
+```rust
+use jpeg_turbo::{DecodeError, DecodeLimits, read};
+
+/// The width, the height and the RGB pixels to resize from.
+fn for_thumbnail(file: &[u8], width: u32, height: u32) -> Result<(u32, u32, Vec<u8>), DecodeError> {
+    let still = read(file, DecodeLimits::default())?;
+    let scale = still.scale_for(width, height, 2.0);
+    let still = still.with_scale(scale);
+    Ok((still.scaled_width(), still.scaled_height(), still.to_rgb8()?))
+}
+```
+
+[docs/decoding.md](https://github.com/scryer-media/jpeg-turbo/blob/main/docs/decoding.md)
+has the details.
 
 ## Untrusted files
 

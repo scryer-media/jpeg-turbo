@@ -18,7 +18,8 @@ out. It fails on a panic, on a read out of bounds, and when `decode_rows` and
 same bytes.
 
 `read` opens any bytes under small `DecodeLimits` and decodes what is accepted
-to every form of output, with files that are cut short refused and filled in.
+to every form of output at every size, with files that are cut short refused and
+filled in.
 It fails on a panic, on a read out of bounds, when a decode allocates more than
 `memory_estimate` gave for it, and when the forms of output do not agree on the
 pixels.

@@ -9,7 +9,7 @@ use std::{
 };
 
 use jpeg_turbo::{
-    Color, DecodeError, DecodeLimits, DecodeOutput, Still, Truncated, Unsupported, read,
+    Color, DecodeError, DecodeLimits, DecodeOutput, Scale, Still, Truncated, Unsupported, read,
 };
 
 /// The system's allocator, and how much of it is in use.
@@ -59,9 +59,9 @@ unsafe impl GlobalAlloc for Counted {
 static ALLOCATOR: Counted = Counted;
 
 /// What an estimate may be over twice what was measured.
-const SLACK: u64 = 1 << 20;
+const SLACK: u64 = 512 << 10;
 
-const OUTPUTS: [DecodeOutput; 8] = [
+const OUTPUTS: [DecodeOutput; 9] = [
     DecodeOutput::WriteRgba8,
     DecodeOutput::WriteRgb8,
     DecodeOutput::WriteGray8,
@@ -70,7 +70,10 @@ const OUTPUTS: [DecodeOutput; 8] = [
     DecodeOutput::ToGray8,
     DecodeOutput::PixelRows,
     DecodeOutput::RgbRows,
+    DecodeOutput::CodedRows,
 ];
+
+const SCALES: [Scale; 4] = [Scale::Full, Scale::Half, Scale::Quarter, Scale::Eighth];
 
 fn run(still: &Still<'_>, output: DecodeOutput, buffer: &mut [u8]) -> Result<(), DecodeError> {
     match output {
@@ -82,6 +85,7 @@ fn run(still: &Still<'_>, output: DecodeOutput, buffer: &mut [u8]) -> Result<(),
         DecodeOutput::ToGray8 => still.to_gray8().map(drop),
         DecodeOutput::PixelRows => still.decode_pixel_rows(|_| Ok(())),
         DecodeOutput::RgbRows => still.decode_rgb_rows(|_| Ok(())),
+        DecodeOutput::CodedRows => still.decode_coded_rows(|_| Ok(())),
         other => panic!("{other:?} is not measured"),
     }
 }
@@ -95,9 +99,15 @@ fn measure(still: &Still<'_>, output: DecodeOutput) -> (Result<(), DecodeError>,
     (result, (MOST.load(SeqCst) - before) as u64)
 }
 
-/// Holds the estimate for every form of output to what it takes.
+/// Holds the estimate for every form of output, at every size, to what it
+/// takes.
 fn check(name: &str, still: &Still<'_>) {
-    for output in OUTPUTS {
+    for (scale, output) in SCALES
+        .into_iter()
+        .flat_map(|scale| OUTPUTS.map(|output| (scale, output)))
+    {
+        let still = &still.clone().with_scale(scale);
+        let name = format!("{name}, {scale:?}");
         let estimate = still.memory_estimate(output).unwrap();
         let (result, taken) = measure(still, output);
         assert_eq!(result, Ok(()), "{name}, {output:?}");
@@ -301,6 +311,28 @@ fn progressive_pictures_take_no_more_than_estimated() {
     }
 }
 
+/// The estimate is one of the picture, and every scan of it may be as long as
+/// the first.
+#[test]
+fn many_scans_take_no_more_than_estimated() {
+    let _alone = alone();
+    // One for DC, and 3 for each of 11 passes over AC.
+    let mut file = picture(700, 500, I420, Scans::Progressive(11));
+    // And 66 more that repeat the last one.
+    let last = file
+        .windows(2)
+        .rposition(|two| two == [0xFF, 0xDA])
+        .unwrap();
+    let scan = file[last..file.len() - 2].to_vec();
+    file.truncate(file.len() - 2);
+    for _ in 0..66 {
+        file.extend_from_slice(&scan);
+    }
+    file.extend([0xFF, 0xD9]);
+    let still = read(&file, u64::MAX).unwrap();
+    check("many scans", &still);
+}
+
 #[test]
 fn other_colors_take_no_more_than_estimated() {
     let _alone = alone();
@@ -369,7 +401,14 @@ fn a_decode_over_the_limit_is_refused_before_it_starts() {
             let still = read(&file, u64::MAX).unwrap();
             still.memory_estimate(output).unwrap()
         });
-        let least = *estimates.iter().min().unwrap();
+        let least = SCALES
+            .into_iter()
+            .flat_map(|scale| {
+                let still = read(&file, u64::MAX).unwrap().with_scale(scale);
+                OUTPUTS.map(|output| still.memory_estimate(output).unwrap())
+            })
+            .min()
+            .unwrap();
         for (output, estimate) in OUTPUTS.into_iter().zip(estimates) {
             let limits = DecodeLimits::default().with_max_memory(estimate);
             let still = read(&file, limits).unwrap();

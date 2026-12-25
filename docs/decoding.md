@@ -70,6 +70,41 @@ over the whole picture again, however few bytes it has. The time of a decode is
 bounded by the pixels times the scans, so set both for files that are not
 trusted.
 
+## Reduced sizes
+
+`Still::with_scale` has every form of output give the picture at a half, a
+quarter or an eighth of its width and height, rounded up. `scaled_width` and
+`scaled_height` are what it comes to.
+
+Each block of 8 by 8 samples is transformed to one of 4 by 4, 2 by 2 or 1,
+without the detail that does not fit. The transform reduces a subsampled
+component by less, so at a half the chroma of a 4:2:0 file has the size of the
+luma and nothing is left to upsample.
+
+For a resize, `scale_for(width, height, keep_at_least)` picks the smallest size
+that is still `keep_at_least` times the target on both sides. With 1 the resize
+never has to enlarge. A larger number leaves more of the reduction to the filter
+of the resize: with 2 it starts from at least twice the pixels on each side, or
+from the full size.
+
+## Components
+
+`Still::decode_coded_rows` hands out what the file stores: grey, YCbCr, RGB, CMYK
+or YCCK, before a smaller component is brought to the size of the picture and
+before colours are converted. Each call has the same part of the picture in every
+component, as `CodedRows::planes`.
+
+- The samples have 8 bits and the full range, and 128 is no colour in Cb and Cr.
+- The width and the height of a component are those of the picture times its
+  sampling factor over the largest one, rounded up. `CodedRows::layout` names
+  the usual cases.
+- A sample of a halved component lies in the middle of the two pixels it is
+  for, as JFIF has it, not on the first of them.
+- CMYK is as it is stored. Files with an Adobe segment store the ink inverted,
+  with 255 for none.
+- Where all components have the size of the picture, the pixels of the other
+  forms are these samples put through the equations of JFIF.
+
 ## Memory
 
 `Still::memory_estimate` gives the most bytes a `DecodeOutput` may have
@@ -85,6 +120,8 @@ stack. It has these parts:
 | --- | --- |
 | the pixels: 4, 3 or 1 bytes each | `to_rgba8`, `to_rgb8`, `to_gray8` |
 | a few rows of pixels, twice under `Truncated::Refuse` | `decode_pixel_rows`, `decode_rgb_rows` |
+| a few rows of each component | `decode_coded_rows` |
+| all components at the reduced size, 2 bytes for each sample | a decode at a reduced size, in every form |
 | a few rows of RGB | a file whose colours are not grey or YCbCr |
 | the samples of a row of blocks, and what brings them to one size | always |
 | the coefficients of the whole picture, 2 bytes for each stored sample and 8 for each block of 64 | a progressive file |
@@ -98,7 +135,8 @@ A large progressive file that is taken in rows is decoded in bands when that
 takes less than its coefficients would. The scans are then gone over twice, for
 a map of 10 bytes for each block of 64 samples and then for a row of blocks at a
 time.
-This needs `Truncated::Refuse`, and `with_progressive_bands(false)` turns it off.
+This needs `Truncated::Refuse` and the full size, and
+`with_progressive_bands(false)` turns it off.
 The estimate is for the way that is taken.
 
 ## Files that are cut short
@@ -110,7 +148,8 @@ The estimate is for the way that is taken.
 - `Truncated::Fill` decodes what is there. What is missing of a file with one
   scan is mid grey, and of one with several the detail that was still to come.
 
-The headers have to be there in full either way.
+The headers have to be there in full either way, and so has some of each
+component where the file stores one after the other.
 
 ## Metadata
 

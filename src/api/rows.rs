@@ -23,13 +23,14 @@ impl PixelRows<'_> {
         self.rows.clone()
     }
 
-    /// The width of the picture in pixels.
+    /// The width of the picture in pixels, at the size it is decoded at.
     #[must_use]
     pub fn width(&self) -> u32 {
         self.width
     }
 
-    /// The height of the whole picture in pixels.
+    /// The height of the whole picture in pixels, at the size it is decoded
+    /// at.
     #[must_use]
     pub fn height(&self) -> u32 {
         self.height

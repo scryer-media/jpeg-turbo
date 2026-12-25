@@ -3,17 +3,21 @@
 #![deny(missing_docs)]
 
 mod adapter;
+mod coded;
 mod error;
 mod layout;
 mod limits;
 mod rows;
+mod scale;
 mod still;
 mod walk;
 
+pub use coded::{Channel, CodedRows, PlaneRows};
 pub use error::{DecodeError, Limit, Malformed, Unsupported};
 pub use layout::{Color, Layout};
 pub use limits::DecodeLimits;
 pub use rows::PixelRows;
+pub use scale::Scale;
 pub use still::{DecodeOutput, DecodedPixels, Still, Truncated, decode, read};
 
 /// The largest width and height that a JPEG file can declare.
@@ -37,6 +41,8 @@ const _: () = {
     const fn shared<T: Send + Sync>() {}
     shared::<Still<'_>>();
     shared::<PixelRows<'_>>();
+    shared::<CodedRows<'_>>();
+    shared::<PlaneRows<'_>>();
     shared::<DecodedPixels>();
     shared::<DecodeLimits>();
     shared::<DecodeError>();

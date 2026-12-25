@@ -6,6 +6,8 @@ use crate::colorspace::ColorSpace;
 use crate::decoder::MAX_COMPONENTS;
 use crate::mcu::DCT_BLOCK;
 use crate::mcu_prog_band::CoefficientMemory;
+use crate::options::JpegScale;
+use crate::scaled::scaled_block_size;
 
 /// The buffers [`JpegDecoder::decode_rows`] allocates for a file, in bytes.
 ///
@@ -186,6 +188,49 @@ impl PlanFrame {
         })
     }
 
+    /// The samples across and down that the transform makes of a block of each
+    /// component.
+    pub(crate) fn block_sizes(&self, scale: Option<JpegScale>) -> impl Iterator<Item = usize> {
+        let largest = self.largest();
+        self.factors().iter().map(move |&factors| match scale {
+            Some(scale) => scaled_block_size(
+                8 * scale.numerator() / scale.denominator(),
+                largest,
+                factors,
+            ),
+            None => 8,
+        })
+    }
+
+    /// The bytes of one MCU row of each component, a byte for each sample.
+    pub(crate) fn plane_rows(&self, scale: Option<JpegScale>) -> impl Iterator<Item = usize> {
+        let (h_max, v_max) = self.largest();
+        let components = self.factors().iter().zip(self.block_sizes(scale));
+        components.map(move |(&(h, v), size)| {
+            let width = (self.width * h * size).div_ceil(h_max * 8);
+            let height = (self.height * v * size).div_ceil(v_max * 8);
+            width * height.min(v * size)
+        })
+    }
+
+    /// The samples of all components at a reduced size, and what brings them
+    /// to one size and to the output colour space row by row.
+    pub(crate) fn scaled(&self, scale: JpegScale) -> Option<usize> {
+        let (across, down) = self.mcus();
+        let mut samples = 0_usize;
+        for (&(h, v), size) in self.factors().iter().zip(self.block_sizes(Some(scale))) {
+            let stride = across.checked_mul(h * size)?;
+            samples = samples.checked_add(stride.checked_mul(down)?.checked_mul(v * size)?)?;
+        }
+        let width = (self.width * scale.numerator()).div_ceil(scale.denominator());
+        let row = width.next_multiple_of(16);
+        samples
+            .checked_add(row * MAX_COMPONENTS)?
+            .checked_mul(size_of::<i16>())?
+            // The row that is handed out, and one of RGB.
+            .checked_add(width * (MAX_COMPONENTS + 3))
+    }
+
     /// What a decode to `output` by rows holds, with truncated files refused
     /// or not. `bands` is what a decode in bands holds of the coefficients,
     /// when it is done that way.
@@ -229,9 +274,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// What [`decode_rows`](Self::decode_rows) will hold for this file with
     /// the options and settings the decoder has now. No memory is allocated.
     ///
-    /// `None` before [`decode_headers`](Self::decode_headers), and where the
-    /// whole output is held: at a reduced size, and for a file that states its
-    /// height after its first scan.
+    /// `None` before [`decode_headers`](Self::decode_headers), at a reduced
+    /// size, where the samples of the whole image are held, and for a file
+    /// that states its height after its first scan, where the output is.
     #[must_use]
     pub fn rows_plan(&self) -> Option<RowsPlan> {
         self.input_colorspace()?;
