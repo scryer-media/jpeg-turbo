@@ -7,11 +7,11 @@
 JPEG images for Rust: a decoder with no dependencies and no C in the build.
 
 - Reads baseline and progressive JPEG files with 8 bits per sample.
-- Decodes to RGB, RGBA, BGR, BGRA or grey, a whole picture at once or a row at
-  a time.
-- Can refuse a picture whose data ends early, instead of filling the part that
-  is missing.
-- Reads ICC profiles, Exif, XMP and IPTC data.
+- Decodes to RGBA, RGB or grey, a whole picture at once or a few rows at a
+  time.
+- Holds every file to limits before memory is taken for it, and refuses a
+  picture whose data ends early unless asked to fill in what is missing.
+- Reads ICC profiles, Exif and XMP.
 
 It does not write JPEG files. Lossless and arithmetic-coded files are refused
 with an error that says so.
@@ -28,54 +28,70 @@ jpeg-turbo = "0.1"
 The build needs Rust 1.94 or newer and nothing else. There are no feature flags.
 
 ```rust
-use jpeg_turbo::{ColorSpace, DecodeErrors, DecoderOptions, JpegDecoder, ZCursor};
+use jpeg_turbo::{DecodeError, DecodeLimits, read};
 
 /// The width, the height, and red, green, blue and alpha row by row.
-fn open(file: &[u8]) -> Result<(usize, usize, Vec<u8>), DecodeErrors> {
-    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
-    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(file), options);
-    let pixels = decoder.decode()?;
-    let (width, height) = decoder.dimensions().expect("the headers were read");
-    Ok((width, height, pixels))
+fn open(file: &[u8]) -> Result<(u32, u32, Vec<u8>), DecodeError> {
+    let still = read(file, DecodeLimits::default())?;
+    Ok((still.width(), still.height(), still.to_rgba8()?))
 }
 ```
 
-`decode_headers` reads the size and the metadata alone, and `decode_into` writes
-to a buffer of the caller's. A file does not have to be in memory: anything that
-is `BufRead` and `Seek` can take the place of `ZCursor`.
+`read` goes over the segments of the file and decodes nothing, so the size and
+the metadata are there before any of that work is done.
 
-`decode_rows` hands out each row as soon as it is decoded, for example to a
-resize, so that the pixels are never in memory together:
+A picture can also be taken a few rows at a time as it is decoded, for example
+by a resize, so that its pixels are never in memory together:
 
 ```rust
-use jpeg_turbo::{DecodeErrors, JpegDecoder, ZCursor};
+use jpeg_turbo::{DecodeError, DecodeLimits, read};
 
-fn each_row(file: &[u8], mut take: impl FnMut(&[u8])) -> Result<(), DecodeErrors> {
-    let mut decoder = JpegDecoder::new(ZCursor::new(file));
-    decoder.set_refuse_truncated(true);
-    decoder.decode_rows(&mut |row| take(row))
+fn each_row(file: &[u8], mut take: impl FnMut(&[u8])) -> Result<(), DecodeError> {
+    let still = read(file, DecodeLimits::default())?;
+    still.decode_rgb_rows(|rows| {
+        take(rows.pixels());
+        Ok(())
+    })
 }
 ```
 
-With `set_refuse_truncated` a file whose data ends early gives
-`DecodeErrors::Truncated`. Without it, the rows that are missing are grey. With
-it, `decode_rows` also decodes a large progressive picture in bands, which takes
-less memory and more time; `set_progressive_bands(false)` turns that off.
+## Which function to use
+
+| To decode | Function |
+| --- | --- |
+| to a new buffer | `Still::to_rgba8`, `Still::to_rgb8`, `Still::to_gray8` |
+| into your own buffer | `Still::write_rgba8`, `Still::write_rgb8`, `Still::write_gray8` |
+| a few rows at a time | `Still::decode_pixel_rows` for RGBA8, `Still::decode_rgb_rows` for RGB8 |
+| in one call | `decode` |
+
+Rows take the least memory. A large progressive picture is then decoded in
+bands, which takes more time; `Still::with_progressive_bands(false)` turns that
+off. `Still::memory_estimate` gives the most memory each form of output may
+take.
 
 ## Untrusted files
 
-A file of a few bytes can declare a picture of any size the format has. A
-picture wider or taller than 16384 is refused, and `DecoderOptions` takes other
-limits, for the number of scans of a progressive file too:
+A file of a few bytes can declare a picture of any size the format has.
+`DecodeLimits` bounds the pixels, the width, the height, the number of scans and
+the bytes of metadata, and `read` refuses a file that is over them. The default
+allows 100 million pixels, 100 scans and 16 MiB of metadata.
+`DecodeLimits::with_max_memory` also bounds the memory of a decode, by the
+estimate made before anything is decoded:
 
 ```rust
-use jpeg_turbo::DecoderOptions;
+use jpeg_turbo::DecodeLimits;
 
-let options = DecoderOptions::default()
-    .set_max_width(4096)
-    .set_max_height(4096)
-    .jpeg_set_max_scans(20);
+let limits = DecodeLimits::default()
+    .with_max_width(4096)
+    .with_max_height(4096)
+    .with_max_scans(20)
+    .with_max_memory(256 << 20);
 ```
+
+A damaged file gives a `DecodeError`, and one whose data ends early gives
+`DecodeError::Truncated`. With `Still::with_truncated(Truncated::Fill)` the
+second kind decodes as far as it goes, if it has the headers and, when it is
+progressive, the first scan.
 
 [SECURITY.md](SECURITY.md) says how to report a vulnerability.
 [docs/unsafe.md](https://github.com/scryer-media/jpeg-turbo/blob/main/docs/unsafe.md)
@@ -85,11 +101,12 @@ lists the `unsafe` code and what checks it.
 
 The portable Rust code is complete on its own. On x86 and x86-64 there are also
 kernels for SSE2, SSE4.1 and AVX2, and on AArch64 for NEON. They are chosen when
-the program runs.
+the program runs and give the same pixels.
 
 ## Moving from zune-jpeg
 
-The types and their methods are the same. Only the paths change:
+The types of that crate are here too, beside `read`. They and their methods are
+the same, and only the paths change:
 
 | zune-jpeg and zune-core | jpeg-turbo |
 | --- | --- |
