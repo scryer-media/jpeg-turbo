@@ -301,20 +301,30 @@ fn compare(found: &Rows, expected: &Rows) {
 
 #[test]
 fn files_with_the_tables_of_imagemagick_are_the_recorded_ones() {
-    let options = |quality| EncodeOptions::new(quality).with_quant_tables(QuantTables::ImageMagick);
+    let options = |quality| {
+        EncodeOptions::new(quality)
+            .with_effort(Effort::Best)
+            .with_quant_tables(QuantTables::ImageMagick)
+    };
     check(IMAGE_MAGICK, options, &[true, false]);
 }
 
 #[test]
 fn files_with_the_tables_of_jpegli_are_the_recorded_ones() {
-    let options = |quality| EncodeOptions::new(quality).with_quant_tables(QuantTables::Jpegli);
+    let options = |quality| {
+        EncodeOptions::new(quality)
+            .with_effort(Effort::Best)
+            .with_quant_tables(QuantTables::Jpegli)
+    };
     check(JPEGLI, options, &[true, false]);
 }
 
 #[test]
 fn adaptively_quantized_files_are_the_recorded_ones() {
     let options = |quality| {
-        let options = EncodeOptions::new(quality).with_quant_tables(QuantTables::Jpegli);
+        let options = EncodeOptions::new(quality)
+            .with_effort(Effort::Best)
+            .with_quant_tables(QuantTables::Jpegli);
         options.with_adaptive_quantization(true)
     };
     // It does nothing with the trellis.
@@ -373,7 +383,9 @@ fn a_large_picture_is_the_recorded_one() {
         }
         hash.0
     };
-    let options = EncodeOptions::new(70).with_subsampling(Layout::I420);
+    let options = EncodeOptions::new(70)
+        .with_effort(Effort::Best)
+        .with_subsampling(Layout::I420);
     let found = hash(options.with_quant_tables(QuantTables::ImageMagick));
     assert_eq!(found, LARGE, "{found:#018X}");
     let options = options.with_quant_tables(QuantTables::Jpegli);

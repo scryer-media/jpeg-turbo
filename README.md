@@ -112,18 +112,19 @@ fn save(pixels: &[u8], width: u32, height: u32, icc: &[u8]) -> Result<Vec<u8>, E
 
 The quality goes from 1 to 100, on the scale of jpegli, whose quantization
 tables are the default; `with_quant_tables` chooses those of mozjpeg or of the
-standard, on the scale of libjpeg. The defaults make the smallest file:
-progressive, with the scans, the Huffman tables and the levels of each block
-chosen for the picture. `with_effort` gives some of that up for speed:
+standard, on the scale of libjpeg. The defaults make a small file in moderate
+time: progressive, with the Huffman tables and the levels of each block chosen
+for the picture. `with_effort` trades between size and speed:
 
 | `Effort` | Time | File size at equal quality |
 | --- | --: | --: |
-| `Best`, the default | 1 | 100 % |
-| `Balanced` | 0.62 to 0.66 | 101 to 102 % |
+| `Best` | 1 | 100 % |
+| `Balanced`, the default | 0.62 to 0.66 | 101 to 102 % |
 | `Fast` | 0.18 to 0.22 | 105 to 109 % |
 | `Fastest` | 0.11 to 0.14 | 112 to 131 % |
 
-`Balanced` tries one way to split the scans, `Fast` also leaves out the trellis,
+`Best` searches for the best way to split the scans, where `Balanced` uses one;
+`Fast` also leaves out the trellis,
 and `Fastest` writes a baseline file with the standard Huffman tables. Other
 options of `EncodeOptions` set each part by itself: `with_trellis`,
 `with_progressive`, `with_scans` and `with_optimized_huffman`. Chroma is 4:2:0

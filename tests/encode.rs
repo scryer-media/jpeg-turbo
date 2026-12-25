@@ -460,12 +460,29 @@ fn more_quality_is_never_worse() {
 /// The trellis goes by code lengths it expects, not by those the file gets in
 /// the end, so a file of a few hundred bytes may be a byte or two larger.
 #[test]
+fn the_default_effort_is_balanced() {
+    assert_eq!(Effort::DEFAULT, Effort::Balanced);
+    let image = &pictures()[0];
+    let default = EncodeOptions::new(80);
+    assert_eq!(
+        encode(image, &default),
+        encode(image, &default.with_effort(Effort::Balanced))
+    );
+    assert_ne!(
+        encode(image, &default),
+        encode(image, &default.with_effort(Effort::Best))
+    );
+}
+
+#[test]
 fn each_way_to_save_bytes_saves_them() {
     let mut totals = [0; 2];
     for image in pictures() {
         for quality in [30, 60, 75, 85, 95] {
             for subsampling in SUBSAMPLINGS {
-                let options = EncodeOptions::new(quality).with_subsampling(subsampling);
+                let options = EncodeOptions::new(quality)
+                    .with_effort(Effort::Best)
+                    .with_subsampling(subsampling);
                 let size = |options: EncodeOptions<'_>| encode(&image, &options).len();
                 let context = format!("{}, {subsampling:?}, quality {quality}", image.name);
                 for (mode, options) in [
