@@ -15,7 +15,8 @@
 //
 // Changed here: written in Rust. Luma has 8 bits, so what
 // depends on a single sample comes from a table, and all sums are made as the
-// rows come, with no more than two of them held. Each step takes a whole row.
+// rows come, with no more than two of them held. Each step takes a whole row, and
+// the four least of nine values are found by sorting threes.
 
 //! The strength of a block says how much of its fine detail nobody misses: 0 in
 //! a flat area, more in a busy one. It is made from the luma samples of the
@@ -112,11 +113,9 @@ pub(super) struct Field {
     above: Vec<u8>,
     row: Vec<u8>,
     /// For each value of a sample, what its difference to its neighbours is
-    /// multiplied by.
-    contrast: Box<[f32; 256]>,
-    /// For each value of a sample, its part of [`Sums::slopes`].
-    slope: Box<[f32; 256]>,
-    /// The parts of the last row, from the first table.
+    /// multiplied by, and its part of [`Sums::slopes`].
+    parts: Box<[[f32; 2]; 256]>,
+    /// The first of these for the last row.
     weights: Vec<f32>,
     /// The sums of the rows of a cell that have come, for each sample.
     differences: Vec<f32>,
@@ -146,8 +145,9 @@ impl Field {
         let entry = f32::from(entry);
         let damp = (1.0 - (entry - RAMP[0]) / (RAMP[1] - RAMP[0])).clamp(0.0, 1.0);
 
-        let table = |offset: f32, of: fn(f32) -> f32| {
-            Box::new(std::array::from_fn(|sample| of(sample as f32 + offset)))
+        let parts = |sample: usize| {
+            let at = |offset: f32| slope(sample as f32 + offset);
+            [1.0 / at(0.019 / SCALE), at(0.16 / SCALE)]
         };
         let width = blocks * 8;
         Self {
@@ -155,8 +155,7 @@ impl Field {
             rows: 0,
             above: vec![0; width],
             row: vec![0; width],
-            contrast: table(0.019 / SCALE, |v| 1.0 / slope(v)),
-            slope: table(0.16 / SCALE, slope),
+            parts: Box::new(std::array::from_fn(parts)),
             weights: vec![0.0; width],
             differences: vec![0.0; width],
             cells: std::array::from_fn(|_| vec![0.0; blocks * 2 + 2]),
@@ -239,11 +238,14 @@ impl Field {
         if y > 0 {
             (self.kernels.differ)(&mut sums.down, &self.row, &self.above);
         }
-        let weights = self.weights.iter_mut().zip(&mut sums.slopes);
-        for (&sample, (weight, sum)) in self.row.iter().zip(weights) {
-            let sample = usize::from(sample);
-            *weight = self.contrast[sample];
-            *sum += self.slope[sample];
+        let weights = self.weights.as_chunks_mut::<4>().0.iter_mut();
+        let weights = weights.zip(sums.slopes.as_chunks_mut::<4>().0);
+        for (samples, (weights, sums)) in self.row.as_chunks::<4>().0.iter().zip(weights) {
+            let parts = samples.map(|sample| self.parts[usize::from(sample)]);
+            *weights = parts.map(|[weight, _]| weight);
+            for (sum, [_, slope]) in sums.iter_mut().zip(parts) {
+                *sum += slope;
+            }
         }
     }
 
@@ -386,22 +388,57 @@ fn contrast(sums: &mut [f32], weights: &[f32], [above, row, below]: [&[u8]; 3]) 
 #[inline(always)]
 fn erode(out: &mut [f32], rows: [&[f32]; 3]) {
     let length = out.len();
-    let columns: [&[f32]; 9] = std::array::from_fn(|at| &rows[at / 3][at % 3..][..length]);
+    let from = |row: usize, column: usize| &rows[row][column..][..length];
+    let (a, b, c) = (from(0, 0), from(0, 1), from(0, 2));
+    let (d, e, f) = (from(1, 0), from(1, 1), from(1, 2));
+    let (g, h, i) = (from(2, 0), from(2, 1), from(2, 2));
     for (at, out) in out.iter_mut().enumerate() {
-        let mut least = [f32::INFINITY; 4];
-        for column in columns {
-            let mut value = column[at];
-            for least in &mut least {
-                let (less, more) = if value < *least {
-                    (value, *least)
-                } else {
-                    (*least, value)
-                };
-                *least = less;
-                value = more;
-            }
-        }
-        *out = 0.125 * least[0] + 0.075 * least[1] + (0.06 * least[2] + 0.05 * least[3]);
+        // Sorted from top to bottom, and then from left to right, which leaves
+        // each column sorted.
+        let [a, d, g] = sorted([a[at], d[at], g[at]]);
+        let [b, e, h] = sorted([b[at], e[at], h[at]]);
+        let [c, f, i] = sorted([c[at], f[at], i[at]]);
+        let ([a, b, c], [d, e, _]) = (sorted([a, b, c]), sorted([d, e, f]));
+        let g = less(less(g, h), i);
+        // `a` is the least. The next is `b` or `d`, and the two after that are
+        // the other one of these, `c`, `e` or `g`, and `e` is never before it.
+        let (second, other) = (less(b, d), more(b, d));
+        let (corner, far) = (less(c, g), more(c, g));
+        let third = less(other, corner);
+        let fourth = less(more(other, corner), less(e, far));
+        *out = 0.125 * a + 0.075 * second + (0.06 * third + 0.05 * fourth);
+    }
+}
+
+#[inline(always)]
+fn sorted([a, b, c]: [f32; 3]) -> [f32; 3] {
+    let (a, b) = (less(a, b), more(a, b));
+    let (b, c) = (less(b, c), more(b, c));
+    [less(a, b), more(a, b), c]
+}
+
+/// The lesser of two numbers, none of which is a NaN or a zero below zero.
+#[inline(always)]
+fn less(a: f32, b: f32) -> f32 {
+    // Each processor has one instruction for one of these.
+    if cfg!(target_arch = "aarch64") {
+        a.min(b)
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+/// The greater one.
+#[inline(always)]
+fn more(a: f32, b: f32) -> f32 {
+    if cfg!(target_arch = "aarch64") {
+        a.max(b)
+    } else if a > b {
+        a
+    } else {
+        b
     }
 }
 
@@ -525,6 +562,26 @@ mod tests {
                 });
                 assert!(found[0] == found[1], "{length}, {shift}");
             }
+        }
+    }
+
+    /// Against the four least of nine values that are sorted, with many that are
+    /// the same.
+    #[test]
+    fn erosion_weighs_the_four_least() {
+        let mut state = 1_u32;
+        for round in 0..5000 {
+            let values: [f32; 9] = std::array::from_fn(|_| {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (state >> 16) as f32 % [3.0, 10.0, 1e4][round % 3]
+            });
+            let mut out = [0.0];
+            erode(&mut out, [&values[..3], &values[3..6], &values[6..]]);
+            let mut least = values;
+            least.sort_by(f32::total_cmp);
+            let expected =
+                0.125 * least[0] + 0.075 * least[1] + (0.06 * least[2] + 0.05 * least[3]);
+            assert_eq!(out[0].to_bits(), expected.to_bits(), "{values:?}");
         }
     }
 
