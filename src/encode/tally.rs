@@ -7,6 +7,8 @@
 //! blocks counts the symbols by where their coefficient is, and beside that
 //! what each division changes.
 
+use std::ops::Range;
+
 use super::{
     Block,
     entropy::{MAX_RUN, Scan, category},
@@ -16,6 +18,8 @@ use super::{
 
 /// Where the coefficients may be divided: the last one of the first scan.
 pub(super) const DIVISIONS: [usize; 5] = [2, 5, 8, 12, 18];
+/// The one of a file whose scans are not searched for, among the divisions.
+pub(super) const USUAL: Range<usize> = 2..3;
 /// The parts that all divisions together make.
 const PARTS: usize = DIVISIONS.len() + 1;
 /// The part each coefficient is in.
@@ -79,6 +83,8 @@ impl Runs {
 /// The symbols of the first scans of a component that leave out `low` bits.
 pub(super) struct Tally {
     low: u32,
+    /// The divisions that are counted.
+    divisions: Range<usize>,
     /// The symbols of the coefficients in each part, in the scan of all.
     parts: Box<[[u32; 256]; PARTS]>,
     /// What is added to them behind each division. It wraps: the sum of both
@@ -93,10 +99,12 @@ pub(super) struct Tally {
 }
 
 impl Tally {
-    /// `interval` is the number of blocks between restarts, or 0.
-    pub(super) fn new(low: u32, interval: u16) -> Self {
+    /// `interval` is the number of blocks between restarts, or 0. Of
+    /// [`DIVISIONS`] only those that are named are counted.
+    pub(super) fn new(low: u32, interval: u16, divisions: Range<usize>) -> Self {
         Self {
             low,
+            divisions,
             parts: Box::new([[0; 256]; PARTS]),
             behind: Box::new([[0; 256]; DIVISIONS.len()]),
             runs: [Runs::default(); SCANS],
@@ -107,6 +115,20 @@ impl Tally {
     }
 
     pub(super) fn blocks(&mut self, blocks: &[Block]) {
+        #[cfg(target_arch = "x86_64")]
+        if super::kernels::has_avx2() {
+            #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+            fn wide(this: &mut Tally, blocks: &[Block]) {
+                this.blocks_with(blocks);
+            }
+            // SAFETY: the CPU has these features.
+            return unsafe { wide(self, blocks) };
+        }
+        self.blocks_with(blocks);
+    }
+
+    #[inline(always)]
+    fn blocks_with(&mut self, blocks: &[Block]) {
         for block in blocks {
             if self.interval > 0 {
                 if self.left == 0 {
@@ -131,7 +153,7 @@ impl Tally {
         self.runs.iter_mut().for_each(Runs::end);
     }
 
-    #[inline]
+    #[inline(always)]
     fn block(&mut self, block: &Block) {
         let all = present(block, self.low) & !1;
         if all == 0 {
@@ -160,7 +182,8 @@ impl Tally {
         }
 
         let last = 63 - all.leading_zeros() as usize;
-        for (number, &division) in DIVISIONS.iter().enumerate() {
+        for number in self.divisions.clone() {
+            let division = DIVISIONS[number];
             let before = &mut self.runs[number];
             let front = all & ((2 << division) - 1);
             if front != 0 {
@@ -216,6 +239,9 @@ impl Tally {
         let number = RANGES
             .iter()
             .position(|&range| range == (scan.from, scan.to))?;
+        if number != WHOLE && !self.divisions.contains(&(number % (WHOLE + 1))) {
+            return None;
+        }
         let parts = if number > WHOLE {
             number - WHOLE..PARTS
         } else {
@@ -273,9 +299,16 @@ mod tests {
         blocks.resize(blocks.len() + 40_000, [0; 64]);
         blocks.extend_from_within(..500);
         blocks.resize(blocks.len() + 2 * MAX_RUN as usize - 7, [0; 64]);
-        for interval in [0, 1, 7, 40_000] {
+        let all = 0..DIVISIONS.len();
+        for (interval, divisions) in [
+            (0, all.clone()),
+            (1, all.clone()),
+            (7, all.clone()),
+            (40_000, all),
+            (0, USUAL),
+        ] {
             for low in 0..4 {
-                let mut tally = Tally::new(low, interval);
+                let mut tally = Tally::new(low, interval, divisions.clone());
                 tally.blocks(&blocks);
                 tally.finish();
                 for (from, to) in RANGES {
@@ -287,6 +320,10 @@ mod tests {
                         high: 0,
                         low,
                     };
+                    if divisions == USUAL && !matches!((from, to), (1, 8 | 63) | (9, 63)) {
+                        assert_eq!(tally.counts(&scan), None);
+                        continue;
+                    }
                     let mut counter = Counter::new();
                     let mut coder = Coder::new(scan, interval);
                     let mut state = counter.take();

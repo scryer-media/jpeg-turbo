@@ -22,7 +22,7 @@ use super::{
     samples,
     scans::{self, Candidate, Found, Make},
     tables::{ANNEX_K_CHROMA, ANNEX_K_LUMA, STANDARD_HUFFMAN, Standard},
-    tally::Tally,
+    tally::{self, Tally},
     trellis::{self, Trellis},
 };
 
@@ -467,6 +467,8 @@ struct AcScans<'a> {
     first: usize,
     interval: u16,
     threads: usize,
+    /// Those of [`tally::DIVISIONS`] that may be asked for.
+    divisions: Range<usize>,
     /// The symbols of the scans that come first for their coefficients, by the
     /// component and the low bits they leave out.
     tallies: Vec<(usize, u32, Tally)>,
@@ -484,7 +486,7 @@ impl AcScans<'_> {
             let is_there =
                 |tally: &(usize, u32, Tally)| (tally.0, tally.1) == (scan.first, scan.low);
             if !self.tallies.iter().any(is_there) {
-                let tally = Tally::new(scan.low, self.interval);
+                let tally = Tally::new(scan.low, self.interval, self.divisions.clone());
                 self.tallies.push((scan.first, scan.low, tally));
             }
         }
@@ -979,6 +981,10 @@ impl<'a> Picture<'a> {
             first: numbers.start,
             interval,
             threads,
+            divisions: match options.scans {
+                Scans::Search => 0..tally::DIVISIONS.len(),
+                Scans::Refined | Scans::Simple => tally::USUAL,
+            },
             tallies: Vec::new(),
         };
         let script = match options.scans {
@@ -1085,6 +1091,32 @@ fn strengths<'a>(field: Option<&'a Field>, components: &[Component]) -> Strength
 /// Counts the symbols of a scan of one component when its coefficients go
 /// through the plain quantizer. `KIND` is that of the scan.
 fn count_plain<const KIND: u8>(
+    options: &EncodeOptions<'_>,
+    scan: &Scan,
+    component: &Component,
+    quantizer: &Quantizer,
+    counter: &mut Counter,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if super::kernels::has_avx2() {
+        #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+        fn wide<const KIND: u8>(
+            options: &EncodeOptions<'_>,
+            scan: &Scan,
+            component: &Component,
+            quantizer: &Quantizer,
+            counter: &mut Counter,
+        ) {
+            count_plain_with::<KIND>(options, scan, component, quantizer, counter);
+        }
+        // SAFETY: the CPU has these features.
+        return unsafe { wide::<KIND>(options, scan, component, quantizer, counter) };
+    }
+    count_plain_with::<KIND>(options, scan, component, quantizer, counter);
+}
+
+#[inline(always)]
+fn count_plain_with<const KIND: u8>(
     options: &EncodeOptions<'_>,
     scan: &Scan,
     component: &Component,
