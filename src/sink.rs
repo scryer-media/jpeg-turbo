@@ -44,7 +44,7 @@ pub struct PlaneRows<'a> {
     pub samples: &'a [u8],
 }
 
-fn flow(f: ControlFlow<()>) -> Result<(), DecodeErrors> {
+pub(crate) fn flow(f: ControlFlow<()>) -> Result<(), DecodeErrors> {
     match f {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(()) => Err(DecodeErrors::Cancelled),
@@ -134,12 +134,20 @@ impl PlaneSink<'_> {
         self.layout[component].height - self.done[component].min(self.layout[component].height)
     }
 
-    /// Mid grey for every row the data did not reach.
+    /// Mid grey for every row the data did not reach, an MCU row of every
+    /// component at a time as the rows before them.
     fn fill_rest(&mut self) -> Result<(), DecodeErrors> {
-        for component in 0..self.components {
-            let step = 8 * self.layout[component].vertical_sampling_factor;
-            while self.rows_left(component) > 0 {
+        while !(0..self.components).all(|component| self.rows_left(component) == 0) {
+            for component in 0..self.components {
+                let step = match self.components {
+                    // Its MCU is one block, whatever its factors.
+                    1 => 8,
+                    _ => 8 * self.layout[component].vertical_sampling_factor,
+                };
                 let rows = self.rows_left(component).min(step);
+                if rows == 0 {
+                    continue;
+                }
                 let len = rows * self.layout[component].width;
                 self.window.clear();
                 try_resize_preserving(
