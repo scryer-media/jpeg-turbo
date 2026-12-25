@@ -64,3 +64,9 @@ cargo fuzz run --features reference decode_vs_reference corpus/decode_vs_referen
 
 `JPEG_TURBO_ORACLE_ALLOW` is the largest difference of a sample that passes, 0
 when it is not set.
+
+A damaged file can hold coefficients far beyond what 8-bit samples give.
+libjpeg-turbo's arithmetic wraps there and this crate's sample is clamped. The
+target passes over such a file when libjpeg-turbo differs from itself with and
+without its SIMD code; where both wrap alike, the target still fails. Look at the
+coefficients of the block before taking a difference for an error of the decoder.

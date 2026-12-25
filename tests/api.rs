@@ -335,6 +335,29 @@ fn the_colors_do_not_change_after_the_first_scan() {
     }
 }
 
+/// The standard has one byte of 0xFF before the zero. More of them, which
+/// libjpeg-turbo takes too, are the same one byte of data.
+#[test]
+fn a_repeated_stuffed_byte_is_one_byte() {
+    let mut found = 0;
+    for (name, file) in IMAGES {
+        let first = segment(file, 0xDA).end;
+        for (at, _) in file.windows(2).enumerate().skip(first) {
+            if file[at..at + 2] != [0xFF, 0] {
+                continue;
+            }
+            found += 1;
+            let more = [&file[..at], &[0xFF; 2], &file[at..]].concat();
+            assert!(
+                open(&more).to_rgb8().unwrap() == open(file).to_rgb8().unwrap(),
+                "{name}: at {at}"
+            );
+            break;
+        }
+    }
+    assert!(found > 0);
+}
+
 #[test]
 fn four_component_files_come_in_every_form() {
     let plain = flat(&[(0x11, 200), (0x11, 60), (0x11, 10), (0x11, 220)]);
