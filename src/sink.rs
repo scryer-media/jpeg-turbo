@@ -44,7 +44,7 @@ pub struct PlaneRows<'a> {
     pub samples: &'a [u8],
 }
 
-fn flow(f: ControlFlow<()>) -> Result<(), DecodeErrors> {
+pub(crate) fn flow(f: ControlFlow<()>) -> Result<(), DecodeErrors> {
     match f {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(()) => Err(DecodeErrors::Cancelled),

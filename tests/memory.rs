@@ -4,7 +4,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use jpeg_turbo::{ColorSpace, DecoderOptions, JpegDecoder, ZCursor};
+use jpeg_turbo::{ColorSpace, DecoderOptions, JpegDecoder, JpegScale, ZCursor};
 
 /// The system's allocator, and how much of it is in use.
 struct Counted;
@@ -115,15 +115,21 @@ fn picture(width: usize, height: usize, luma: u8, progressive: bool) -> Vec<u8> 
 
 /// The most bytes a decode by rows had allocated.
 fn rows(file: &[u8], refuse: bool) -> usize {
+    rows_at(file, refuse, None)
+}
+
+fn rows_at(file: &[u8], refuse: bool, scale: Option<JpegScale>) -> usize {
     let before = USED.load(SeqCst);
     MOST.store(before, SeqCst);
-    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
+    let options = DecoderOptions::default()
+        .jpeg_set_out_colorspace(ColorSpace::RGB)
+        .jpeg_set_scale(scale);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(file), options);
     decoder.set_refuse_truncated(refuse);
     decoder.set_progressive_bands(refuse);
     let mut rows = 0;
     decoder.decode_rows(&mut |_| rows += 1).unwrap();
-    assert_eq!(rows, decoder.dimensions().unwrap().1);
+    assert_eq!(rows, decoder.output_dimensions().unwrap().1);
     MOST.load(SeqCst) - before
 }
 
@@ -179,6 +185,49 @@ fn a_progressive_image_takes_its_coefficients_and_a_byte_a_block() {
     let taken = rows(&picture(width, height, 0x22, true), false);
     assert!(
         taken <= blocks * (64 * 2 + 1) + samples + 14 * width + TABLES,
+        "{taken}"
+    );
+}
+
+#[test]
+fn a_reduced_image_takes_what_an_mcu_row_of_it_does() {
+    let _alone = alone();
+    let (width, height) = (2000, 1504);
+    let blocks = width * height / 64 * 3 / 2;
+    let [baseline, progressive] =
+        [false, true].map(|progressive| picture(width, height, 0x22, progressive));
+    for (scale, by) in [
+        (JpegScale::Half, 2),
+        (JpegScale::Quarter, 4),
+        (JpegScale::Eighth, 8),
+    ] {
+        // An MCU row of three components of the output's size, one that
+        // waits, and the rows above.
+        let samples = (2 * 16 / by + 1) * 3 * (width / by);
+        // A row of 16 bits of each component, and one of pixels.
+        let output = 9 * (width / by + 16);
+        let taken = rows_at(&baseline, true, Some(scale));
+        assert!(taken <= samples + output + TABLES, "{by}: {taken}");
+        // In bands, no more than the first pass of a decode at full size.
+        let taken = rows_at(&progressive, true, Some(scale));
+        assert!(taken <= blocks * 8 + TABLES, "{by}: {taken}");
+    }
+}
+
+#[test]
+fn a_reduced_image_is_written_to_its_buffer_as_it_is_decoded() {
+    let _alone = alone();
+    let (width, height) = (2000, 1504);
+    let file = picture(width, height, 0x22, false);
+    let mut pixels = vec![0; width / 2 * height / 2 * 3];
+    let before = USED.load(SeqCst);
+    MOST.store(before, SeqCst);
+    JpegDecoder::new(ZCursor::new(&file))
+        .decode_scaled_into(JpegScale::Half, &mut pixels)
+        .unwrap();
+    let taken = MOST.load(SeqCst) - before;
+    assert!(
+        taken <= 9 * width / 2 * 3 + 6 * width / 2 + TABLES,
         "{taken}"
     );
 }

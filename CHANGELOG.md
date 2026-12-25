@@ -37,6 +37,12 @@ Decoding:
   that waits for the next one is held as samples too, not as pixels.
 - The first pass of a decode in bands holds 8 bytes for each block of 64
   coefficients, and a decode that holds all coefficients 129.
+- A decode to a reduced size holds one MCU row of it, in `decode_rows`,
+  `decode_planes` and `decode_scaled_into`, and `decode_rows` and
+  `decode_planes` decode a large progressive image in bands there too.
+  zune-jpeg holds the whole reduced image, and all coefficients.
+  `decode_planes` gives rows of the reduced size, and `rows_plan` covers it.
+  If `decode_scaled_into` fails, part of the output may be written.
 - `JpegDecoder::try_decode_rows` has a row callback that can stop the decode,
   and `JpegDecoder::decode_planes` hands out rows of the components as they are
   stored.

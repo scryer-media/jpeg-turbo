@@ -244,6 +244,7 @@ pub fn idct_scaled_2x2_sparse(coefficients: &mut [i32; 64], output: &mut [u8], s
 }
 
 /// Reconstruct the eighth-scale block average without modifying coefficients.
+#[inline]
 pub fn idct_scaled_1x1(coefficients: &mut [i32; 64], output: &mut [u8], stride: usize) {
     assert!(stride > 0 && !output.is_empty());
     output[0] = clamp(wa(wa(coefficients[0], 4) >> 3, 128));

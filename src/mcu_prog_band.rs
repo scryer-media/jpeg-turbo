@@ -33,6 +33,7 @@ use crate::errors::DecodeErrors;
 use crate::huffman::HuffmanTable;
 use crate::mcu::DCT_BLOCK;
 use crate::mcu_prog::progressive_coefficient_count;
+use crate::scaled::ScaledSink;
 
 /// Bytes a block takes in pass one: the map of its nonzero coefficients.
 const MAP_BYTES: usize = size_of::<u64>();
@@ -166,7 +167,13 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         mcu_width: usize,
         mcu_height: usize,
     ) -> bool {
-        let streamed = matches!(output, McuDecodeOutput::Pixels(sink) if sink.is_streamed());
+        let streamed = match output {
+            McuDecodeOutput::Pixels(sink) => sink.is_streamed(),
+            McuDecodeOutput::Scaled(_, sink) => {
+                matches!(sink, Some(ScaledSink::Rows(_) | ScaledSink::Planes(_)))
+            }
+            _ => false,
+        };
         if !self.refusing
             || !streamed
             || self.components.len() != self.input_colorspace.num_components()

@@ -260,7 +260,10 @@ fn reduced_sizes_round_up_and_leave_by_rows() {
         let mut source = JpegDecoder::new_with_options(ZCursor::new(file), options);
         source.decode_headers().unwrap();
         assert_eq!(source.output_dimensions(), Some(size));
-        assert_eq!(source.rows_plan(), None);
+        // One MCU row of three components, and the row above it.
+        let plan = source.rows_plan().unwrap();
+        let mcu_row = 25 * 16 * 24 * scale.numerator() / scale.denominator();
+        assert!(plan.samples <= mcu_row * 3, "{plan:?}");
         let whole = source.decode().unwrap();
         assert_eq!(whole.len(), size.0 * size.1 * 3);
         let mut rows = Vec::new();
@@ -268,6 +271,105 @@ fn reduced_sizes_round_up_and_leave_by_rows() {
             .decode_rows(&mut |row| rows.extend_from_slice(row))
             .unwrap();
         assert!(rows == whole);
+    }
+}
+
+const SCALES: [JpegScale; 7] = [
+    JpegScale::Eighth,
+    JpegScale::Quarter,
+    JpegScale::ThreeEighths,
+    JpegScale::Half,
+    JpegScale::FiveEighths,
+    JpegScale::ThreeQuarters,
+    JpegScale::SevenEighths,
+];
+
+/// The pixels of a decode that holds the whole reduced image.
+fn reduced(file: &[u8], options: DecoderOptions, scale: JpegScale) -> Vec<u8> {
+    let mut source = JpegDecoder::new_with_options(ZCursor::new(file), options);
+    source.set_incremental_mode(true);
+    source.decode_headers().unwrap();
+    let mut pixels = vec![0; source.scaled_output_buffer_size(scale).unwrap()];
+    source.decode_scaled_into(scale, &mut pixels).unwrap();
+    pixels
+}
+
+#[test]
+fn reduced_rows_are_those_of_the_whole_reduced_image() {
+    for (name, file) in FILES {
+        for color in [ColorSpace::RGB, ColorSpace::RGBA, ColorSpace::Luma] {
+            for scale in SCALES {
+                let options = DecoderOptions::default().jpeg_set_out_colorspace(color);
+                let expected = reduced(file, options, scale);
+                let options = options.jpeg_set_scale(Some(scale));
+                for refuse in [false, true] {
+                    let mut source = JpegDecoder::new_with_options(ZCursor::new(file), options);
+                    source.set_refuse_truncated(refuse);
+                    let mut rows = Vec::new();
+                    source
+                        .decode_rows(&mut |row| rows.extend_from_slice(row))
+                        .unwrap();
+                    assert!(rows == expected, "{name} {color:?} {scale:?} {refuse}");
+                    let mut into = vec![0; expected.len()];
+                    source.decode_into(&mut into).unwrap();
+                    assert!(into == expected, "{name} {color:?} {scale:?} {refuse}");
+                }
+            }
+        }
+    }
+}
+
+/// At a reduced size too, each component comes an MCU row at a time, with the
+/// samples that the pixels are made from.
+#[test]
+fn reduced_planes_are_the_samples_of_the_reduced_image() {
+    for (name, file) in FILES {
+        for scale in SCALES {
+            let options = DecoderOptions::default().jpeg_set_scale(Some(scale));
+            let mut source = JpegDecoder::new_with_options(ZCursor::new(file), options);
+            source.decode_headers().unwrap();
+            let (width, height) = source.output_dimensions().unwrap();
+            let count = source.input_colorspace().unwrap().num_components();
+            let (mut planes, mut widths) = (vec![Vec::new(); count], vec![0; count]);
+            let mut next = 0;
+            source
+                .decode_planes(&mut |rows| {
+                    assert!(rows.component == next % count || rows.first_row > 0);
+                    next = rows.component + 1;
+                    widths[rows.component] = rows.width;
+                    assert_eq!(
+                        rows.first_row * rows.width,
+                        planes[rows.component].len(),
+                        "{name} {scale:?}"
+                    );
+                    for row in rows.samples.chunks_exact(rows.stride) {
+                        planes[rows.component].extend_from_slice(&row[..rows.width]);
+                    }
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+            // Those of the size of the output are the output in YCbCr.
+            if widths.iter().all(|&each| each == width)
+                && planes.iter().all(|plane| plane.len() == width * height)
+                && source.input_colorspace() == Some(ColorSpace::YCbCr)
+            {
+                let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::YCbCr);
+                let expected = reduced(file, options, scale);
+                for (at, pixel) in expected.chunks_exact(3).enumerate() {
+                    assert_eq!(
+                        pixel,
+                        [planes[0][at], planes[1][at], planes[2][at]],
+                        "{name} {scale:?} {at}"
+                    );
+                }
+            } else if source.input_colorspace() == Some(ColorSpace::Luma) {
+                let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::Luma);
+                assert!(
+                    planes[0] == reduced(file, options, scale),
+                    "{name} {scale:?}"
+                );
+            }
+        }
     }
 }
 

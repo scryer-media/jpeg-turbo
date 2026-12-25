@@ -648,7 +648,11 @@ pub(crate) enum McuDecodeOutput<'planes, 'buf> {
     Pixels(Sink<'planes>),
     RawPlanes(RawPlanesSink<'planes, 'buf>),
     Scanlines(ConvertedScanlineSink<'planes>),
-    Scaled(&'planes mut crate::scaled::ScaledOutput),
+    /// At a reduced size, all of it or as it is decoded.
+    Scaled(
+        &'planes mut crate::scaled::ScaledOutput,
+        Option<crate::scaled::ScaledSink<'buf>>,
+    ),
 }
 
 impl McuDecodeOutput<'_, '_> {
@@ -658,7 +662,12 @@ impl McuDecodeOutput<'_, '_> {
 
     /// Every component's samples are wanted, whatever the output colour space.
     pub(crate) fn wants_planes(&self) -> bool {
-        self.is_raw() || matches!(self, Self::Pixels(sink) if sink.is_planes())
+        match self {
+            Self::RawPlanes(_) => true,
+            Self::Pixels(sink) => sink.is_planes(),
+            Self::Scaled(output, _) => output.wants_planes(),
+            Self::Scanlines(_) => false,
+        }
     }
 
     /// Bytes of pixels the whole output takes, for the outputs made of pixels.
@@ -666,7 +675,7 @@ impl McuDecodeOutput<'_, '_> {
         match self {
             Self::Pixels(sink) => Some(sink.len()),
             Self::Scanlines(sink) => Some(sink.pixels.len()),
-            Self::RawPlanes(_) | Self::Scaled(_) => None,
+            Self::RawPlanes(_) | Self::Scaled(..) => None,
         }
     }
 
@@ -675,7 +684,7 @@ impl McuDecodeOutput<'_, '_> {
             Self::RawPlanes(sink) => sink.requested_stripe,
             Self::Scanlines(sink) => Some(sink.requested_stripe),
             Self::Pixels(_) => None,
-            Self::Scaled(_) => None,
+            Self::Scaled(..) => None,
         }
     }
 
@@ -683,7 +692,7 @@ impl McuDecodeOutput<'_, '_> {
         match self {
             Self::RawPlanes(sink) => sink.requested_stripe,
             Self::Pixels(_) | Self::Scanlines(_) => None,
-            Self::Scaled(_) => None,
+            Self::Scaled(..) => None,
         }
     }
 
@@ -1269,7 +1278,7 @@ where
         let (rows_written, source_complete) = match output {
             McuDecodeOutput::Scanlines(sink) => (sink.rows_written, sink.source_complete),
             McuDecodeOutput::Pixels(_) | McuDecodeOutput::RawPlanes(_) => unreachable!(),
-            McuDecodeOutput::Scaled(_) => unreachable!(),
+            McuDecodeOutput::Scaled(..) => unreachable!(),
         };
         if let Err(error) = decode_result {
             if error.is_recoverable_eof() {
@@ -1510,7 +1519,7 @@ where
         let sink = match output {
             McuDecodeOutput::RawPlanes(sink) => sink,
             McuDecodeOutput::Pixels(_) | McuDecodeOutput::Scanlines(_) => unreachable!(),
-            McuDecodeOutput::Scaled(_) => unreachable!(),
+            McuDecodeOutput::Scaled(..) => unreachable!(),
         };
         if sink.source_complete {
             self.decoder.raw_pull_state.buffered_source_complete = true;
@@ -3863,6 +3872,9 @@ where
                     // means that the whole image was output.
                     sink.finish()?;
                 }
+                if let McuDecodeOutput::Scaled(scaled, sink) = output {
+                    scaled.finish(self, sink.as_mut())?;
+                }
                 if self.is_progressive {
                     self.progressive_displayed_scans = self.progressive_completed_scans;
                 }
@@ -3935,7 +3947,7 @@ where
 
     /// Run a decode with truncated images refused when the caller asked for
     /// it.
-    fn guarded(
+    pub(crate) fn guarded(
         &mut self,
         decode: impl FnOnce(&mut Self) -> Result<(), DecodeErrors>,
     ) -> Result<(), DecodeErrors> {
@@ -4027,11 +4039,11 @@ where
     /// of data, and the last MCU row's until the decode succeeds, so the
     /// samples of one more MCU row are held at a time, one byte each.
     ///
-    /// Two kinds of decode hold the whole output before they hand over its
-    /// first row: one at a reduced size
-    /// ([`DecoderOptions::jpeg_set_scale`]), whose rows are those of
-    /// [`output_dimensions`](Self::output_dimensions), and one of a file that
-    /// states its height after its first scan.
+    /// At a reduced size ([`DecoderOptions::jpeg_set_scale`]) the rows are
+    /// those of [`output_dimensions`](Self::output_dimensions), and the samples
+    /// held are reduced ones. A file that states its height after its first
+    /// scan is held whole before its first row is handed over, and cannot be
+    /// reduced.
     ///
     /// Every call starts at the first row, so it is an error in incremental
     /// mode.
@@ -4058,13 +4070,11 @@ where
     ) -> Result<(), DecodeErrors> {
         self.prepare_streamed()?;
         let colorspace = self.options.jpeg_get_out_colorspace();
-        if self.options.jpeg_get_scale().is_some() || self.dnl_image {
-            let size = match self.options.jpeg_get_scale() {
-                Some(scale) => self
-                    .scaled_output_buffer_size(scale)
-                    .ok_or(Self::SCALED_OUTPUT_SIZE_ERROR)?,
-                None => self.decode_output_buffer_size()?,
-            };
+        if let Some(scale) = self.options.jpeg_get_scale() {
+            return self.decode_scaled_rows(scale, each_row);
+        }
+        if self.dnl_image {
+            let size = self.decode_output_buffer_size()?;
             let mut whole = try_vec_filled(size, 0, "Could not allocate the output")?;
             self.decode_into_inner(&mut whole)?;
             let (width, height) = self
@@ -4102,8 +4112,13 @@ where
     /// For each MCU row the callback gets every component once, in frame
     /// order; each call holds that component's next `8 * v` rows (fewer at the
     /// bottom), so on `Ok` every row of every component was handed over. The
-    /// output colour space and scale of the options have no effect. `Break`
-    /// stops the decode with [`DecodeErrors::Cancelled`].
+    /// output colour space of the options has no effect. `Break` stops
+    /// the decode with [`DecodeErrors::Cancelled`].
+    ///
+    /// At a reduced size ([`DecoderOptions::jpeg_set_scale`]) the transform
+    /// reduces each component by as much as brings it closest to the output
+    /// size, so that a subsampled one may have the size of the others. Each
+    /// call holds fewer rows accordingly.
     ///
     /// With [`set_refuse_truncated`](Self::set_refuse_truncated) on, only rows
     /// the data fully produced are handed over, and a stream that ends early
@@ -4118,6 +4133,9 @@ where
         &mut self,
         each: &mut dyn FnMut(PlaneRows<'_>) -> ControlFlow<()>,
     ) -> Result<(), DecodeErrors> {
+        if let Some(scale) = self.options.jpeg_get_scale() {
+            return self.decode_scaled_planes(scale, each);
+        }
         self.guarded(|decoder| {
             decoder.prepare_streamed()?;
             if decoder.dnl_image {
@@ -4142,7 +4160,7 @@ where
 
     /// Read the headers and drop any decode in progress, for an output that
     /// leaves as it is decoded and so cannot be resumed.
-    fn prepare_streamed(&mut self) -> Result<(), DecodeErrors> {
+    pub(crate) fn prepare_streamed(&mut self) -> Result<(), DecodeErrors> {
         if self.incremental_mode {
             return Err(DecodeErrors::FormatStatic(
                 "Row and plane callbacks do not support incremental mode",

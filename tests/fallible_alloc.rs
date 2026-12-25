@@ -93,14 +93,15 @@ fn decode_scaled_into_returns_error_on_oom() {
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
     decoder.decode_headers().unwrap();
 
-    let output_size = decoder.scaled_output_buffer_size(JpegScale::Half).unwrap();
+    let output_size = decoder
+        .scaled_output_buffer_size(JpegScale::SevenEighths)
+        .unwrap();
     let mut output = vec![0u8; output_size];
 
     let (result, rejected) = {
-        // Larger than small fixed-size state (e.g. Box<ScaledDecodeState>),
-        // smaller than ScaledPlane::samples at half scale.
-        let guard = AllocCapGuard::new(8 * 1024);
-        let result = decoder.decode_scaled_into(JpegScale::Half, &mut output);
+        // Smaller than ScaledPlane::samples: 15 rows of 350 at 7/8 scale.
+        let guard = AllocCapGuard::new(4096);
+        let result = decoder.decode_scaled_into(JpegScale::SevenEighths, &mut output);
         (result, guard.rejected())
     };
 

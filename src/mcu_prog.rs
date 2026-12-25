@@ -1390,6 +1390,14 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         let mut bands = self.bands.take();
 
         let luma_from_all = self.luma_from_all();
+        if let McuDecodeOutput::Scaled(scaled, _) = output {
+            scaled.make_room()?;
+        }
+        // Reduced samples have a buffer of their own.
+        let rows = match output {
+            McuDecodeOutput::Scaled(..) => 0,
+            _ => 8,
+        };
         for (pos, comp) in self.components.iter_mut().enumerate() {
             // Allocate only needed components.
             //
@@ -1412,7 +1420,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 let len = comp
                     .width_stride
                     .checked_mul(comp.vertical_sample)
-                    .and_then(|len| len.checked_mul(8))
+                    .and_then(|len| len.checked_mul(rows))
                     .ok_or(DecodeErrors::FormatStatic(
                         "MCU raw coefficient buffer size overflow",
                     ))?;
@@ -1505,7 +1513,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 // iterate per effective pixels.
                 let mcu_x = component.width_stride / 8;
 
-                if let McuDecodeOutput::Scaled(scaled) = output {
+                if let McuDecodeOutput::Scaled(scaled, _) = output {
                     render_progressive_scaled_component(
                         scaled,
                         position,
@@ -1584,7 +1592,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
             // process that width up until it's impossible
             match output {
-                McuDecodeOutput::Scaled(_) => {}
+                McuDecodeOutput::Scaled(scaled, sink) => {
+                    scaled.mcu_row_decoded(self, sink.as_mut())?;
+                }
                 McuDecodeOutput::Pixels(pixels) => self.post_process_into(
                     pixels,
                     McuRow {

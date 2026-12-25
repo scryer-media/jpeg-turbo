@@ -254,6 +254,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             self.baseline_seen_components.fill(false);
         }
 
+        // Reduced samples have a buffer of their own.
+        let rows = match output {
+            McuDecodeOutput::Scaled(..) => 0,
+            _ => 8,
+        };
         for (pos, comp) in self.components.iter_mut().enumerate() {
             // Allocate only needed components.
             //
@@ -276,7 +281,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 let len = comp
                     .width_stride
                     .checked_mul(comp.vertical_sample)
-                    .and_then(|len| len.checked_mul(8))
+                    .and_then(|len| len.checked_mul(rows))
                     .ok_or(DecodeErrors::FormatStatic(
                         "MCU raw coefficient buffer size overflow",
                     ))?;
@@ -314,6 +319,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             // memory between decodes.
             for mcu in progressive_mcus.iter_mut() {
                 *mcu = Vec::new();
+            }
+            if let McuDecodeOutput::Scaled(scaled, _) = output {
+                scaled.make_room()?;
             }
         } else {
             for (component, mcu) in self.components.iter().zip(progressive_mcus.iter_mut()) {
@@ -522,7 +530,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         progressive: &mut *progressive_mcus,
                         is_last_row: i + 1 >= scan_mcu_height,
                         scaled: match output {
-                            McuDecodeOutput::Scaled(scaled) => Some(&mut **scaled),
+                            McuDecodeOutput::Scaled(scaled, _) => Some(&mut **scaled),
                             _ => None,
                         },
                     };
@@ -612,7 +620,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                     self.copy_raw_planes_for_mcu_stripe(i, raw_planes)?;
                                 }
                                 McuDecodeOutput::Scanlines(_) => return Err(e),
-                                McuDecodeOutput::Scaled(_) => {}
+                                McuDecodeOutput::Scaled(..) => {}
                             }
                         } else {
                             break 'sos;
@@ -728,7 +736,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     }
 
                     match output {
-                        McuDecodeOutput::Scaled(_) => {}
+                        McuDecodeOutput::Scaled(scaled, sink) => {
+                            scaled.mcu_row_decoded(self, sink.as_mut())?;
+                        }
                         McuDecodeOutput::Pixels(pixels) => {
                             self.post_process_into(
                                 pixels,
@@ -1171,6 +1181,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             return Err(DecodeErrors::ExhaustedData);
         }
 
+        if let McuDecodeOutput::Scaled(scaled, _) = output {
+            scaled.make_room()?;
+        }
+
         // Size of our output image(width*height)
         let raw_mode = output.wants_planes();
         let width = usize::from(self.info.width);
@@ -1222,7 +1236,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                             .get(offset..offset + 64)
                             .ok_or(DecodeErrors::FormatStatic("Component buffer too small"))?;
                         coefficients.copy_from_slice(source);
-                        if let McuDecodeOutput::Scaled(scaled) = output {
+                        if let McuDecodeOutput::Scaled(scaled, _) = output {
                             scaled.write_block(
                                 position,
                                 col,
@@ -1244,7 +1258,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
             // process that whole stripe of MCUs
             match output {
-                McuDecodeOutput::Scaled(_) => {}
+                McuDecodeOutput::Scaled(scaled, sink) => {
+                    scaled.mcu_row_decoded(self, sink.as_mut())?;
+                }
                 McuDecodeOutput::Pixels(pixels) => self.post_process_into(
                     pixels,
                     McuRow {

@@ -39,9 +39,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// What [`decode_rows`](Self::decode_rows) will hold for this file with
     /// the options and settings the decoder has now. No memory is allocated.
     ///
-    /// `None` before [`decode_headers`](Self::decode_headers), and where the
-    /// whole output is held: at a reduced size, and for a file that states its
-    /// height after its first scan.
+    /// `None` before [`decode_headers`](Self::decode_headers), and for a file
+    /// that states its height after its first scan, whose whole output is held.
     #[must_use]
     pub fn rows_plan(&self) -> Option<RowsPlan> {
         self.input_colorspace()?;
@@ -51,7 +50,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             || height == 0
             || count == 0
             || count > MAX_COMPONENTS
-            || self.options.jpeg_get_scale().is_some()
             || self.scan_starts_with_unknown_height()
         {
             return None;
@@ -110,6 +108,16 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         } else {
             blocks.checked_mul(DCT_BLOCK * size_of::<i32>())?
         };
+
+        if let Some(scale) = self.options.jpeg_get_scale() {
+            let (samples, output) = self.scaled_rows_bytes(scale)?;
+            return Some(RowsPlan {
+                bands,
+                coefficients,
+                samples,
+                output,
+            });
+        }
 
         // Two rows being converted, or one of a colour that repeats.
         let mut output = width.checked_mul(channels)?.checked_mul(3)?;

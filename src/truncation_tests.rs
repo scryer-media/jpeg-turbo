@@ -7,7 +7,7 @@
 
 use crate::bytestream::ZCursor;
 use crate::colorspace::ColorSpace;
-use crate::options::DecoderOptions;
+use crate::options::{DecoderOptions, JpegScale};
 
 use crate::JpegDecoder;
 use crate::errors::DecodeErrors;
@@ -66,11 +66,16 @@ fn ways() -> Vec<DecoderOptions> {
     let mut v = Vec::new();
     for unsafe_on in [true, false] {
         for cs in [ColorSpace::Luma, ColorSpace::RGB, ColorSpace::RGBA] {
-            v.push(
-                DecoderOptions::default()
-                    .set_use_unsafe(unsafe_on)
-                    .jpeg_set_out_colorspace(cs),
-            );
+            let options = DecoderOptions::default()
+                .set_use_unsafe(unsafe_on)
+                .jpeg_set_out_colorspace(cs);
+            v.push(options);
+            if !unsafe_on || cs != ColorSpace::RGB {
+                continue;
+            }
+            for scale in [JpegScale::Half, JpegScale::Quarter] {
+                v.push(options.jpeg_set_scale(scale));
+            }
         }
     }
     v
