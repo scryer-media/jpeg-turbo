@@ -6,9 +6,9 @@
  * You can redistribute it or modify it under terms of the MIT, Apache License or Zlib license
  */
 
-//! A JPEG decoder with no dependencies and no C in the build.
+//! A JPEG decoder and encoder with no dependencies and no C in the build.
 //!
-//! It reads baseline and progressive Huffman-coded JPEG files with 8 bits per
+//! The decoder reads baseline and progressive Huffman-coded JPEG files with 8 bits per
 //! sample and hands out the pixels as RGB, RGBA, BGR, BGRA, grey, or the
 //! file's own colour space: a whole picture at once, or a few rows at a time
 //! through [`JpegDecoder::decode_rows`].
@@ -70,6 +70,18 @@
 //! println!("{} x {}", info.width, info.height);
 //! ```
 //!
+//! ## Encode
+//!
+//! ```no_run
+//! use jpeg_turbo::{EncodeOptions, encode_rgb8};
+//!
+//! let pixels = vec![128; 640 * 480 * 3];
+//! let file = encode_rgb8(&pixels, 640, 480, &EncodeOptions::new(80)).unwrap();
+//! std::fs::write("image.jpg", file).unwrap();
+//! ```
+//!
+//! [`RowEncoder`] takes the rows as they come.
+//!
 //! # Damaged and unusual files
 //!
 //! By default the decoder makes the best of a file that breaks the standard,
@@ -81,6 +93,10 @@ pub use bytestream::{ZByteIoError, ZByteReaderTrait, ZCursor, ZSeekFrom};
 pub use colorspace::ColorSpace;
 pub use components::SampleRatios;
 pub use decoder::{GainMapInfo, ImageInfo, JpegDecoder};
+pub use encode::{
+    EncodeError, EncodeOptions, InputPlane, InputPlanes, Metadata, QuantTables, RowEncoder,
+    Subsampling, encode_gray8, encode_rgb8, encode_rgba8, encode_ycbcr8_planes,
+};
 pub use errors::{DecodeErrors, UnsupportedSchemes};
 pub use marker::Marker;
 pub use options::DecoderOptions;
@@ -91,6 +107,7 @@ mod color_convert;
 mod colorspace;
 mod components;
 mod decoder;
+mod encode;
 pub mod errors;
 mod headers;
 mod huffman;

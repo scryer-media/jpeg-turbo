@@ -34,6 +34,13 @@ Decoding:
 - `DecoderOptions::set_use_unsafe(false)` also turns off the entropy
   decoder's direct reads of the input.
 
+Encoding, which `zune-jpeg` does not do:
+
+- `encode_rgb8`, `encode_rgba8`, `encode_gray8` and `encode_ycbcr8_planes` write
+  a JPEG file, and `RowEncoder` writes one from rows as they come.
+- Parts of it are ported from libjpeg-turbo and mozjpeg, under the IJG licence
+  in `README.ijg`.
+
 Removed:
 
 - The other crates of zune-image, their tests, images and bindings.
@@ -49,3 +56,8 @@ Removed:
 
 The first version of the fork. An image decodes to the pixels `zune-jpeg`
 0.5.15 gives.
+
+- Writes progressive and baseline files in 4:4:4, 4:2:2 and 4:2:0 and in grey,
+  with trellis quantization, a search for the best scans and Huffman tables made
+  for the picture. The defaults are those of mozjpeg.
+- Writes ICC profiles, Exif, XMP and restart markers.

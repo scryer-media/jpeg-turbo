@@ -1,0 +1,541 @@
+//! What the encoder writes, read back by the decoder of this crate.
+
+use jpeg_turbo::{
+    ColorSpace, DecoderOptions, EncodeError, EncodeOptions, InputPlane, InputPlanes, JpegDecoder,
+    Metadata, QuantTables, RowEncoder, Subsampling, ZCursor, encode_gray8, encode_rgb8,
+    encode_rgba8, encode_ycbcr8_planes,
+};
+
+const SUBSAMPLINGS: [Subsampling; 3] = [Subsampling::S444, Subsampling::S422, Subsampling::S420];
+
+struct Image {
+    name: String,
+    width: usize,
+    height: usize,
+    /// Red, green and blue.
+    pixels: Vec<u8>,
+}
+
+/// Every kind of file there is.
+fn modes(quality: u8) -> Vec<(String, EncodeOptions<'static>)> {
+    let mut modes = Vec::new();
+    for trellis in [true, false] {
+        let options = EncodeOptions::new(quality).with_trellis(trellis);
+        for (name, options) in [
+            ("search", options),
+            ("progressive", options.with_scan_search(false)),
+            ("baseline", options.with_progressive(false)),
+            (
+                "direct",
+                options
+                    .with_progressive(false)
+                    .with_optimized_huffman(false),
+            ),
+        ] {
+            modes.push((format!("{name}, trellis {trellis}"), options));
+        }
+    }
+    modes
+}
+
+fn decode_as(file: &[u8], colour: ColorSpace) -> (usize, usize, Vec<u8>) {
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(colour);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(file), options);
+    decoder.set_refuse_truncated(true);
+    let pixels = decoder.decode().expect("the decoder reads the file");
+    let (width, height) = decoder.dimensions().unwrap();
+    (width, height, pixels)
+}
+
+fn psnr(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let sum: f64 = a
+        .iter()
+        .zip(b)
+        .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+        .sum();
+    if sum == 0.0 {
+        return 99.0;
+    }
+    10.0 * (255.0 * 255.0 * a.len() as f64 / sum).log10()
+}
+
+/// A smooth picture: slopes and one wave.
+fn smooth(width: usize, height: usize) -> Image {
+    let mut pixels = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            let wave = 40.0 * ((x as f64 / 9.0).sin() + (y as f64 / 7.0).cos());
+            let slope = |n: usize, of: usize| 120.0 * n as f64 / of as f64;
+            pixels.push((60.0 + slope(x, width) + wave / 2.0) as u8);
+            pixels.push((70.0 + slope(y, height) + wave / 2.0) as u8);
+            pixels.push((180.0 - slope(x + y, width + height) + wave / 2.0) as u8);
+        }
+    }
+    Image {
+        name: format!("smooth {width}x{height}"),
+        width,
+        height,
+        pixels,
+    }
+}
+
+fn noise(width: usize, height: usize) -> Image {
+    let mut state = 99_u32;
+    let pixels = (0..width * height * 3)
+        .map(|_| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) as u8
+        })
+        .collect();
+    Image {
+        name: format!("noise {width}x{height}"),
+        width,
+        height,
+        pixels,
+    }
+}
+
+/// Black bars and dots on white.
+fn text(width: usize, height: usize) -> Image {
+    let pixels = (0..width * height)
+        .flat_map(|at| {
+            let (x, y) = (at % width, at / width);
+            let ink = y % 12 > 3 && (x * 7 + y / 12 * 5) % 11 < 4 || (x / 3 + y / 3) % 17 == 0;
+            [if ink { 0 } else { 255 }; 3]
+        })
+        .collect();
+    Image {
+        name: format!("text {width}x{height}"),
+        width,
+        height,
+        pixels,
+    }
+}
+
+/// The tracked images that are not all alike, and pictures made here.
+fn pictures() -> Vec<Image> {
+    let mut images = vec![smooth(200, 120), noise(64, 48), text(160, 96)];
+    let root = env!("CARGO_MANIFEST_DIR");
+    for name in [
+        "images/non_interleaved_420_64x64.jpg",
+        "images/non_interleaved_444_64x64.jpg",
+        "images/non_interleaved_422_65x65.jpg",
+        "truncation/c444.jpg",
+        "truncation/c420_64x48.jpg",
+    ] {
+        let file = std::fs::read(format!("{root}/tests/{name}")).unwrap();
+        let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
+        let mut decoder = JpegDecoder::new_with_options(ZCursor::new(file), options);
+        let pixels = decoder.decode().unwrap();
+        let (width, height) = decoder.dimensions().unwrap();
+        images.push(Image {
+            name: name.into(),
+            width,
+            height,
+            pixels,
+        });
+    }
+    images
+}
+
+fn encode(image: &Image, options: &EncodeOptions<'_>) -> Vec<u8> {
+    let (width, height) = (image.width as u32, image.height as u32);
+    encode_rgb8(&image.pixels, width, height, options).unwrap()
+}
+
+/// Planes of a smooth picture, with rows further apart than they are long.
+fn planes(subsampling: Subsampling, width: usize, height: usize) -> [(Vec<u8>, usize, usize); 3] {
+    let (across, down) = match subsampling {
+        Subsampling::S444 => (1, 1),
+        Subsampling::S422 => (2, 1),
+        Subsampling::S420 => (2, 2),
+    };
+    [(1, 1, 50), (across, down, 90), (across, down, 140)].map(|(across, down, base)| {
+        let (width, height) = (width.div_ceil(across), height.div_ceil(down));
+        let samples = (0..(width + 3) * height)
+            .map(|at| (base + at % (width + 3) / 2 + at / (width + 3)) as u8)
+            .collect();
+        (samples, width, height)
+    })
+}
+
+#[test]
+fn every_mode_size_and_input_is_read_back() {
+    const FLOORS: [(u8, f64); 3] = [(30, 24.0), (75, 28.0), (95, 32.0)];
+    for (width, height) in [(1, 1), (7, 5), (17, 33), (65, 65), (100, 23)] {
+        let image = smooth(width, height);
+        let rgba: Vec<u8> = image
+            .pixels
+            .chunks_exact(3)
+            .enumerate()
+            .flat_map(|(at, p)| [p[0], p[1], p[2], at as u8])
+            .collect();
+        let gray: Vec<u8> = image.pixels.iter().step_by(3).copied().collect();
+        let (w, h) = (width as u32, height as u32);
+        for (quality, floor) in FLOORS {
+            for (mode, options) in modes(quality) {
+                let context = format!("{mode}, {width}x{height}, quality {quality}");
+                let file = encode_gray8(&gray, w, h, &options).unwrap();
+                let (found_w, found_h, found) = decode_as(&file, ColorSpace::Luma);
+                assert_eq!((found_w, found_h), (width, height), "{context}");
+                let score = psnr(&gray, &found);
+                assert!(score > floor, "grey, {context}: {score}");
+
+                for subsampling in SUBSAMPLINGS {
+                    let context = format!("{subsampling:?}, {context}");
+                    for interval in [0, 3] {
+                        let options = options
+                            .with_subsampling(subsampling)
+                            .with_restart_interval(interval);
+                        let file = encode(&image, &options);
+                        let (found_w, found_h, found) = decode_as(&file, ColorSpace::RGB);
+                        assert_eq!((found_w, found_h), (width, height), "{context}");
+                        let score = psnr(&image.pixels, &found);
+                        assert!(score > floor, "{context}: {score}");
+                        // Alpha changes nothing.
+                        assert!(file == encode_rgba8(&rgba, w, h, &options).unwrap());
+                    }
+
+                    let own = planes(subsampling, width, height);
+                    let input = own
+                        .each_ref()
+                        .map(|(samples, width, _)| InputPlane::new(samples, width + 3));
+                    let input = InputPlanes::new(subsampling, input);
+                    let file = encode_ycbcr8_planes(&input, w, h, &options).unwrap();
+                    let (found_w, found_h, found) = decode_as(&file, ColorSpace::YCbCr);
+                    assert_eq!((found_w, found_h), (width, height), "{context}");
+                    let expected: Vec<u8> = own[0]
+                        .0
+                        .chunks(width + 3)
+                        .flat_map(|row| &row[..width])
+                        .copied()
+                        .collect();
+                    let luma: Vec<u8> = found.iter().step_by(3).copied().collect();
+                    let score = psnr(&expected, &luma);
+                    assert!(score > floor, "planes, {context}: {score}");
+                    if subsampling == Subsampling::S444 {
+                        for plane in [1, 2] {
+                            let expected: Vec<u8> = own[plane]
+                                .0
+                                .chunks(width + 3)
+                                .flat_map(|row| &row[..width])
+                                .copied()
+                                .collect();
+                            let samples = found.iter().skip(plane).step_by(3);
+                            let samples: Vec<u8> = samples.copied().collect();
+                            let score = psnr(&expected, &samples);
+                            assert!(score > floor, "plane {plane}, {context}: {score}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rows_give_the_same_file_however_they_come() {
+    for image in [smooth(65, 65), noise(33, 40), text(100, 31)] {
+        let (width, height) = (image.width as u32, image.height as u32);
+        for (mode, options) in modes(80) {
+            for subsampling in SUBSAMPLINGS {
+                let options = options.with_subsampling(subsampling);
+                let whole = encode(&image, &options);
+                for group in [1, 7, 16, 100] {
+                    let mut encoder = RowEncoder::rgb8(width, height, &options).unwrap();
+                    encoder.push_rows(&[]).unwrap();
+                    for rows in image.pixels.chunks(group * image.width * 3) {
+                        encoder.push_rows(rows).unwrap();
+                    }
+                    let file = encoder.finish().unwrap();
+                    assert!(file == whole, "{mode}, {subsampling:?}, by {group}");
+                }
+                assert!(whole == encode(&image, &options.with_threads(2)), "{mode}");
+            }
+            let gray: Vec<u8> = image.pixels.iter().step_by(3).copied().collect();
+            let mut encoder = RowEncoder::gray8(width, height, &options).unwrap();
+            for rows in gray.chunks(3 * image.width) {
+                encoder.push_rows(rows).unwrap();
+            }
+            let whole = encode_gray8(&gray, width, height, &options.with_threads(2)).unwrap();
+            assert!(encoder.finish().unwrap() == whole, "{mode}");
+        }
+    }
+}
+
+#[test]
+fn metadata_comes_back() {
+    let icc: Vec<u8> = (0..200_000_u32).map(|at| (at * 7 / 3) as u8).collect();
+    let exif = b"MM\0*\0\0\0\x08\0\0\0\0\0\0";
+    let prefixed = [b"Exif\0\0", &exif[..]].concat();
+    let xmp = b"<x:xmpmeta xmlns:x='adobe:ns:meta/'/>";
+    let image = smooth(20, 20);
+    for (_, options) in modes(80) {
+        for exif_as_given in [&exif[..], &prefixed] {
+            let options = options
+                .with_icc_profile(&icc)
+                .with_exif(exif_as_given)
+                .with_xmp(xmp);
+            let file = encode(&image, &options);
+            let mut decoder = JpegDecoder::new(ZCursor::new(&file));
+            decoder.decode().unwrap();
+            assert!(decoder.icc_profile().as_deref() == Some(&icc[..]));
+            assert_eq!(decoder.exif().map(Vec::as_slice), Some(&exif[..]));
+            assert_eq!(decoder.xmp().map(Vec::as_slice), Some(&xmp[..]));
+        }
+    }
+
+    let empty = EncodeOptions::new(80)
+        .with_icc_profile(&[])
+        .with_exif(&[])
+        .with_xmp(&[]);
+    assert!(encode(&image, &empty) == encode(&image, &EncodeOptions::new(80)));
+}
+
+#[test]
+fn metadata_that_is_too_long_is_refused() {
+    let image = smooth(8, 8);
+    let options = EncodeOptions::new(80);
+    let data = vec![1; 65_519 * 255 + 1];
+    let error = |options: &EncodeOptions<'_>| encode_rgb8(&image.pixels, 8, 8, options).err();
+    for (metadata, limit) in [
+        (Metadata::Exif, 65_527),
+        (Metadata::Xmp, 65_504),
+        (Metadata::IccProfile, 65_519 * 255),
+    ] {
+        let with = |length| match metadata {
+            Metadata::Exif => options.with_exif(&data[..length]),
+            Metadata::Xmp => options.with_xmp(&data[..length]),
+            _ => options.with_icc_profile(&data[..length]),
+        };
+        assert_eq!(error(&with(limit)), None);
+        let actual = limit + 1;
+        assert_eq!(
+            error(&with(actual)),
+            Some(EncodeError::MetadataLength {
+                metadata,
+                limit,
+                actual
+            })
+        );
+    }
+}
+
+/// Over the whole set, and for each picture that has not been a JPEG file
+/// before. One that has been is nearest at the quality it was made with.
+#[test]
+fn more_quality_is_never_worse() {
+    let images = pictures();
+    for trellis in [true, false] {
+        let mut before = vec![0.0; images.len() + 1];
+        for quality in [10, 25, 40, 55, 70, 85, 95, 100] {
+            let options = EncodeOptions::new(quality)
+                .with_subsampling(Subsampling::S444)
+                .with_trellis(trellis);
+            let (mut all, mut all_found) = (Vec::new(), Vec::new());
+            let mut scores = Vec::new();
+            for image in &images {
+                let (_, _, found) = decode_as(&encode(image, &options), ColorSpace::RGB);
+                scores.push(psnr(&image.pixels, &found));
+                all.extend_from_slice(&image.pixels);
+                all_found.extend(found);
+            }
+            scores.push(psnr(&all, &all_found));
+            for (at, (score, before)) in scores.iter().zip(&before).enumerate() {
+                let name = images.get(at).map_or("all", |image| &image.name);
+                assert!(
+                    score >= before || name.ends_with(".jpg"),
+                    "{name}, trellis {trellis}, quality {quality}: {score} after {before}"
+                );
+            }
+            before = scores;
+        }
+    }
+}
+
+/// The trellis goes by code lengths it expects, not by those the file gets in
+/// the end, so a file of a few hundred bytes may be a byte or two larger.
+#[test]
+fn each_way_to_save_bytes_saves_them() {
+    let mut totals = [0; 2];
+    for image in pictures() {
+        for quality in [30, 60, 75, 85, 95] {
+            for subsampling in SUBSAMPLINGS {
+                let options = EncodeOptions::new(quality).with_subsampling(subsampling);
+                let size = |options: EncodeOptions<'_>| encode(&image, &options).len();
+                let context = format!("{}, {subsampling:?}, quality {quality}", image.name);
+                for (mode, options) in [
+                    ("search", options),
+                    ("progressive", options.with_scan_search(false)),
+                    ("baseline", options.with_progressive(false)),
+                ] {
+                    let (with, without) = (size(options), size(options.with_trellis(false)));
+                    assert!(
+                        with <= without + without / 200,
+                        "{context}, {mode}: {with} with trellis, {without} without"
+                    );
+                    totals[0] += with;
+                    totals[1] += without;
+                }
+                let baseline = options.with_progressive(false);
+                let direct = baseline.with_optimized_huffman(false);
+                assert!(size(baseline) <= size(direct), "{context}");
+                assert!(
+                    size(options) <= size(options.with_scan_search(false)),
+                    "{context}"
+                );
+            }
+        }
+    }
+    println!("{} bytes with trellis, {} without", totals[0], totals[1]);
+    assert!(totals[0] < totals[1] * 97 / 100);
+}
+
+/// The scans hold the same coefficients however they are divided.
+#[test]
+fn scans_do_not_change_the_picture() {
+    for image in pictures() {
+        for subsampling in SUBSAMPLINGS {
+            let options = EncodeOptions::new(85)
+                .with_subsampling(subsampling)
+                .with_trellis(false);
+            let decoded = |options: EncodeOptions<'_>| {
+                decode_as(&encode(&image, &options), ColorSpace::YCbCr).2
+            };
+            let expected = decoded(
+                options
+                    .with_progressive(false)
+                    .with_optimized_huffman(false),
+            );
+            for options in [
+                options,
+                options.with_restart_interval(5),
+                options.with_scan_search(false),
+                options.with_scan_search(false).with_restart_interval(1),
+                options.with_progressive(false),
+            ] {
+                assert!(expected == decoded(options), "{}", image.name);
+            }
+        }
+    }
+}
+
+#[test]
+fn quality_decides_the_subsampling() {
+    let image = smooth(32, 32);
+    for (quality, subsampling) in [
+        (79, Subsampling::S420),
+        (80, Subsampling::S422),
+        (89, Subsampling::S422),
+        (90, Subsampling::S444),
+    ] {
+        let options = EncodeOptions::new(quality);
+        assert!(encode(&image, &options) == encode(&image, &options.with_subsampling(subsampling)));
+    }
+}
+
+#[test]
+fn annex_k_tables_are_written() {
+    let options = EncodeOptions::new(50).with_quant_tables(QuantTables::AnnexK);
+    let file = encode(&smooth(16, 16), &options);
+    // Both tables in one segment after the JFIF one.
+    assert_eq!(file[20..28], [0xFF, 0xDB, 0, 132, 0, 16, 11, 12]);
+    assert_eq!(file[24 + 65..24 + 69], [1, 17, 18, 18]);
+}
+
+#[test]
+fn wrong_input_is_an_error() {
+    let options = EncodeOptions::new(80);
+    for (width, height) in [
+        (0, 1),
+        (1, 0),
+        (65_536, 1),
+        (1, 65_536),
+        (u32::MAX, u32::MAX),
+    ] {
+        let expected = Some(EncodeError::Dimensions { width, height });
+        assert_eq!(encode_rgb8(&[], width, height, &options).err(), expected);
+        assert_eq!(RowEncoder::gray8(width, height, &options).err(), expected);
+    }
+    for quality in [0, 101] {
+        let found = encode_gray8(&[0], 1, 1, &EncodeOptions::new(quality)).err();
+        assert_eq!(found, Some(EncodeError::Quality(quality)));
+    }
+    assert_eq!(
+        encode_rgba8(&[0; 15], 2, 2, &options).err(),
+        Some(EncodeError::BufferLength {
+            expected: 16,
+            actual: 15
+        })
+    );
+
+    let mut encoder = RowEncoder::rgb8(2, 3, &options).unwrap();
+    assert_eq!(
+        encoder.push_rows(&[0; 7]),
+        Err(EncodeError::RowLength {
+            expected: 6,
+            actual: 7
+        })
+    );
+    encoder.push_rows(&[0; 12]).unwrap();
+    let too_many = EncodeError::RowCount {
+        expected: 3,
+        actual: 4,
+    };
+    assert_eq!(encoder.push_rows(&[0; 12]), Err(too_many));
+    assert_eq!(
+        encoder.finish().err(),
+        Some(EncodeError::RowCount {
+            expected: 3,
+            actual: 2
+        })
+    );
+
+    let samples = [0; 16];
+    let plane = |length, stride| InputPlane::new(&samples[..length], stride);
+    let encode = |planes| {
+        let planes = InputPlanes::new(Subsampling::S420, planes);
+        encode_ycbcr8_planes(&planes, 3, 3, &options).err()
+    };
+    let chroma = plane(4, 2);
+    assert_eq!(encode([plane(9, 3), chroma, chroma]), None);
+    assert_eq!(encode([plane(11, 4), chroma, chroma]), None);
+    assert_eq!(
+        encode([plane(9, 3), plane(4, 1), chroma]),
+        Some(EncodeError::PlaneStride {
+            plane: 1,
+            width: 2,
+            stride: 1
+        })
+    );
+    assert_eq!(
+        encode([plane(9, 3), chroma, plane(3, 2)]),
+        Some(EncodeError::PlaneLength {
+            plane: 2,
+            expected: 4,
+            actual: 3
+        })
+    );
+}
+
+#[test]
+fn memory_does_not_grow_with_the_height_when_written_at_once() {
+    let direct = EncodeOptions::new(80)
+        .with_progressive(false)
+        .with_optimized_huffman(false);
+    assert_eq!(
+        direct.memory_estimate(1600, 160),
+        direct.memory_estimate(1600, 16_000)
+    );
+    for (subsampling, bytes) in [
+        (Subsampling::S444, 6),
+        (Subsampling::S422, 4),
+        (Subsampling::S420, 3),
+    ] {
+        let options = EncodeOptions::new(80).with_subsampling(subsampling);
+        let estimate = options.memory_estimate(1600, 16_000);
+        let kept = 1600 * 16_000 * bytes;
+        assert!((kept..kept + kept / 50).contains(&estimate), "{estimate}");
+    }
+}

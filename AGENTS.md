@@ -4,7 +4,7 @@ These rules apply to every automated agent and every human contributor.
 
 ## What this repository is
 
-`jpeg-turbo` decodes JPEG still pictures. It is a fork of `zune-jpeg`, from
+`jpeg-turbo` decodes and encodes JPEG still pictures. It is a fork of `zune-jpeg`, from
 [zune-image](https://github.com/etemesi254/zune-image) by Caleb Etemesi and
 contributors, `MIT OR Apache-2.0 OR Zlib`:
 
@@ -18,8 +18,8 @@ and the code diverges for good. The history is kept, so `git log --follow` and
 `git blame` still name the original authors.
 
 The project is not related to
-[libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo), and has no
-code from it.
+[libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo), but parts
+of the encoder are ported from it and from mozjpeg.
 
 ## Layout
 
@@ -30,6 +30,8 @@ code from it.
   the rows.
 - `src/idct/`, `src/color_convert/` and `src/upsampler/` hold the portable code
   and the vector kernels.
+- `src/encode.rs` is the public side of the encoder, and `src/encode/` the rest.
+  `picture.rs` there takes rows to a file.
 - `fuzz/` is the fuzz target, and `tools/same-pixels/` compares two versions of
   the decoder. Each is a workspace of its own.
 - `xtask/` holds the repository tasks. `docs/` holds written summaries.
@@ -59,8 +61,15 @@ so is what is written here.
   commercially licensed JPEG implementation, and none is opened as a reference
   while writing code here. A change that cannot show where its code came from
   is not merged.
-- **Another source is a decision about the licence.** Code from
-  libjpeg-turbo or libjpeg is under other terms than this crate. It is not
+- **Ported encoder code.** In `src/encode/`, `deringing.rs`, `entropy.rs`,
+  `fdct.rs`, `huffman.rs`, `quant.rs`, `samples.rs`, `scans.rs` and
+  `trellis.rs` are ported from libjpeg-turbo at `a09e1684e478` or mozjpeg at
+  `08265790774c`, under the IJG licence in `README.ijg`. Each names the files
+  it comes from, keeps their copyright lines, and lists what was changed. Code
+  written here for other purposes does not go into them, and theirs does not
+  leave them. Do not edit `README.ijg`.
+- **Another source is a decision about the licence.** Other code
+  from libjpeg-turbo, mozjpeg or libjpeg is under other terms than this crate. It is not
   added without the maintainer's decision, a licence file and a header that
   names the file and the commit.
 - New dependencies must be MIT, Apache-2.0, BSD, ISC, Zlib or Unicode
@@ -74,6 +83,10 @@ so is what is written here.
   and says what it alters.
 - `decode_rows` hands out the bytes `decode_into` writes, for every image,
   colour space and option.
+- `RowEncoder` gives the file the one-shot functions give, for any grouping of
+  the rows and any number of threads.
+- The encoder's choices do not depend on the processor: no fused multiply-add
+  and no `libm` function decides a level.
 - The portable Rust path is complete on its own. Vector code is selected at
   run time and checked against the portable path on the same inputs.
 - The published crate links no C.
