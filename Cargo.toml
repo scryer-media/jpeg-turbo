@@ -41,7 +41,18 @@ type_complexity = "allow"
 
 # No debug information: it made a build folder several times larger, and a
 # backtrace names its functions without it.
+# No debug information and no incremental cache: both are most of what a
+# build folder holds, and this crate rebuilds in seconds without them.
 [profile.dev]
+debug = false
+strip = "debuginfo"
+incremental = false
+
+[profile.release]
+debug = false
+strip = "debuginfo"
+
+[profile.bench]
 debug = false
 strip = "debuginfo"
 

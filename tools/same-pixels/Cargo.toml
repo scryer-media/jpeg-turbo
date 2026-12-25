@@ -17,6 +17,13 @@ zune-jpeg = { path = "reference/zune-jpeg" }
 # A workspace of its own, because the reference is only there when wanted.
 [workspace]
 
+[profile.dev]
+debug = false
+strip = "debuginfo"
+incremental = false
+
 [profile.release]
+debug = false
+strip = "debuginfo"
 debug-assertions = true
 overflow-checks = true
