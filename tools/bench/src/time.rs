@@ -1,11 +1,9 @@
 //! Time and memory of encoding.
 
 use std::{
-    env,
     fmt::Write as _,
     fs,
     path::{Path, PathBuf},
-    process,
     time::Instant,
 };
 
@@ -15,6 +13,7 @@ use crate::{
     Arguments,
     encode::ppm,
     encoders::{self, Encoder, Source},
+    scratch::Scratch,
 };
 
 const ROUNDS: usize = 9;
@@ -93,10 +92,9 @@ pub fn run(arguments: &Arguments) -> Result<(), String> {
             name == YARDSTICK || arguments.only.iter().any(|part| name.contains(&**part))
         });
     }
-    let folder = env::temp_dir().join(format!("jpeg-turbo-bench-{}", process::id()));
-    fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-    let result = measure(arguments, &encoders, rounds, quality, &folder);
-    let _ = fs::remove_dir_all(&folder);
+    let folder = Scratch::new()?;
+    let result = measure(arguments, &encoders, rounds, quality, folder.path());
+    drop(folder);
     let (all, tsv) = result?;
     arguments.write_tsv(&tsv)?;
 

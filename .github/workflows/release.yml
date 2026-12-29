@@ -6,12 +6,14 @@ name: release
 # - Push the tag, as `cargo xtask release` does. The run checks the release,
 #   publishes the crate to crates.io through trusted publishing and creates the
 #   GitHub release.
-# - Run from the Actions tab (workflow_dispatch) on main with the version.
-#   dry_run (the default) stops after the checks and needs no tag. Without it,
-#   the run picks up a release that stopped after its tag was pushed.
+# - Run from the Actions tab (workflow_dispatch) on main. It takes the version
+#   Cargo.toml has; none is typed. dry_run (the default) stops after the
+#   checks and needs no tag. Without it, the run picks up a release that
+#   stopped after its tag was pushed.
 #
-# crates.io's trusted publisher is registered to this file's name and the
-# crates-io environment, so both ways have to stay in this one workflow.
+# The publish job runs in the crates-io environment and waits there for its
+# reviewer. crates.io's trusted publisher is registered to this file's name
+# and that environment, so both ways have to stay in this one workflow.
 
 on:
   push:
@@ -19,10 +21,6 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
-      version:
-        description: "Version to release, exactly as in Cargo.toml (e.g. 0.1.0)"
-        required: true
-        type: string
       dry_run:
         description: "Run the checks only; publish nothing"
         required: true
@@ -58,32 +56,46 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - name: The version being released
+      # The version is the one Cargo.toml has. Nobody types it.
+      - name: The version being released is the manifest's
         id: version
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
-            version="$INPUT_VERSION"
-            if [ "$GITHUB_REF" != refs/heads/main ]; then
-              echo "::error::a release is dispatched from main, not $GITHUB_REF"
-              exit 1
-            fi
-          else
-            version="${GITHUB_REF_NAME#v}"
-          fi
+          version="$(cargo pkgid -p "$CRATE" | sed 's/.*[#@]//')"
           if ! echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
             echo "::error::'$version' is not a version"
             exit 1
           fi
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            if [ "$GITHUB_REF" != refs/heads/main ]; then
+              echo "::error::a release is dispatched from main, not $GITHUB_REF"
+              exit 1
+            fi
+          elif [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::the manifest has $version, which is not what $GITHUB_REF_NAME names"
+            exit 1
+          fi
+          echo "releasing $version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      - name: The manifest has this version
+      # The version already on crates.io is a rerun after a later step failed,
+      # and the publish job takes it as done. One below the newest release is
+      # a manifest that was not bumped.
+      - name: Not below the newest version on crates.io
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          manifest="$(cargo pkgid -p "$CRATE" | sed 's/.*[#@]//')"
-          echo "manifest $manifest, releasing $VERSION"
-          test "$manifest" = "$VERSION"
+          set -euo pipefail
+          code="$(curl -s -o "$RUNNER_TEMP/crate.json" -w '%{http_code}' -A "$CRATE release workflow" "https://crates.io/api/v1/crates/$CRATE")"
+          if [ "$code" = 404 ]; then
+            echo "$CRATE is not on crates.io yet"
+            exit 0
+          fi
+          test "$code" = 200
+          newest="$(jq -r '.crate.max_version' "$RUNNER_TEMP/crate.json")"
+          echo "newest on crates.io $newest, releasing $VERSION"
+          if [ "$(printf '%s\n%s\n' "$newest" "$VERSION" | sort -V | tail -n1)" != "$VERSION" ]; then
+            echo "::error::$VERSION is below $newest, the newest version on crates.io; bump Cargo.toml"
+            exit 1
+          fi
       - name: The changelog has a section for this version
         env:
           VERSION: ${{ steps.version.outputs.version }}

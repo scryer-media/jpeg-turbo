@@ -166,7 +166,9 @@ jobs:
       - run: cargo run --locked --quiet -p xtask -- ci msrv
 
   # Every platform with its own vector code. The pixels are compared with the
-  # same recorded values everywhere.
+  # same recorded values everywhere. An Intel Mac waits longest for a runner
+  # and runs the x86-64 code Linux and Windows run, so a pull request does
+  # without it; main and a run started by hand have it.
   test:
     name: test (${{ matrix.os }})
     needs: changes
@@ -174,7 +176,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025]
+        os: >-
+          ${{ fromJSON(github.event_name == 'pull_request'
+          && '["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15", "windows-2025"]'
+          || '["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15", "macos-15-intel", "windows-2025"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -189,15 +194,22 @@ jobs:
           tool: cargo-nextest@0.9.143
       - run: cargo run --locked --quiet -p xtask -- ci test
 
-  # The same tests with the crate held to each CPU level in turn.
+  # The same tests with the crate held to one CPU level, each level in a job
+  # of its own.
   test-levels:
-    name: test-levels (${{ matrix.os }})
+    name: test-levels (${{ matrix.level }}, ${{ matrix.os }})
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        include:
+          - { os: ubuntu-24.04, level: portable }
+          - { os: ubuntu-24.04, level: sse2 }
+          - { os: ubuntu-24.04, level: sse4.1 }
+          - { os: ubuntu-24.04, level: avx2 }
+          - { os: ubuntu-24.04-arm, level: portable }
+          - { os: ubuntu-24.04-arm, level: neon }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -210,7 +222,7 @@ jobs:
       - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
         with:
           tool: cargo-nextest@0.9.143
-      - run: cargo run --locked --quiet -p xtask -- ci test-levels
+      - run: cargo run --locked --quiet -p xtask -- ci test-level-${{ matrix.level }}
 
   # Builds the fuzz target, with its sanitizer, and does not run it.
   fuzz-build:
@@ -308,11 +320,12 @@ jobs:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
       - run: cargo run --locked --quiet -p xtask -- ci android
 
+  # Nothing is linked, so no Apple SDK is needed and no Mac.
   ios:
     name: ios
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

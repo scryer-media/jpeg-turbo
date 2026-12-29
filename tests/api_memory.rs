@@ -628,3 +628,147 @@ fn metadata_over_the_limit_is_not_copied() {
     // The list of where the parts are.
     assert!(taken < 16 << 10, "{taken}");
 }
+
+/// Segments with tables of one code each for these slots.
+fn one_code_tables(slots: &[u8]) -> (u8, Vec<u8>) {
+    let tables = slots.iter().flat_map(|&slot| {
+        let mut table = vec![slot, 1];
+        table.resize(18, 0);
+        table
+    });
+    (0xC4, tables.collect())
+}
+
+/// The least that any output is estimated to take.
+fn least_estimate(file: &[u8]) -> u64 {
+    let still = read(file, u64::MAX).unwrap();
+    let estimates = OUTPUTS.map(|output| still.memory_estimate(output).unwrap());
+    estimates.into_iter().min().unwrap()
+}
+
+/// Reads `file` under this limit, and gives the most bytes that took.
+fn measure_read(file: &[u8], max_memory: u64) -> (Result<Still<'_>, DecodeError>, u64) {
+    let limits = DecodeLimits::default().with_max_memory(max_memory);
+    let before = USED.load(SeqCst);
+    MOST.store(before, SeqCst);
+    let result = read(file, limits);
+    (result, (MOST.load(SeqCst) - before) as u64)
+}
+
+/// `read` builds the tables of the first scan, so that its limit on memory is
+/// held against them before.
+#[test]
+fn tables_over_the_limit_are_not_built() {
+    let _alone = alone();
+    let tables = one_code_tables(&[0x10, 0x11, 0x12, 0x13]);
+    for scans in [Scans::One, Scans::Progressive(1)] {
+        let file = with_segments(&picture(8, 8, GRAY, scans), std::slice::from_ref(&tables));
+        let least = least_estimate(&file);
+        for max_memory in (0..least).step_by(1024) {
+            let (result, taken) = measure_read(&file, max_memory);
+            assert!(
+                matches!(result, Err(DecodeError::TooMuchMemory { .. })),
+                "{scans:?}, {max_memory}"
+            );
+            // The walk through the file takes a little of its own.
+            assert!(
+                taken <= max_memory.max(1024),
+                "{scans:?}, {max_memory}: took {taken}"
+            );
+        }
+        let (result, taken) = measure_read(&file, least);
+        result.unwrap();
+        assert!(taken <= least, "{scans:?}: took {taken} of {least}");
+    }
+}
+
+/// Tables ahead of the frame header are there before it is known what kind of
+/// scans they are for.
+#[test]
+fn tables_ahead_of_the_frame_take_no_more_than_estimated() {
+    let _alone = alone();
+    let tables = one_code_tables(&[0x10, 0x11, 0x12, 0x13]);
+    for scans in [Scans::One, Scans::Progressive(1)] {
+        for times in 1..=3 {
+            let file = with_segments(&picture(1, 1, GRAY, scans), &vec![tables.clone(); times]);
+            let least = least_estimate(&file);
+            let (result, taken) = measure_read(&file, least);
+            result.unwrap();
+            assert!(taken <= least, "{scans:?}: took {taken} of {least}");
+            for output in OUTPUTS {
+                let still = read(&file, u64::MAX).unwrap();
+                let estimate = still.memory_estimate(output).unwrap();
+                let (result, taken) = measure(&still, output);
+                result.unwrap();
+                assert!(
+                    taken <= estimate,
+                    "{scans:?}, {output:?}: took {taken}, estimated {estimate}"
+                );
+            }
+        }
+    }
+}
+
+/// Every thread that converts rows through RGB has a row of it.
+#[test]
+fn threads_that_convert_through_rgb_take_no_more_than_estimated() {
+    let _alone = alone();
+    let width = 65_535;
+    let file = picture(width, 64, I444, Scans::Progressive(1));
+    let file = with_segments(&file, &[adobe(0)]);
+    let still = read(&file, u64::MAX).unwrap();
+    assert_eq!(still.color(), Color::Rgb);
+    let of_threads = |output| {
+        let estimate = |threads| {
+            let still = still.clone().with_threads(threads);
+            still.memory_estimate(output).unwrap()
+        };
+        estimate(4) - estimate(1)
+    };
+    // RGB is written as it is, and grey is made from a row of it.
+    assert_eq!(
+        of_threads(DecodeOutput::WriteGray8) - of_threads(DecodeOutput::WriteRgb8),
+        4 * 3 * width as u64
+    );
+    for threads in [2, 4] {
+        let still = still.clone().with_threads(threads);
+        for output in OUTPUTS {
+            let estimate = still.memory_estimate(output).unwrap();
+            let (result, taken) = measure(&still, output);
+            assert_eq!(result, Ok(()), "{output:?}, {threads} threads");
+            assert!(
+                taken <= estimate,
+                "{output:?}, {threads} threads: took {taken}, estimated {estimate}"
+            );
+        }
+    }
+}
+
+/// So has a decode at a reduced size, which a wide and low picture shows.
+#[test]
+fn reduced_sizes_through_rgb_take_no_more_than_estimated() {
+    let _alone = alone();
+    let four = &[0x11; 4];
+    for (factors, transform) in [(I444, 0), (four, 0), (four, 2)] {
+        for scans in [Scans::One, Scans::Progressive(1)] {
+            let file = picture(65_535, 8, factors, scans);
+            let file = with_segments(&file, &[adobe(transform)]);
+            for (scale, output) in SCALES
+                .into_iter()
+                .flat_map(|scale| OUTPUTS.map(|output| (scale, output)))
+            {
+                let still = read(&file, u64::MAX).unwrap().with_scale(scale);
+                let name = format!("{:?}, {scans:?}, {scale:?}, {output:?}", still.color());
+                let estimate = still.memory_estimate(output).unwrap();
+                let limits = DecodeLimits::default().with_max_memory(estimate);
+                let still = read(&file, limits).unwrap().with_scale(scale);
+                let (result, taken) = measure(&still, output);
+                assert_eq!(result, Ok(()), "{name}");
+                assert!(
+                    taken <= estimate,
+                    "{name}: took {taken}, estimated {estimate}"
+                );
+            }
+        }
+    }
+}

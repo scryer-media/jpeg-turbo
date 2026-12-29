@@ -257,6 +257,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 component.progressive_dc_seen = false;
             }
         }
+        self.check_scan_count()?;
         let reinitialize = self.progressive_completed_scans == 0;
         if self.bands_fit(output, mcu_width, mcu_height) {
             self.begin_bands(block, mcu_width, mcu_height)?;
@@ -290,13 +291,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         )? {
             return self.finish_progressive_decoding(block, output);
         }
-        if self.progressive_completed_scans > self.options.jpeg_get_max_scans() {
-            return Err(DecodeErrors::Format(format!(
-                "Too many scans, exceeded limit of {}",
-                self.options.jpeg_get_max_scans()
-            )));
-        }
-
         let mut marker = match get_marker(&mut self.stream, &mut stream) {
             Ok(marker) => marker,
             Err(e) => {
@@ -322,6 +316,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                             preserve_progressive_scans,
                         );
                     }
+                    self.check_scan_count()?;
                     self.reassemble_extended_xmp();
 
                     stream.update_progressive_params(
@@ -338,13 +333,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         preserve_progressive_scans,
                     )? {
                         break 'eoi;
-                    }
-
-                    if self.progressive_completed_scans > self.options.jpeg_get_max_scans() {
-                        return Err(DecodeErrors::Format(format!(
-                            "Too many scans, exceeded limit of {}",
-                            self.options.jpeg_get_max_scans()
-                        )));
                     }
 
                     match get_marker(&mut self.stream, &mut stream) {
@@ -400,6 +388,19 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         }
         self.begin_band_output(block)?;
         self.finish_progressive_decoding(block, output)
+    }
+
+    /// Refuses the next scan, before any of it is decoded, when there were as
+    /// many as the options allow. Every scan before it was completed, and one
+    /// that is taken up again is not counted yet.
+    fn check_scan_count(&self) -> Result<(), DecodeErrors> {
+        let most = self.options.jpeg_get_max_scans();
+        if self.progressive_completed_scans >= most {
+            return Err(DecodeErrors::Format(format!(
+                "Too many scans, exceeded limit of {most}"
+            )));
+        }
+        Ok(())
     }
 
     fn decode_progressive_scan(

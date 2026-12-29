@@ -7,6 +7,7 @@ mod encode;
 mod encoders;
 mod memory;
 mod quality;
+mod scratch;
 mod time;
 
 use std::{

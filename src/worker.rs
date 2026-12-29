@@ -150,14 +150,7 @@ pub(crate) fn color_convert(
             convert_luma_to_rgba(unprocessed, width, padded_width, output);
         }
 
-        (
-            ColorSpace::Luma | ColorSpace::RGB | ColorSpace::CMYK | ColorSpace::YCCK,
-            ColorSpace::Luma
-            | ColorSpace::RGB
-            | ColorSpace::RGBA
-            | ColorSpace::BGR
-            | ColorSpace::BGRA,
-        ) => {
+        (input, output_cs) if goes_through_rgb(input, output_cs) => {
             convert_through_rgb(
                 unprocessed,
                 input_colorspace,
@@ -176,6 +169,22 @@ pub(crate) fn color_convert(
         }
     }
     Ok(())
+}
+
+/// Whether [`color_convert`] has no loop for this conversion and makes the row
+/// in RGB first, in a buffer that it allocates.
+pub(crate) const fn goes_through_rgb(input: ColorSpace, output: ColorSpace) -> bool {
+    matches!(
+        (input, output),
+        (
+            ColorSpace::RGB,
+            ColorSpace::Luma | ColorSpace::RGBA | ColorSpace::BGR | ColorSpace::BGRA
+        ) | (ColorSpace::Luma, ColorSpace::BGR | ColorSpace::BGRA)
+            | (
+                ColorSpace::CMYK | ColorSpace::YCCK,
+                ColorSpace::Luma | ColorSpace::BGR | ColorSpace::BGRA
+            )
+    )
 }
 
 /// The conversions without a loop of their own: to RGB first, then to the

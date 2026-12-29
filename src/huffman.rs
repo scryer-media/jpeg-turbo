@@ -35,7 +35,8 @@ pub struct HuffmanTable {
 
     /// What the next `STEP_LOOKAHEAD` bits of AC coefficients hold. A
     /// progressive image does without: one table a scan is kept to decode it
-    /// in bands.
+    /// in bands. A table ahead of the frame header gets them once that says
+    /// that the image is baseline.
     pub(crate) steps: Option<Box<[Steps; 1 << STEP_LOOKAHEAD]>>,
 
     /// A table which can be used to decode small AC coefficients and
@@ -277,6 +278,16 @@ impl HuffmanTable {
         HuffmanTable::new(codes, buf, is_dc, is_progressive)
     }
 
+    /// Makes [`steps`](Self::steps), which baseline scans use for AC
+    /// coefficients.
+    pub(crate) fn make_steps(&mut self) {
+        let mut steps = Box::new([Steps::UNKNOWN; 1 << STEP_LOOKAHEAD]);
+        for (index, steps) in steps.iter_mut().enumerate() {
+            *steps = Steps::from_bits(index, self);
+        }
+        self.steps = Some(steps);
+    }
+
     /// The step that `bits` start with.
     #[inline(always)]
     pub(crate) fn step(&self, bits: u64) -> Step {
@@ -413,11 +424,7 @@ impl HuffmanTable {
             }
         }
         if !is_progressive && !is_dc {
-            let mut steps = Box::new([Steps::UNKNOWN; 1 << STEP_LOOKAHEAD]);
-            for (index, steps) in steps.iter_mut().enumerate() {
-                *steps = Steps::from_bits(index, self);
-            }
-            self.steps = Some(steps);
+            self.make_steps();
         }
         // build an ac table that does an equivalent of decode and receive_extend
         if !is_dc {

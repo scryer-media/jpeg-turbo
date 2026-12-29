@@ -246,7 +246,8 @@ pub(crate) fn scaled_bytes(
         Some(output) => shape
             .width
             .checked_mul(output.num_components())?
-            .checked_add(shape.padded_width().checked_mul(wide * size_of::<i16>())?)?,
+            .checked_add(shape.padded_width().checked_mul(wide * size_of::<i16>())?)?
+            .checked_add(frame.rgb_row(Some(output), shape.width)?)?,
         None => 0,
     };
     Some((samples, rows))

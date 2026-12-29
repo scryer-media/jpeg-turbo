@@ -43,9 +43,11 @@ which it requests for that job only.
      where it is; it is the record of the divergence from zune-jpeg, not a
      release note;
    - commit, signed, and push. Wait for `ci` to go green on that commit.
-2. Actions → `release` → Run workflow, branch `main`, the version, and
-   `dry_run` left on. The run needs no tag yet. It refuses a version that is
-   not the manifest's, a changelog without that heading, a commit that is not
+2. Actions → `release` → Run workflow, branch `main`, and `dry_run` left on.
+   The version is read from `Cargo.toml`; none is typed. The run needs no tag
+   yet. It refuses a version below the newest on crates.io, a tag that names
+   another version than the manifest's, a changelog without that heading, a
+   commit that is not
    on `main` or whose `ci-complete` is not green, a tag `v<version>` that is
    not signed or is at another commit, a public API change larger than the
    version bump (`cargo semver-checks`, from the second release on), and a
@@ -59,9 +61,10 @@ which it requests for that job only.
    (`--skip-tests` leaves them to CI) and a `cargo publish --dry-run`, creates
    the signed tag `v<version>` and pushes it.
 
-The workflow then makes the checks of step 2 again, now with the tag, publishes
-to crates.io and creates the GitHub release with the changelog section as its
-notes.
+The workflow then makes the checks of step 2 again, now with the tag. Its
+publish job waits for the reviewer of the `crates-io` environment to approve
+it, then publishes to crates.io, and the GitHub release is created with the
+changelog section as its notes.
 
 A run that fails can be repeated: a version already on crates.io and a release
 that already exists are taken as done. It can also be started again from the

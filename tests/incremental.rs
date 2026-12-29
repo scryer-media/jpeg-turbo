@@ -4460,6 +4460,46 @@ fn baseline_scan_limit_is_preserved_across_incremental_retry() {
 }
 
 #[test]
+fn progressive_scan_limit_counts_a_retried_scan_once() {
+    let data = include_bytes!("images/progressive_restart_420.jpg").as_slice();
+    let markers = list_jpeg_markers(data);
+    let scans = markers.iter().filter(|(_, code, _)| *code == 0xDA).count();
+    assert!(scans > 2);
+    let expected = decode_oneshot(data);
+
+    for max_scans in [scans, scans - 1] {
+        let options = DecoderOptions::default().jpeg_set_max_scans(max_scans);
+        let limit = Rc::new(Cell::new(sos_data_start(data, 0)));
+        let cursor = GrowableCursor::new(data, Rc::clone(&limit));
+        let mut decoder = JpegDecoder::new_with_options(cursor, options);
+        decoder.set_incremental_mode(true);
+        decoder.decode_headers().unwrap();
+        let mut output = vec![0; decoder.output_buffer_size().unwrap()];
+
+        // Each scan is started twice before the rest of it is there.
+        for scan in 0..max_scans {
+            for more in 1..=2 {
+                limit.set(sos_data_start(data, scan) + more);
+                let error = decoder.decode_into(&mut output).unwrap_err();
+                assert!(error.is_recoverable_eof(), "scan {scan}: {error:?}");
+            }
+        }
+        limit.set(data.len());
+        let result = decoder.decode_into(&mut output);
+        if max_scans == scans {
+            result.unwrap();
+            assert_eq!(output, expected);
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(&error, DecodeErrors::Format(message) if message.contains("Too many scans")),
+                "{error:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn baseline_huffman_restart_resume_uses_rst_checkpoint() {
     let data = include_bytes!("generated/cmyk_200x150.jpg");
     let expected = decode_oneshot(data);

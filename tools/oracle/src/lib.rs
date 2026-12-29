@@ -42,6 +42,20 @@ pub struct Picture {
     pub samples: Vec<u8>,
 }
 
+/// How many samples a picture of this size has, unless it has more than
+/// [`reference::MOST_PIXELS`]. What is made for a picture whose size a header gives
+/// is only as large as this says.
+pub fn samples_of(width: usize, height: usize, color: Color) -> Result<usize, String> {
+    width
+        .checked_mul(height)
+        .filter(|&pixels| pixels <= reference::MOST_PIXELS)
+        .and_then(|pixels| pixels.checked_mul(color.channels()))
+        .ok_or_else(|| {
+            let most = reference::MOST_PIXELS;
+            format!("{width}x{height} is over the limit of {most} pixels")
+        })
+}
+
 /// How two pictures of one size differ.
 #[derive(Clone, Debug, Default)]
 pub struct Difference {
@@ -94,4 +108,13 @@ pub fn compare(a: &Picture, b: &Picture) -> Option<Difference> {
         }
     }
     Some(difference)
+}
+
+#[test]
+fn a_picture_over_the_limit_has_no_samples() {
+    let most = reference::MOST_PIXELS;
+    assert_eq!(samples_of(most, 1, Color::Cmyk), Ok(most * 4));
+    for (width, height) in [(most + 1, 1), (65_535, 65_535), (usize::MAX, 2)] {
+        assert!(samples_of(width, height, Color::Grey).is_err());
+    }
 }

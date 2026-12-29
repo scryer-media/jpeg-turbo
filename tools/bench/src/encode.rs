@@ -2,11 +2,10 @@
 
 use std::{
     collections::BTreeMap,
-    env,
     fmt::Write as _,
     fs,
     path::Path,
-    process::{self, Command},
+    process::Command,
     sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -23,6 +22,7 @@ use crate::{
     Arguments,
     encoders::{self, Encoder, Source, YARDSTICK},
     quality,
+    scratch::Scratch,
 };
 
 const QUALITIES: [u32; 11] = [30, 40, 50, 60, 70, 75, 80, 85, 90, 93, 96];
@@ -66,14 +66,13 @@ pub fn run(arguments: &Arguments) -> Result<(), String> {
             jobs.extend(QUALITIES.map(|quality| (source, encoder, quality)));
         }
     }
-    let scratch = env::temp_dir().join(format!("jpeg-turbo-bench-{}", process::id()));
-    fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
+    let scratch = Scratch::new()?;
     let next = AtomicUsize::new(0);
     let points = Mutex::new(Vec::new());
     let threads = thread::available_parallelism().map_or(1, |n| n.get().min(6));
     thread::scope(|scope| {
         for thread in 0..threads {
-            let start = scratch.join(thread.to_string());
+            let start = scratch.path().join(thread.to_string());
             let (next, points, jobs) = (&next, &points, &jobs);
             let (pictures, encoders, library) = (&pictures, &encoders, &library);
             scope.spawn(move || {
@@ -102,7 +101,7 @@ pub fn run(arguments: &Arguments) -> Result<(), String> {
             });
         }
     });
-    let _ = fs::remove_dir_all(&scratch);
+    drop(scratch);
     let points = points.into_inner().unwrap();
     let mut points = points.into_iter().collect::<Result<Vec<_>, String>>()?;
     points.sort_by_key(|point| (point.source, point.encoder, point.quality));

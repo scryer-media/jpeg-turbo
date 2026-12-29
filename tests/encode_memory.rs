@@ -12,9 +12,9 @@ use std::{
 
 use jpeg_turbo::{
     Channel, CodedRows, DecodeError, DecodeLimits, Effort, EncodeError, EncodeInput, EncodeOptions,
-    InputPlane, Layout, MetadataKind, PlanarFormat, PlanarImage, PlaneRows, RowEncoder, RowWriter,
-    Scans, Still, encode_gray8, encode_gray8_into, encode_planes, encode_planes_into, encode_rgb8,
-    encode_rgb8_into, encode_rgba8, encode_rgba8_into, read,
+    InputPlane, Layout, MetadataKind, PlanarFormat, PlanarImage, PlaneRows, QuantTables,
+    RowEncoder, RowWriter, Scans, Still, encode_gray8, encode_gray8_into, encode_planes,
+    encode_planes_into, encode_rgb8, encode_rgb8_into, encode_rgba8, encode_rgba8_into, read,
 };
 
 /// The system's allocator, and how much of it is in use.
@@ -540,7 +540,12 @@ fn there_is_no_estimate_for_what_cannot_be_encoded() {
             Err(EncodeError::Dimensions { width, height })
         );
     }
-    assert!(options.memory_estimate(65_535, 65_535, input).is_ok());
+    let largest = options.memory_estimate(65_535, 65_535, input);
+    if cfg!(target_pointer_width = "32") {
+        assert_eq!(largest, Err(EncodeError::OutOfMemory));
+    } else {
+        assert!(largest.is_ok());
+    }
     assert_eq!(
         EncodeOptions::new(0).memory_estimate(1, 1, input),
         Err(EncodeError::Quality(0))
@@ -553,6 +558,101 @@ fn there_is_no_estimate_for_what_cannot_be_encoded() {
             ..
         })
     ));
+}
+
+/// Tables of nothing but 255. A block takes the fewest bytes with them, so that
+/// what is held besides counts for the most.
+fn coarse() -> EncodeOptions<'static> {
+    EncodeOptions::new(1)
+        .with_quant_tables(QuantTables::AnnexK)
+        .with_deringing(false)
+}
+
+/// Encodes noise and one flat colour in every way, with the estimate as the
+/// limit.
+fn check_at_the_limit((w, h): (u32, u32), input: EncodeInput, options: &EncodeOptions<'_>) {
+    let noise = noise(w, h);
+    let flat = vec![90; noise.len()];
+    for way in WAYS {
+        let limit = match way {
+            Way::Whole | Way::Rows => options.memory_estimate(w, h, input),
+            Way::WholeInto | Way::RowsInto => options.memory_estimate_into(w, h, input),
+        };
+        let options = options.with_max_memory(limit.unwrap());
+        for samples in [&noise, &flat] {
+            let (taken, estimate) = measure(samples, (w, h), input, &options, way);
+            assert!(
+                taken <= estimate,
+                "{w}x{h}, {input:?}, {options:?}, {way:?}: took {taken}, estimated {estimate}"
+            );
+        }
+    }
+}
+
+/// Where the trellis has the samples of rows kept, each row of units is a part of
+/// its own, and there are many of them in a tall picture.
+#[test]
+fn a_tall_picture_in_rows_takes_at_most_its_estimate() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let options = coarse()
+        .with_subsampling(Layout::I444)
+        .with_trellis(true)
+        .with_progressive(false)
+        .with_optimized_huffman(true);
+    // The largest, and one row of units more than a power of two.
+    for h in [65_535, 8 * 4096 + 1, 8 * 1024 + 1] {
+        for input in [EncodeInput::Rgb8, EncodeInput::Gray8] {
+            for options in [
+                options,
+                options.with_threads(8),
+                options.with_progressive(true),
+                options.with_subsampling(Layout::I420),
+            ] {
+                check_at_the_limit((1, h), input, &options);
+            }
+        }
+    }
+}
+
+/// One block more than a power of two in a row, where a list that doubles as it
+/// grows has the most room to spare.
+#[test]
+fn a_wide_picture_takes_at_most_its_estimate() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    for (size, input) in [
+        ((32_769, 1), EncodeInput::Gray8),
+        ((32_769, 17), EncodeInput::Gray8),
+        ((8_193, 17), EncodeInput::Rgb8),
+        ((16_385, 17), EncodeInput::Planes(Layout::I420)),
+    ] {
+        for layout in [Layout::I444, Layout::I420] {
+            let options = coarse().with_subsampling(layout);
+            for effort in EFFORTS {
+                check_at_the_limit(size, input, &options.with_effort(effort));
+            }
+            let direct = options.with_effort(Effort::Fastest);
+            check_at_the_limit(size, input, &direct.with_trellis(true));
+            check_at_the_limit(size, input, &direct.with_adaptive_quantization(true));
+        }
+    }
+}
+
+/// The blocks of the largest picture take more than 32 bits can count.
+#[cfg(target_pointer_width = "32")]
+#[test]
+fn the_largest_picture_is_refused_with_32_bits() {
+    let input = EncodeInput::Gray8;
+    let (w, h) = (65_535, 65_535);
+    let fast = coarse().with_effort(Effort::Fast);
+    let trellis = coarse().with_trellis(true).with_progressive(false);
+    for options in [fast, trellis] {
+        let refused = EncodeError::OutOfMemory;
+        assert_eq!(options.memory_estimate(w, h, input), Err(refused));
+        assert_eq!(options.memory_estimate_into(w, h, input), Err(refused));
+        let options = options.with_max_memory(1 << 30);
+        let writer = RowWriter::new(w, h, input, &options, io::sink());
+        assert_eq!(writer.err(), Some(refused));
+    }
 }
 
 fn format_of(still: &Still<'_>) -> PlanarFormat {
