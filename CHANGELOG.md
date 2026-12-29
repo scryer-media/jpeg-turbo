@@ -152,9 +152,13 @@ Testing and releasing:
   not for a pull request, and checks that the crate compiles for iOS on Linux.
 - `cargo xtask ci` has `test-level-<level>`, the tests at one CPU level, and
   CI runs each level in a job of its own.
-- A release started from the Actions tab takes its version from `Cargo.toml`;
-  none is typed. It is refused when that is below the newest version on
-  crates.io.
+- A release is one run of the `release` workflow, started from the Actions
+  tab on `main`. It takes its version from `Cargo.toml`, is refused when that
+  is below the newest version on crates.io, waits for the reviewer of the
+  `crates-io` environment, and creates the tag itself. A pushed tag starts
+  nothing.
+- `cargo xtask release` only checks, with `--dry-run`. It does not tag, push
+  or publish.
 
 ## 0.1.0
 
