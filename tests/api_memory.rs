@@ -542,9 +542,15 @@ fn rows_at_a_reduced_size_do_not_hold_the_picture() {
             [400, 4000].map(|height| {
                 let file = picture(3000, height, I420, Scans::One);
                 let still = read(&file, u64::MAX).unwrap().with_scale(scale);
-                let (result, taken) = measure(&still, output);
-                result.unwrap();
-                taken
+                // The numbers are compared exactly, and the thread that
+                // started this test may allocate while the first decode
+                // runs, which adds to what is counted. So the lower of two.
+                let taken = [(); 2].map(|()| {
+                    let (result, taken) = measure(&still, output);
+                    result.unwrap();
+                    taken
+                });
+                taken[0].min(taken[1])
             })
         });
         assert!(taken.iter().all(|[low, high]| low == high), "{taken:?}");
