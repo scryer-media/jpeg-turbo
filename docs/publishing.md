@@ -2,7 +2,9 @@
 
 A release is one run of `.github/workflows/release.yml`, started from the
 Actions tab on `main`. It releases the version `Cargo.toml` has; none is typed.
-Nothing is tagged, pushed or published from a releaser's machine.
+Nothing is tagged, pushed or published from a releaser's machine. Only the
+release owner can run it: the jobs are skipped for any other account, and for
+a rerun that another account starts.
 
 ## Setup
 
@@ -13,6 +15,8 @@ Nothing is tagged, pushed or published from a releaser's machine.
   from crates.io through OIDC.
 - **The `crates-io` environment** of the GitHub repository allows the branch
   `main` and has a required reviewer, who approves each publish.
+- **The repository variable `RELEASE_OWNER_ID`** holds the account id of the
+  release owner. Without it no job of the workflow runs.
 
 The release workflow needs `contents: write` to create the tag and the GitHub
 release, which it requests for that job only.

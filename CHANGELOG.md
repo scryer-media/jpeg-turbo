@@ -156,7 +156,7 @@ Testing and releasing:
   tab on `main`. It takes its version from `Cargo.toml`, is refused when that
   is below the newest version on crates.io, waits for the reviewer of the
   `crates-io` environment, and creates the tag itself. A pushed tag starts
-  nothing.
+  nothing. Only the release owner can run it.
 - `cargo xtask release` only checks, with `--dry-run`. It does not tag, push
   or publish.
 

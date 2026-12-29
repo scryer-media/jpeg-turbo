@@ -7,6 +7,9 @@ name: release
 # tag v<version> and the GitHub release. dry_run (the default) stops after the
 # checks.
 #
+# Only the release owner can run it: for anyone else, and for a rerun that
+# someone else starts, every job is skipped.
+#
 # The publish job runs in the crates-io environment and waits there for its
 # reviewer. crates.io's trusted publisher is registered to this file's name
 # and that environment.
@@ -21,7 +24,7 @@ on:
         default: true
 
 concurrency:
-  group: jpeg-turbo-release
+  group: jpeg-turbo-release-${{ github.actor_id }}-${{ github.triggering_actor }}
   cancel-in-progress: false
 
 permissions:
@@ -37,7 +40,9 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.repository == 'scryer-media/jpeg-turbo' &&
-      github.ref == 'refs/heads/main'
+      github.ref == 'refs/heads/main' &&
+      vars.RELEASE_OWNER_ID != '' && github.actor_id == vars.RELEASE_OWNER_ID &&
+      github.triggering_actor == github.actor
     name: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -157,6 +162,8 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       github.repository == 'scryer-media/jpeg-turbo' &&
       github.ref == 'refs/heads/main' &&
+      vars.RELEASE_OWNER_ID != '' && github.actor_id == vars.RELEASE_OWNER_ID &&
+      github.triggering_actor == github.actor &&
       !cancelled() && toJSON(inputs.dry_run) == 'false' &&
       needs.verify.result == 'success'
     runs-on: ubuntu-24.04
@@ -198,6 +205,8 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       github.repository == 'scryer-media/jpeg-turbo' &&
       github.ref == 'refs/heads/main' &&
+      vars.RELEASE_OWNER_ID != '' && github.actor_id == vars.RELEASE_OWNER_ID &&
+      github.triggering_actor == github.actor &&
       !cancelled() && toJSON(inputs.dry_run) == 'false' &&
       needs.publish.result == 'success'
     runs-on: ubuntu-24.04
