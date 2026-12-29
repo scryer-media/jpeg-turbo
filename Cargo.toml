@@ -1,6 +1,6 @@
 [package]
 name = "jpeg-turbo"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 # Some files are ported: from libjpeg-turbo and mozjpeg under the IJG licence,
 # from libjpeg-turbo under the zlib licence, and from jpegli under the 3-clause

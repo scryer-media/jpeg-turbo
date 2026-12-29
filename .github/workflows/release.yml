@@ -1,28 +1,19 @@
 name: release
 
-# Publishes the crate, for a signed tag v<version> on a commit of main that
-# passed ci.yml (see docs/publishing.md):
+# A release is one run of this workflow, started from the Actions tab on main
+# (see docs/publishing.md). It takes the version Cargo.toml has; none is typed.
+# The run refuses unless that commit already passed ci.yml on main, then
+# publishes the crate to crates.io through trusted publishing and creates the
+# tag v<version> and the GitHub release. dry_run (the default) stops after the
+# checks.
 #
-# - Push the tag, as `cargo xtask release` does. The run checks the release,
-#   publishes the crate to crates.io through trusted publishing and creates the
-#   GitHub release.
-# - Run from the Actions tab (workflow_dispatch) on main with the version.
-#   dry_run (the default) stops after the checks and needs no tag. Without it,
-#   the run picks up a release that stopped after its tag was pushed.
-#
-# crates.io's trusted publisher is registered to this file's name and the
-# crates-io environment, so both ways have to stay in this one workflow.
+# The publish job runs in the crates-io environment and waits there for its
+# reviewer. crates.io's trusted publisher is registered to this file's name
+# and that environment.
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
-      version:
-        description: "Version to release, exactly as in Cargo.toml (e.g. 0.1.0)"
-        required: true
-        type: string
       dry_run:
         description: "Run the checks only; publish nothing"
         required: true
@@ -30,7 +21,7 @@ on:
         default: true
 
 concurrency:
-  group: jpeg-turbo-release-${{ github.ref }}
+  group: jpeg-turbo-release
   cancel-in-progress: false
 
 permissions:
@@ -43,11 +34,16 @@ env:
 
 jobs:
   verify:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'scryer-media/jpeg-turbo' &&
+      github.ref == 'refs/heads/main'
     name: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: read
+      actions: read
       checks: read
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -58,32 +54,37 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - name: The version being released
+      # The version is the one Cargo.toml has. Nobody types it.
+      - name: The version being released is the manifest's
         id: version
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
-            version="$INPUT_VERSION"
-            if [ "$GITHUB_REF" != refs/heads/main ]; then
-              echo "::error::a release is dispatched from main, not $GITHUB_REF"
-              exit 1
-            fi
-          else
-            version="${GITHUB_REF_NAME#v}"
-          fi
+          version="$(cargo pkgid -p "$CRATE" | sed 's/.*[#@]//')"
           if ! echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
             echo "::error::'$version' is not a version"
             exit 1
           fi
+          echo "releasing $version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      - name: The manifest has this version
+      # The version already on crates.io is a rerun after a later step failed,
+      # and the publish job takes it as done. One below the newest release is
+      # a manifest that was not bumped.
+      - name: Not below the newest version on crates.io
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          manifest="$(cargo pkgid -p "$CRATE" | sed 's/.*[#@]//')"
-          echo "manifest $manifest, releasing $VERSION"
-          test "$manifest" = "$VERSION"
+          set -euo pipefail
+          code="$(curl -s -o "$RUNNER_TEMP/crate.json" -w '%{http_code}' -A "$CRATE release workflow" "https://crates.io/api/v1/crates/$CRATE")"
+          if [ "$code" = 404 ]; then
+            echo "$CRATE is not on crates.io yet"
+            exit 0
+          fi
+          test "$code" = 200
+          newest="$(jq -r '.crate.max_version' "$RUNNER_TEMP/crate.json")"
+          echo "newest on crates.io $newest, releasing $VERSION"
+          if [ "$(printf '%s\n%s\n' "$newest" "$VERSION" | sort -V | tail -n1)" != "$VERSION" ]; then
+            echo "::error::$VERSION is below $newest, the newest version on crates.io; bump Cargo.toml"
+            exit 1
+          fi
       - name: The changelog has a section for this version
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -93,53 +94,37 @@ jobs:
             echo "::error::CHANGELOG.md has no heading '## $VERSION'"
             exit 1
           fi
-      - name: This commit is on main and already passed CI
+      # A release creates the tag itself. One already on GitHub is fine only at
+      # this commit: a release that stopped after the tag.
+      - name: No tag for this version at another commit
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          place="$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status)"
-          if [ "$place" != identical ] && [ "$place" != behind ]; then
-            echo "::error::$GITHUB_SHA is not a commit of main ($place)"
-            exit 1
-          fi
-          # ci.yml's verdict on this exact commit covers every platform.
-          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?per_page=100" \
-            --jq '.check_runs[] | "\(.name)\t\(.conclusion)"' > "$RUNNER_TEMP/checks.tsv"
-          cat "$RUNNER_TEMP/checks.tsv"
-          conclusion="$(awk -F'\t' '$1 == "ci-complete" {print $2; exit}' "$RUNNER_TEMP/checks.tsv")"
-          if [ "$conclusion" != success ]; then
-            echo "::error::ci-complete on $GITHUB_SHA is '${conclusion:-absent}', not success; wait for ci.yml or fix it"
-            exit 1
-          fi
-      # A dry run comes before the tag. Everything else needs it.
-      - name: The tag is signed and at this commit
-        env:
-          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
-          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          # The peeled line (^{}) names an annotated tag's commit; sorting puts
+          # it last, so it wins over the tag object's own id.
+          tagged="$(git ls-remote --tags "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/v$VERSION" "refs/tags/v$VERSION^{}" | sort -k2 | tail -n1 | cut -f1)"
+          if [ -n "$tagged" ] && [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "::error::v$VERSION already tags $tagged, not $GITHUB_SHA"
+            exit 1
+          fi
+          echo "tag v$VERSION: ${tagged:-not yet created}"
+      # ci-complete of the run ci.yml made when this commit was pushed to main.
+      - name: This commit already passed CI on main
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          url="https://github.com/$GITHUB_REPOSITORY.git"
-          object="$(git ls-remote --tags "$url" "refs/tags/v$VERSION" | cut -f1)"
-          if [ -z "$object" ]; then
-            if [ "$DRY_RUN" = true ]; then
-              echo "tag v$VERSION: not yet created"
-              exit 0
-            fi
-            echo "::error::there is no tag v$VERSION; 'cargo xtask release' creates it"
+          api="repos/$GITHUB_REPOSITORY"
+          suite="$(gh api "$api/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA&per_page=1" \
+            --jq '.workflow_runs[0] | select(.conclusion == "success") | .check_suite_id')"
+          if [[ ! "$suite" =~ ^[0-9]+$ ]]; then
+            echo "::error::ci.yml has no successful run for the push of $GITHUB_SHA to main; wait for it or fix it"
             exit 1
           fi
-          # The peeled line (^{}) is there for an annotated tag alone, and names
-          # its commit.
-          tagged="$(git ls-remote --tags "$url" "refs/tags/v$VERSION^{}" | cut -f1)"
-          if [ "$tagged" != "$GITHUB_SHA" ]; then
-            echo "::error::v$VERSION tags ${tagged:-a commit without a signature}, not $GITHUB_SHA"
-            exit 1
-          fi
-          verified="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$object" --jq .verification.verified)"
-          if [ "$verified" != true ]; then
-            echo "::error::GitHub does not verify the signature of v$VERSION"
+          result="$(gh api "$api/check-suites/$suite/check-runs?check_name=ci-complete&filter=latest" \
+            --jq '[.check_runs[] | select(.app.slug == "github-actions" and .name == "ci-complete") | (.conclusion // "pending")] | join(" ")')"
+          if [[ "$result" != success ]]; then
+            echo "::error::ci-complete on $GITHUB_SHA is '${result:-absent}', not success"
             exit 1
           fi
       # The check compares with the newest version on crates.io that is not this
@@ -169,8 +154,11 @@ jobs:
     name: publish to crates.io
     needs: verify
     if: >-
-      !cancelled() && !inputs.dry_run
-      && needs.verify.result == 'success'
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'scryer-media/jpeg-turbo' &&
+      github.ref == 'refs/heads/main' &&
+      !cancelled() && toJSON(inputs.dry_run) == 'false' &&
+      needs.verify.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: crates-io
@@ -184,9 +172,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      # `cargo xtask release --publish` uploads from the releaser's machine (the
-      # first release has to, trusted publishing needs the crate to exist), and
-      # a run can be repeated after a later step failed. So an upload that is
+      # A run can be repeated after a later step failed, so an upload that is
       # already there is not an error.
       - name: Is this version already on crates.io
         id: exists
@@ -208,7 +194,12 @@ jobs:
   github-release:
     name: github release
     needs: [verify, publish]
-    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'scryer-media/jpeg-turbo' &&
+      github.ref == 'refs/heads/main' &&
+      !cancelled() && toJSON(inputs.dry_run) == 'false' &&
+      needs.publish.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -224,6 +215,8 @@ jobs:
           awk -v heading="## $VERSION" '/^## /{ if (found) exit; found = ($0 == heading); next } found' CHANGELOG.md > notes.md
           cat notes.md
           grep -q '[^[:space:]]' notes.md
+      # The tag v<version> is created with the release, at the commit that was
+      # checked.
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -233,6 +226,6 @@ jobs:
             echo "release v$VERSION already exists"
             exit 0
           fi
-          gh release create "v$VERSION" --verify-tag \
+          gh release create "v$VERSION" --target "$GITHUB_SHA" \
             --title "$CRATE $VERSION" \
             --notes-file notes.md

@@ -9,6 +9,7 @@ use crate::mcu_prog_band::CoefficientMemory;
 use crate::options::JpegScale;
 use crate::scaled::{scaled_block_size, scaled_bytes};
 use crate::threads::{Source, thread_bytes};
+use crate::worker::goes_through_rgb;
 
 /// The buffers [`JpegDecoder::decode_rows`] allocates for a file, in bytes.
 ///
@@ -176,6 +177,16 @@ impl PlanFrame {
         self.components > 1
             && output == ColorSpace::Luma
             && (self.factors[0] != self.largest() || !matches!(self.colorspace, ColorSpace::YCbCr))
+    }
+
+    /// The RGB that converting a row of `width` pixels to `output` goes
+    /// through, in bytes. Everything that converts rows at the same time has
+    /// one of its own.
+    pub(crate) fn rgb_row(&self, output: Option<ColorSpace>, width: usize) -> Option<usize> {
+        match output {
+            Some(output) if goes_through_rgb(self.colorspace, output) => width.checked_mul(3),
+            _ => Some(0),
+        }
     }
 
     /// The samples of a decode: one MCU row of every component that is needed,

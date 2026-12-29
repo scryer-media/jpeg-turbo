@@ -310,15 +310,13 @@ pub(crate) struct EntropyTables {
 }
 
 impl EntropyTables {
-    /// Frees what only baseline scans use.
-    fn drop_steps(&mut self) {
-        for table in self
-            .dc_huffman
-            .iter_mut()
-            .chain(&mut self.ac_huffman)
-            .flatten()
-        {
-            Arc::make_mut(table).steps = None;
+    /// Makes what only baseline scans use, for the tables that came ahead of
+    /// the frame header.
+    fn make_steps(&mut self) {
+        for table in self.ac_huffman.iter_mut().flatten() {
+            if table.steps.is_none() {
+                Arc::make_mut(table).make_steps();
+            }
         }
     }
 }
@@ -3342,8 +3340,8 @@ where
                 // get components
                 parse_start_of_frame(marker, self)?;
                 self.is_progressive = is_progressive;
-                if is_progressive {
-                    self.entropy_tables.drop_steps();
+                if !is_progressive {
+                    self.entropy_tables.make_steps();
                 }
             }
             // Start of Frame Segments not supported
@@ -5282,5 +5280,68 @@ mod planar_layout_helpers {
                     <= (component.width_stride + 8) * component.vertical_sample * 8
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod huffman_steps {
+    use crate::bytestream::ZCursor;
+
+    use super::JpegDecoder;
+
+    /// The segments of Huffman tables ahead of the first scan, and the file
+    /// without them.
+    fn take_tables(file: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let (mut tables, mut rest) = (Vec::new(), file[..2].to_vec());
+        let mut at = 2;
+        while file[at + 1] != 0xDA {
+            let length = usize::from(u16::from_be_bytes([file[at + 2], file[at + 3]]));
+            let segment = &file[at..at + 2 + length];
+            if segment[1] == 0xC4 {
+                tables.extend_from_slice(segment);
+            } else {
+                rest.extend_from_slice(segment);
+            }
+            at += segment.len();
+        }
+        rest.extend_from_slice(&file[at..]);
+        (tables, rest)
+    }
+
+    fn with_ahead(tables: &[u8], file: &[u8]) -> Vec<u8> {
+        [&file[..2], tables, &file[2..]].concat()
+    }
+
+    /// Whether each table for AC has its steps once the headers are read.
+    fn steps(file: &[u8]) -> Vec<bool> {
+        let mut decoder = JpegDecoder::new(ZCursor::new(file));
+        decoder.decode_headers().unwrap();
+        let tables = decoder.entropy_tables.ac_huffman.iter().flatten();
+        tables.map(|table| table.steps.is_some()).collect()
+    }
+
+    fn pixels(file: &[u8]) -> Vec<u8> {
+        JpegDecoder::new(ZCursor::new(file)).decode().unwrap()
+    }
+
+    #[test]
+    fn only_baseline_scans_have_them_wherever_the_tables_are() {
+        let baseline = include_bytes!("../tests/generated/baseline_420_388x477.jpg");
+        let progressive = include_bytes!("../tests/generated/progressive_420_320x240.jpg");
+        let (tables, rest) = take_tables(baseline);
+        let ahead = with_ahead(&tables, &rest);
+        for file in [&baseline[..], &ahead] {
+            let steps = steps(file);
+            assert!(!steps.is_empty());
+            assert!(steps.iter().all(|&made| made));
+        }
+        assert_eq!(pixels(&ahead), pixels(baseline));
+
+        // Those of the other file, which its own replace.
+        let ahead = with_ahead(&tables, progressive);
+        let steps = steps(&ahead);
+        assert!(!steps.is_empty());
+        assert!(steps.iter().all(|&made| !made));
+        assert_eq!(pixels(&ahead), pixels(progressive));
     }
 }

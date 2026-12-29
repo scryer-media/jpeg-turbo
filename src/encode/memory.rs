@@ -7,7 +7,7 @@
 use super::{
     EncodeOptions, Scans, Subsampling,
     adaptive::Field,
-    output::PART,
+    output,
     picture::{self, quantizers},
     store::{self, Plane, Shape},
     tables::STANDARD_HUFFMAN,
@@ -16,13 +16,16 @@ use super::{
 
 /// The most scans that are coded at the same time.
 const MOST_SCANS: usize = 9;
+const PART: u64 = output::PART as u64;
 /// What a thread holds while it codes a scan: tables, counts and bytes that are
 /// not passed on yet.
-const SCAN: usize = 24 * 1024 + PART;
+const SCAN: u64 = 24 * 1024 + PART;
 /// The counts of a search, and the tables of the scans it compares.
-const SEARCH: usize = 160 * 1024;
+const SEARCH: u64 = 160 * 1024;
 /// The tables of a file and what is smaller still.
-const REST: usize = 32 * 1024;
+const REST: u64 = 32 * 1024;
+/// What the list of the kept samples has for each part of them.
+const LIST_ENTRY: u64 = size_of::<Vec<u8>>() as u64;
 
 /// The most that the squares of a block's AC coefficients add up to, half of its
 /// samples being black and half white, and a little more for rounding.
@@ -198,8 +201,28 @@ pub(super) struct Estimate {
     pub(super) file: usize,
 }
 
-/// The most bytes an encode holds. Without `subsampling` the picture
-/// is grey. `is_held` says whether the file is.
+/// What an encode takes at most, whether or not there are so many addresses.
+struct Need {
+    most: u64,
+    file: u64,
+}
+
+impl Need {
+    /// The estimate where a `usize` goes up to `largest`, or `None` when the
+    /// bytes, or those of the file twice, are more than that.
+    fn within(self, largest: u64) -> Option<Estimate> {
+        let Self { most, file } = self;
+        if most > largest || file.checked_mul(2)? > largest {
+            return None;
+        }
+        let file = usize::try_from(file).ok()?;
+        Some(Estimate { most, file })
+    }
+}
+
+/// The most bytes an encode holds, or `None` when an address cannot tell so many
+/// apart. Without `subsampling` the picture is grey. `is_held` says whether the
+/// file is.
 pub(super) fn estimate(
     options: &EncodeOptions<'_>,
     width: usize,
@@ -207,6 +230,19 @@ pub(super) fn estimate(
     subsampling: Option<Subsampling>,
     is_held: bool,
 ) -> Option<Estimate> {
+    need(options, width, height, subsampling, is_held).within(usize::MAX as u64)
+}
+
+/// Neither side is over 65535. So the blocks of a component, and the bytes that a
+/// row of them takes, can be counted in 32 bits. What the whole picture takes
+/// cannot, and is counted in 64 on every processor, far from the end of them.
+fn need(
+    options: &EncodeOptions<'_>,
+    width: usize,
+    height: usize,
+    subsampling: Option<Subsampling>,
+    is_held: bool,
+) -> Need {
     let (shapes, count) = picture::shapes(width, height, subsampling);
     let shapes = &shapes[..count];
     let luma = &shapes[0];
@@ -216,7 +252,8 @@ pub(super) fn estimate(
     } else {
         ENERGY
     };
-    let sum = |of: &dyn Fn(&Shape) -> usize| shapes.iter().map(of).sum::<usize>();
+    let sum =
+        |of: &dyn Fn(&Shape) -> usize| -> u64 { shapes.iter().map(|shape| of(shape) as u64).sum() };
 
     // Two components with one table have the same bits.
     let mut bits = [0.0; 3];
@@ -234,45 +271,46 @@ pub(super) fn estimate(
             blocks(shape) as f64 * bits
         });
         let bytes = bits.sum::<f64>() / 8.0;
-        (bytes * (1.0 + 1.0 / 128.0)) as usize
+        (bytes * (1.0 + 1.0 / 128.0)) as u64
     };
+    let blocks = sum(&Shape::blocks);
     let restarts = if options.restart_interval > 0 {
         let scans = match options.scans {
             _ if !options.progressive => 0,
             Scans::Refined => 4,
             Scans::Search | Scans::Simple => 2,
         };
-        let units = luma.blocks() + sum(&Shape::blocks) * scans;
+        let units = luma.blocks() as u64 + blocks * scans;
         units.div_ceil(options.restart_interval.into()) * 4
     } else {
         0
     };
     let metadata = [options.icc_profile, options.exif, options.xmp];
-    let metadata: usize = metadata.iter().flatten().map(|data| data.len()).sum();
+    let metadata = metadata.iter().flatten().map(|data| data.len() as u64);
+    let metadata: u64 = metadata.sum();
     let metadata = metadata + metadata / 1024;
-    let file = coded(&Shape::blocks)
-        .checked_add(restarts)?
-        .checked_add(metadata + 2048)?;
+    let file = coded(&Shape::blocks) + restarts + metadata + 2048;
 
     // The samples of a row of units, its blocks, and chroma before it is halved.
+    let stride = luma.stride as u64;
     let halved = if subsampling.is_some() && luma.horizontal > 1 {
-        luma.stride * 8 * 4
+        stride * 8 * 4
     } else {
         0
     };
     let row = sum(&Shape::unit_row);
     let units = row * 64 * 3 + halved;
     let field = if options.is_adaptive() {
-        Field::memory(luma.blocks_wide(), 2 * luma.vertical)
+        Field::memory(luma.blocks_wide(), 2 * luma.vertical) as u64
     } else {
         0
     };
     let trellises = if options.trellis {
-        count * trellis::memory(luma.stride)
+        (count * trellis::memory(luma.stride)) as u64
     } else {
         0
     };
-    let held = |bytes: usize| if is_held { bytes } else { 0 };
+    let held = |bytes: u64| if is_held { bytes } else { 0 };
 
     let most = if options.is_direct() {
         // The bytes of a row are passed on together, and move as they grow.
@@ -280,30 +318,31 @@ pub(super) fn estimate(
         let passed = if row > PART / 2 { 3 * row } else { 0 };
         let encoding = units + field + trellises + SCAN + passed + metadata;
         // Its length is only known in the end, when it is made one piece.
-        (encoding.checked_add(held(file + PART))?).max(held(file.checked_mul(2)?))
+        (encoding + held(file + PART)).max(held(file * 2))
     } else {
         let threads = usize::from(options.threads.max(1));
         let base = sum(&Plane::memory);
         let of_levels = |shape: &Shape, table| {
             let most = store::most(most_large(table, energy));
-            shape.blocks_wide() * shape.blocks_high() * most
+            (shape.blocks_wide() * shape.blocks_high()) as u64 * most as u64
         };
         let levels = shapes.iter().zip(&quantizers);
         let levels = levels.map(|(shape, quantizer)| of_levels(shape, &quantizer.table));
-        let levels: usize = levels.sum();
+        let levels: u64 = levels.sum();
         // The levels of a row of blocks, before they are kept.
-        let packed = 2 * luma.stride * store::most(63);
+        let packed = 2 * stride * store::most(63) as u64;
 
         // While the levels are made. Where the samples are kept first, those of a
-        // row go when its levels come.
+        // row go when its levels come, but the list of them stays.
         let mut making = levels;
         let mut each = units + packed;
         if options.trellis {
-            making = making.max(sum(&|shape: &Shape| shape.blocks() * 64));
+            making = making.max(blocks * 64) + picture::kept_rows(shapes) as u64 * LIST_ENTRY;
             let band = picture::band(shapes, threads);
-            each = threads.min(luma.units_high.div_ceil(band)) * (each + trellises);
+            let at_once = threads.min(luma.units_high.div_ceil(band));
+            each = at_once as u64 * (each + trellises);
         }
-        let making = making.checked_add(each + field + metadata)?;
+        let making = making + each + field + metadata;
 
         // While they are coded.
         let mut scans = 1;
@@ -315,18 +354,97 @@ pub(super) fn estimate(
                 SEARCH / 4
             };
             if threads > 1 {
-                scans = threads.min(MOST_SCANS);
+                scans = threads.min(MOST_SCANS) as u64;
                 // Scans that are coded at once are held.
-                coding = coding.checked_add(file)?;
+                coding += file;
             }
         } else {
             coding += row * 128;
         }
-        let coding = levels.checked_add(coding + scans * SCAN)?;
+        let coding = levels + coding + scans * SCAN;
         // A file that is longer than was thought is made one piece in the end.
-        let whole = held(file.checked_mul(2)?);
-        making.max(coding).checked_add(base)?.max(whole)
+        let whole = held(file * 2);
+        (making.max(coding) + base).max(whole)
     };
-    let most = u64::try_from(most.checked_add(REST)?).ok()?;
-    Some(Estimate { most, file })
+    Need {
+        most: most + REST,
+        file,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Effort, QuantTables};
+
+    const LARGEST: usize = 65_535;
+    const NARROW: u64 = u32::MAX as u64;
+
+    /// The coarsest tables, with which a block takes the fewest bytes.
+    fn coarse() -> EncodeOptions<'static> {
+        EncodeOptions::new(1)
+            .with_quant_tables(QuantTables::AnnexK)
+            .with_deringing(false)
+    }
+
+    /// The tests are compiled with checks for overflow.
+    #[test]
+    fn no_sum_of_the_largest_picture_overflows() {
+        let metadata = vec![7; 65_000];
+        for subsampling in [None, Some(Subsampling::I444), Some(Subsampling::I420)] {
+            for effort in [
+                Effort::Best,
+                Effort::Balanced,
+                Effort::Fast,
+                Effort::Fastest,
+            ] {
+                for (trellis, adaptive) in [(true, false), (false, true), (false, false)] {
+                    for options in [coarse(), EncodeOptions::new(100)] {
+                        let options = options
+                            .with_effort(effort)
+                            .with_trellis(trellis)
+                            .with_adaptive_quantization(adaptive)
+                            .with_threads(u16::MAX)
+                            .with_restart_interval(1)
+                            .with_exif(&metadata);
+                        let need = need(&options, LARGEST, LARGEST, subsampling, true);
+                        let least = if options.is_direct() {
+                            2 * need.file
+                        } else {
+                            // A mask and a byte for each level.
+                            8192 * 8192 * 72 + need.file
+                        };
+                        assert!(need.most > least, "{options:?}: {}", need.most);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_that_32_bits_cannot_hold_has_no_estimate_there() {
+        let fast = coarse().with_effort(Effort::Fast);
+        let trellis = fast.with_trellis(true).with_progressive(false);
+        for options in [fast, trellis] {
+            let of = |side| need(&options, side, side, None, false);
+            // The levels alone are 8192 by 8192 blocks of 72 bytes.
+            assert!(of(LARGEST).most > 4_831_838_208);
+            assert!(of(LARGEST).within(NARROW).is_none());
+
+            let most = of(1000).most;
+            let narrow = of(1000).within(NARROW).map(|estimate| estimate.most);
+            assert_eq!(narrow, Some(most));
+            let here = estimate(&options, 1000, 1000, None, false);
+            assert_eq!(here.map(|estimate| estimate.most), Some(most));
+        }
+    }
+
+    #[test]
+    fn an_estimate_ends_where_addresses_do() {
+        let within = |most, file| Need { most, file }.within(NARROW).is_some();
+        assert!(within(NARROW, NARROW / 2));
+        assert!(!within(NARROW + 1, 0));
+        assert!(!within(0, NARROW / 2 + 1));
+        assert!(!within(0, u64::MAX));
+    }
 }

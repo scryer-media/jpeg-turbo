@@ -12,7 +12,7 @@ use std::{
     ptr,
 };
 
-use crate::{Color, Picture};
+use crate::{Color, Picture, samples_of};
 
 /// Names the build folder of libjpeg-turbo.
 pub const VARIABLE: &str = "JPEG_TURBO_REFERENCE";
@@ -144,16 +144,16 @@ impl Library {
             Err(error) => return Decoded::Refused(error),
         };
         let (width, height) = size;
-        if width * height > MOST_PIXELS {
+        let Ok(length) = samples_of(width, height, color) else {
             return Decoded::TooLarge;
-        }
+        };
         let picture = |samples| Picture {
             width,
             height,
             color,
             samples,
         };
-        let mut samples = vec![0; width * height * color.channels()];
+        let mut samples = vec![0; length];
         if self
             .decode_into(file, color, size, &mut samples, true)
             .is_ok()

@@ -15,6 +15,7 @@ use jpeg_oracle::{
     frame::Frame,
     here::{self, Mode},
     reference::{self, Library},
+    samples_of,
 };
 
 use crate::{Arguments, memory};
@@ -82,7 +83,7 @@ fn measure(
     let frame = Frame::read(&file);
     let color = Color::of_components(frame.sampling.len());
     let size = library.size(&file)?;
-    let mut samples = vec![0; size.0 * size.1 * color.channels()];
+    let mut samples = vec![0; samples_of(size.0, size.1, color)?];
     let mut all = [const { Vec::new() }; 4];
     // The first round warms the caches and is dropped.
     for round in 0..=rounds {

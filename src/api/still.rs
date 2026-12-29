@@ -34,7 +34,7 @@ pub fn read(bytes: &[u8], limits: impl Into<DecodeLimits>) -> Result<Still<'_>, 
     let limits = limits.into();
     let (frame, metadata) = walk(bytes, &limits)?;
     let still = Still {
-        source: Source::open(bytes, frame)?,
+        source: Source::open(bytes, frame, &limits)?,
         metadata,
         limits,
         mode: Mode {

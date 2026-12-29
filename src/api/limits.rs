@@ -77,7 +77,9 @@ impl DecodeLimits {
 
     /// Sets the most bytes a decode may allocate, held against
     /// [`Still::memory_estimate`](crate::Still::memory_estimate) before
-    /// anything is decoded. `u64::MAX` is no limit.
+    /// anything is decoded. [`read`](crate::read) holds it against what the
+    /// file's metadata and tables take before it copies or builds them.
+    /// `u64::MAX` is no limit.
     pub const fn with_max_memory(mut self, max_memory: u64) -> Self {
         self.max_memory = max_memory;
         self

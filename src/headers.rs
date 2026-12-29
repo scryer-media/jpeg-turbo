@@ -145,7 +145,9 @@ pub(crate) fn parse_huffman<T: ZByteReaderTrait>(
 where
 {
     with_marker_body(decoder, |decoder, mut cursor| {
-        let is_progressive = decoder.is_progressive;
+        // Ahead of the frame header it is not known whether the scans are
+        // baseline ones, which alone use the steps. The header adds them.
+        let without_steps = decoder.is_progressive || !decoder.seen_sof;
         // Parse the body in two passes so we never mutate `decoder` if the body
         // turns out to be malformed: first build all tables into a local Vec,
         // then commit them in a tight loop.
@@ -185,7 +187,7 @@ where
             // symbols in increasing code length
             let mut symbols = [0; 256];
             cursor.read_exact(&mut symbols[0..(symbols_sum as usize)])?;
-            let table = HuffmanTable::new(&num_symbols, symbols, dc_or_ac == 0, is_progressive)?;
+            let table = HuffmanTable::new(&num_symbols, symbols, dc_or_ac == 0, without_steps)?;
             // A later table replaces an earlier one in the same slot, so keep one table
             // per slot. A segment can hold thousands of tables of a few bytes each.
             match new_tables

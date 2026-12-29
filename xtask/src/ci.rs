@@ -25,6 +25,9 @@ cargo xtask ci <check>...
   test-levels
           the same tests once for each CPU level with vector code of its own,
           and once with the portable code
+  test-level-<level>
+          the same tests at one of those levels: portable, sse2, sse4.1, avx2
+          or neon. A level this CPU does not have fails
   fuzz    builds the fuzz targets, for which cargo-fuzz has to be installed
   android compiles the crate for Android, on 64-bit and 32-bit Arm and on
           x86-64, for which those targets have to be installed
@@ -177,7 +180,10 @@ pub fn ci(args: impl Iterator<Item = String>) -> ExitCode {
             "ios" => compiles_for(IOS),
             "test" => all(TEST),
             "doctests" => all(&TEST[1..]),
-            "test-levels" => test_levels(),
+            "test-levels" => test_levels(None),
+            level if level.starts_with("test-level-") => {
+                test_levels(level.strip_prefix("test-level-"))
+            }
             "fuzz" => fuzz(),
             "miri" => miri(),
             "asan" => asan(),
@@ -265,8 +271,9 @@ fn cpu_levels() -> Vec<(&'static str, bool)> {
     levels
 }
 
-/// Runs the tests once for each level, and says at the end which ones ran.
-fn test_levels() -> bool {
+/// Runs the tests once for each level, or for `only` alone, and says at the
+/// end which ones ran. A level that is asked for by name has to be there.
+fn test_levels(only: Option<&str>) -> bool {
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut args = TEST_AT_LEVEL.to_vec();
     if cfg!(all(target_arch = "x86_64", target_os = "macos")) {
@@ -275,7 +282,19 @@ fn test_levels() -> bool {
         args.extend(["--target", "x86_64-apple-darwin"]);
     }
     let mut results = Vec::new();
-    for (level, present) in cpu_levels() {
+    let levels = cpu_levels();
+    if let Some(only) = only
+        && !levels
+            .iter()
+            .any(|&(level, present)| level == only && present)
+    {
+        eprintln!("ci: this CPU has no level '{only}'");
+        return false;
+    }
+    for (level, present) in levels {
+        if only.is_some_and(|only| only != level) {
+            continue;
+        }
         if !present {
             results.push(format!("{level}: not run, this CPU has none"));
             continue;

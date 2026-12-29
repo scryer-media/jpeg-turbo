@@ -123,8 +123,8 @@ impl CoefficientMemory {
                 .checked_add(all.checked_mul(size_of::<i16>())?)?
                 .checked_add(row.checked_mul(BLOCK_BYTES)?)?;
         }
-        // A cursor and at most four tables a scan; at most `max_scans + 1`
-        // scans are read.
+        // A cursor and at most four tables a scan, and room for one scan more
+        // than are read.
         let per_scan = size_of::<ScanCursor>() + 4 * HuffmanTable::PROGRESSIVE_BYTES;
         let scans = max_scans.saturating_add(1);
         Some(Self {

@@ -152,6 +152,7 @@ pub(crate) fn thread_bytes(
     let mut each = frame.factors().len() * size_of::<Components>();
     if !planes {
         each = each.checked_add(buffers.row)?.checked_add(buffers.work)?;
+        each = each.checked_add(frame.rgb_row(emit.colorspace(), frame.width)?)?;
         if buffers.kept > 0 {
             // The samples of the lowest MCU row, and a seam to hand over.
             let lowest = if rows > 1 { buffers.row } else { 0 };

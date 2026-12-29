@@ -1,38 +1,21 @@
 # Publishing
 
-Releases are published by `.github/workflows/release.yml`, for a signed tag
-`v<version>` on a commit of `main` that passed CI. `cargo xtask release`
-(`xtask/src/release.rs`, plain Rust with no dependencies) checks the release on
-the releaser's machine, creates the tag and pushes it, which starts the
-workflow.
+A release is one run of `.github/workflows/release.yml`, started from the
+Actions tab on `main`. It releases the version `Cargo.toml` has; none is typed.
+Nothing is tagged, pushed or published from a releaser's machine.
 
-## One-time setup, before the first release
+## Setup
 
-1. **Publish the first version from a machine with a crates.io token.**
-   crates.io only lets a workflow publish a crate that already exists, so the
-   first release is cut with
+- **Trusted publishing** at
+  `https://crates.io/crates/jpeg-turbo/settings`: repository owner
+  `scryer-media`, repository `jpeg-turbo`, workflow `release.yml`, environment
+  `crates-io`. No secrets are needed: the workflow gets a short-lived token
+  from crates.io through OIDC.
+- **The `crates-io` environment** of the GitHub repository allows the branch
+  `main` and has a required reviewer, who approves each publish.
 
-   ```sh
-   cargo xtask release --publish
-   ```
-
-   which runs the checks, creates the signed tag, runs `cargo publish` and
-   then pushes the tag. The workflow sees the version on crates.io, skips its
-   own upload and creates the GitHub release.
-2. **Turn on trusted publishing** at
-   `https://crates.io/crates/jpeg-turbo/settings/new-trusted-publisher`:
-   repository owner `scryer-media`, repository `jpeg-turbo`, workflow
-   `release.yml`, environment `crates-io`.
-3. **Create the `crates-io` environment** in the GitHub repository settings.
-   If it is restricted to refs, allow both the tags `v*` and the branch `main`,
-   from which a stopped release is picked up. No secrets are needed, the
-   workflow gets a short-lived token from crates.io through OIDC.
-
-Tags are signed with a key that GitHub knows as a signing key of the
-releaser's account. The workflow refuses a tag that GitHub does not verify.
-
-The release workflow needs `contents: write` to create the GitHub release,
-which it requests for that job only.
+The release workflow needs `contents: write` to create the tag and the GitHub
+release, which it requests for that job only.
 
 ## Each release
 
@@ -43,26 +26,24 @@ which it requests for that job only.
      where it is; it is the record of the divergence from zune-jpeg, not a
      release note;
    - commit, signed, and push. Wait for `ci` to go green on that commit.
-2. Actions → `release` → Run workflow, branch `main`, the version, and
-   `dry_run` left on. The run needs no tag yet. It refuses a version that is
-   not the manifest's, a changelog without that heading, a commit that is not
-   on `main` or whose `ci-complete` is not green, a tag `v<version>` that is
-   not signed or is at another commit, a public API change larger than the
-   version bump (`cargo semver-checks`, from the second release on), and a
-   crate that does not package.
-3. `cargo xtask release --dry-run`, then `cargo xtask release`. The dry run
-   works on any branch and on a dirty tree, and lists everything a real run
-   would refuse rather than stopping at the first. A real run refuses a dirty
-   tree, an unsigned HEAD, a branch other than `main`, a changelog without the
-   heading, a README that shows neither the version nor its major.minor, and a
-   tag that is at another commit. It then runs the tests in release mode
-   (`--skip-tests` leaves them to CI) and a `cargo publish --dry-run`, creates
-   the signed tag `v<version>` and pushes it.
+2. Actions → `release` → Run workflow, branch `main`, and `dry_run` left on.
+   The run refuses a branch other than `main`, a version below the newest on
+   crates.io, a changelog without that heading, a tag `v<version>` at another
+   commit, a commit whose push to `main` did not pass `ci`, a public API
+   change larger than the version bump (`cargo semver-checks`), and a crate
+   that does not package.
+3. Run it again with `dry_run` off. The publish job waits for the reviewer of
+   the `crates-io` environment to approve it. It then publishes to crates.io,
+   and the tag `v<version>` and the GitHub release are created at the commit
+   that was checked, with the changelog section as the notes.
 
-The workflow then makes the checks of step 2 again, now with the tag, publishes
-to crates.io and creates the GitHub release with the changelog section as its
-notes.
+A run that fails can be repeated: a version already on crates.io, a tag
+already at that commit and a release that already exists are taken as done.
 
-A run that fails can be repeated: a version already on crates.io and a release
-that already exists are taken as done. It can also be started again from the
-Actions tab with `dry_run` off, which needs the tag.
+## Checking on a machine
+
+`cargo xtask release --dry-run` makes the checks that need no GitHub: the
+branch, a clean tree, a signed HEAD, the changelog heading, a README that
+shows the version or its major.minor, the tests in release mode
+(`--skip-tests` leaves them to CI) and a `cargo publish --dry-run`. It lists
+everything it finds and changes nothing.

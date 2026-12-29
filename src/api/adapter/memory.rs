@@ -33,10 +33,15 @@ pub(in crate::api) fn decoder_bytes(source: &Source<'_>, form: Form, mode: Mode)
     let Some(bytes) = picture_bytes(source, form, mode) else {
         return u64::MAX;
     };
-    header_bytes(&source.frame)
+    fixed_bytes(&source.frame).saturating_add(bytes as u64)
+}
+
+/// What does not grow with the picture. The decoder takes no more than that to
+/// read the headers.
+pub(in crate::api) fn fixed_bytes(frame: &Frame) -> u64 {
+    header_bytes(frame)
         .saturating_add(FIXED)
-        .saturating_add(table_bytes(&source.frame))
-        .saturating_add(bytes as u64)
+        .saturating_add(table_bytes(frame))
 }
 
 /// What grows with the picture.

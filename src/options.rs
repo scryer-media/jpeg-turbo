@@ -183,6 +183,8 @@ impl DecoderOptions {
 
     /// Set maximum scans for which the jpeg decoder should
     /// not exceed when reconstructing images.
+    ///
+    /// The scan after them is refused before any of it is decoded.
     pub fn jpeg_set_max_scans(mut self, max_scans: usize) -> Self {
         self.max_scans = max_scans;
         self

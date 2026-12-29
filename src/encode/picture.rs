@@ -111,6 +111,7 @@ struct Component {
     filled: usize,
     /// How many rows of samples came before these.
     before: usize,
+    /// With room for a row of units from the start, so that it never grows.
     blocks: Vec<Block>,
     /// The rows of them that hold samples of the picture.
     blocks_high: usize,
@@ -323,7 +324,7 @@ impl Units {
                 samples: zeroed(samples)?,
                 filled: 0,
                 before: unit * shape.vertical * 8,
-                blocks: Vec::new(),
+                blocks: room(shape.unit_row())?,
                 blocks_high: 0,
             });
         }
@@ -441,11 +442,17 @@ impl Units {
     }
 }
 
-fn zeroed(length: usize) -> Result<Vec<u8>, EncodeError> {
-    let mut samples = Vec::new();
-    samples
+/// An empty list with room for `length` items and no more.
+fn room<T>(length: usize) -> Result<Vec<T>, EncodeError> {
+    let mut items = Vec::new();
+    items
         .try_reserve_exact(length)
         .map_err(|_| EncodeError::OutOfMemory)?;
+    Ok(items)
+}
+
+fn zeroed(length: usize) -> Result<Vec<u8>, EncodeError> {
+    let mut samples = room(length)?;
     samples.resize(length, 0);
     Ok(samples)
 }
@@ -517,7 +524,8 @@ enum Stage {
     /// The levels are final and are kept.
     Kept(Vec<Plane>),
     /// They are counted for the trellis. The samples of all planes, one row of
-    /// units after the other, are kept unless they can be read again.
+    /// units after the other, are kept unless they can be read again. The list
+    /// has room for all [`kept_rows`] from the start.
     Counted {
         counts: Vec<Count>,
         samples: Option<Vec<Vec<u8>>>,
@@ -618,7 +626,11 @@ impl<'a> Picture<'a> {
                 counts: (0..count)
                     .map(|number| Count::new(options, number))
                     .collect(),
-                samples: (!is_whole).then(Vec::new),
+                samples: if is_whole {
+                    None
+                } else {
+                    Some(room(kept_rows(shapes))?)
+                },
             }
         } else {
             Stage::Kept(planes(&units.components)?)
@@ -909,6 +921,12 @@ impl Count {
 /// that making the tables for them is a small part of it, and so few that no
 /// thread waits long for the last one.
 const BAND_BLOCKS: usize = 2048;
+
+/// The parts in which the samples of a picture are kept: a row of units of each
+/// plane.
+pub(super) const fn kept_rows(shapes: &[Shape]) -> usize {
+    shapes[0].units_high * shapes.len()
+}
 
 /// The rows of units that one thread takes at a time, on up to `threads` of
 /// them.

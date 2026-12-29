@@ -5,9 +5,12 @@ mod memory;
 
 use std::ops::ControlFlow;
 
+use memory::fixed_bytes;
 pub(super) use memory::{Form, decoder_bytes, header_bytes};
 
-use super::{Color, DecodeError, Layout, Malformed, Scale, Truncated, Unsupported, walk::Frame};
+use super::{
+    Color, DecodeError, DecodeLimits, Layout, Malformed, Scale, Truncated, Unsupported, walk::Frame,
+};
 use crate::{
     bytestream::{ZByteIoError, ZCursor},
     colorspace::ColorSpace,
@@ -97,9 +100,15 @@ impl<'a> Source<'a> {
     ///
     /// The limits were held against what the walk saw. So the decoder gets no
     /// more of the file than that, and has to find the same frame and the
-    /// same start of the first scan.
-    pub(super) fn open(file: &'a [u8], frame: Frame) -> Result<Self, DecodeError> {
+    /// same start of the first scan. What it takes for that is held to the
+    /// limit on memory before it starts.
+    pub(super) fn open(
+        file: &'a [u8],
+        frame: Frame,
+        limits: &DecodeLimits,
+    ) -> Result<Self, DecodeError> {
         check_sampling(&frame)?;
+        limits.check_memory(fixed_bytes(&frame))?;
         let file = &file[..frame.end];
         let mut decoder =
             JpegDecoder::new_with_options(ZCursor::new(file), options(&frame, ColorSpace::RGB));

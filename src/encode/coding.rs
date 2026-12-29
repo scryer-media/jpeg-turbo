@@ -448,10 +448,13 @@ pub(super) fn write(
     // them.
     let unused = |plane: &Plane| {
         let shape = plane.shape();
-        let most = shape.blocks_wide() * shape.blocks_high() * store::most(0);
+        let blocks = shape.blocks_wide() * shape.blocks_high();
+        // With 32 bits this can be more than there are addresses.
+        let most = blocks.saturating_mul(store::most(0));
         most.saturating_sub(plane.held())
     };
-    let room = Room::new(planes.iter().map(unused).sum());
+    let room = planes.iter().map(unused).fold(0, usize::saturating_add);
+    let room = Room::new(room);
     let ac_scans = |threads| AcScans {
         room: &room,
         planes,
